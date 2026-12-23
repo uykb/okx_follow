@@ -1,0 +1,240 @@
+use std::{collections::HashMap, str::FromStr};
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::models::{StandardPositionDTO, TraderPosition};
+
+#[derive(Clone, Debug)]
+pub struct ChangeEventItem {
+    pub event_type: String,
+    pub sub_pos_id: String,
+    pub inst_id: String,
+    pub pos_side: String,
+    pub trigger_price: Decimal,
+    pub current_price: Option<Decimal>,
+    pub open_time: i64,
+    pub dedup_id: String,
+    pub pos_size: Option<Decimal>,
+    pub delta_size: Option<Decimal>,
+    pub raw_data: Value,
+}
+
+pub struct ChangeDetector;
+
+impl ChangeDetector {
+    pub fn generate_dedup_id(
+        trader_id: i64,
+        sub_pos_id: &str,
+        event_type: &str,
+        timestamp_or_state: &str,
+    ) -> String {
+        let raw_key = format!("{trader_id}:{sub_pos_id}:{event_type}:{timestamp_or_state}");
+        let mut hasher = Sha256::new();
+        hasher.update(raw_key.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    pub fn extract_pos_size(raw: &Value, fallback_size: Option<Decimal>) -> Decimal {
+        let val = raw.get("pos").or_else(|| raw.get("subPos"));
+        if let Some(v) = val {
+            if let Some(s) = v.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if let Ok(d) = Decimal::from_str(trimmed) {
+                        return d.abs();
+                    }
+                }
+            } else if let Some(f) = v.as_f64() {
+                if let Some(d) = Decimal::from_f64_retain(f) {
+                    return d.abs();
+                }
+            } else if let Some(i) = v.as_i64() {
+                return Decimal::from(i.abs());
+            }
+        }
+        fallback_size.map(|d| d.abs()).unwrap_or(Decimal::ZERO)
+    }
+
+    pub fn detect_changes(
+        trader_id: i64,
+        previous_positions: &HashMap<String, TraderPosition>,
+        current_positions: &[StandardPositionDTO],
+    ) -> (Vec<ChangeEventItem>, Vec<String>) {
+        let mut events = Vec::new();
+        let mut closed_sub_pos_ids = Vec::new();
+        let current_map: HashMap<&str, &StandardPositionDTO> = current_positions
+            .iter()
+            .map(|p| (p.sub_pos_id.as_str(), p))
+            .collect();
+        let now_ms = Utc::now().timestamp_millis();
+
+        for cur_pos in current_positions {
+            if let Some(prev_pos) = previous_positions.get(&cur_pos.sub_pos_id) {
+                let prev_size = Self::extract_pos_size(&prev_pos.raw_data, None);
+                let cur_size = Self::extract_pos_size(&cur_pos.raw_data, cur_pos.pos_size);
+
+                let prev_px = prev_pos.open_avg_px;
+                let cur_px = cur_pos.open_avg_px;
+                let px_diff = (cur_px - prev_px).abs();
+                let px_tol = Decimal::from_str("0.0001").unwrap();
+                let side_changed = !prev_pos.pos_side.eq_ignore_ascii_case(&cur_pos.pos_side);
+
+                let event_type = if cur_size > Decimal::ZERO && prev_size > Decimal::ZERO {
+                    if cur_size > prev_size {
+                        Some("ADD")
+                    } else if cur_size < prev_size {
+                        Some("REDUCE")
+                    } else if side_changed || px_diff > px_tol {
+                        Some("UPDATE")
+                    } else {
+                        None
+                    }
+                } else if side_changed || px_diff > px_tol {
+                    Some("UPDATE")
+                } else {
+                    None
+                };
+
+                if let Some(ev_type) = event_type {
+                    let state_str = format!("{cur_size}:{cur_px}");
+                    let dedup_id =
+                        Self::generate_dedup_id(trader_id, &cur_pos.sub_pos_id, ev_type, &state_str);
+
+                    let mut event_raw = match cur_pos.raw_data.clone() {
+                        Value::Object(m) => m,
+                        _ => serde_json::Map::new(),
+                    };
+                    event_raw.insert("prev_size".to_string(), json!(prev_size.to_string()));
+                    event_raw.insert("cur_size".to_string(), json!(cur_size.to_string()));
+                    event_raw.insert("open_time_ms".to_string(), json!(cur_pos.open_time));
+
+                    let u_time_ms = cur_pos
+                        .raw_data
+                        .get("uTime")
+                        .and_then(|v| {
+                            v.as_i64().or_else(|| {
+                                v.as_str()
+                                    .and_then(|s| s.split('.').next())
+                                    .and_then(|h| h.trim().parse::<i64>().ok())
+                            })
+                        })
+                        .unwrap_or(0);
+                    let signal_ms = if u_time_ms > 0 { u_time_ms } else { now_ms };
+                    event_raw.insert("signal_time_ms".to_string(), json!(signal_ms));
+
+                    let delta = if cur_size > Decimal::ZERO && prev_size > Decimal::ZERO {
+                        Some((cur_size - prev_size).abs())
+                    } else {
+                        None
+                    };
+
+                    events.push(ChangeEventItem {
+                        event_type: ev_type.to_string(),
+                        sub_pos_id: cur_pos.sub_pos_id.clone(),
+                        inst_id: cur_pos.inst_id.clone(),
+                        pos_side: cur_pos.pos_side.clone(),
+                        trigger_price: cur_pos.open_avg_px,
+                        current_price: cur_pos.mark_px.filter(|&p| p > Decimal::ZERO),
+                        open_time: cur_pos.open_time,
+                        dedup_id,
+                        pos_size: Some(cur_size),
+                        delta_size: delta,
+                        raw_data: Value::Object(event_raw),
+                    });
+                }
+            } else {
+                let same_side_existing: Vec<&TraderPosition> = previous_positions
+                    .values()
+                    .filter(|p| {
+                        p.inst_id == cur_pos.inst_id
+                            && p.pos_side.eq_ignore_ascii_case(&cur_pos.pos_side)
+                    })
+                    .collect();
+                let existing_count = same_side_existing.len();
+                let is_subpos_add = existing_count > 0;
+                let ev_type = if is_subpos_add { "ADD" } else { "OPEN" };
+                let prev_total_size: Decimal = same_side_existing
+                    .iter()
+                    .map(|p| Self::extract_pos_size(&p.raw_data, None))
+                    .sum();
+
+                let dedup_id = Self::generate_dedup_id(
+                    trader_id,
+                    &cur_pos.sub_pos_id,
+                    ev_type,
+                    &cur_pos.open_time.to_string(),
+                );
+
+                let mut event_raw = match cur_pos.raw_data.clone() {
+                    Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                event_raw.insert("existing_count".to_string(), json!(existing_count));
+                event_raw.insert("is_subpos_add".to_string(), json!(is_subpos_add));
+                event_raw.insert("prev_total_size".to_string(), json!(prev_total_size.to_string()));
+                event_raw.insert("open_time_ms".to_string(), json!(cur_pos.open_time));
+                let signal_ms = if cur_pos.open_time > 0 {
+                    cur_pos.open_time
+                } else {
+                    now_ms
+                };
+                event_raw.insert("signal_time_ms".to_string(), json!(signal_ms));
+
+                events.push(ChangeEventItem {
+                    event_type: ev_type.to_string(),
+                    sub_pos_id: cur_pos.sub_pos_id.clone(),
+                    inst_id: cur_pos.inst_id.clone(),
+                    pos_side: cur_pos.pos_side.clone(),
+                    trigger_price: cur_pos.open_avg_px,
+                    current_price: cur_pos.mark_px.filter(|&p| p > Decimal::ZERO),
+                    open_time: cur_pos.open_time,
+                    dedup_id,
+                    pos_size: cur_pos.pos_size,
+                    delta_size: if is_subpos_add {
+                        cur_pos.pos_size
+                    } else {
+                        None
+                    },
+                    raw_data: Value::Object(event_raw),
+                });
+            }
+        }
+
+        for (sub_pos_id, prev_pos) in previous_positions {
+            if !current_map.contains_key(sub_pos_id.as_str()) {
+                let prev_size = Self::extract_pos_size(&prev_pos.raw_data, None);
+                let close_cycle_key = format!(
+                    "{}:{}:{}",
+                    prev_pos.open_time,
+                    prev_pos.updated_at.timestamp_millis(),
+                    prev_size
+                );
+                let dedup_id = Self::generate_dedup_id(
+                    trader_id,
+                    sub_pos_id,
+                    "CLOSE",
+                    &close_cycle_key,
+                );
+                events.push(ChangeEventItem {
+                    event_type: "CLOSE".to_string(),
+                    sub_pos_id: sub_pos_id.clone(),
+                    inst_id: prev_pos.inst_id.clone(),
+                    pos_side: prev_pos.pos_side.clone(),
+                    trigger_price: prev_pos.open_avg_px,
+                    current_price: None,
+                    open_time: prev_pos.open_time,
+                    dedup_id,
+                    pos_size: Some(prev_size),
+                    delta_size: Some(prev_size),
+                    raw_data: prev_pos.raw_data.clone(),
+                });
+                closed_sub_pos_ids.push(sub_pos_id.clone());
+            }
+        }
+
+        (events, closed_sub_pos_ids)
+    }
+}

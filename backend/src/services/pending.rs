@@ -1,0 +1,856 @@
+use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use tokio::time::{interval, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    collectors::binance::{calculate_order_quantity, format_quantity, BinanceApi},
+    config::Settings,
+    db::{row_to_copy_position, row_to_pending_order},
+    models::CopyTradePendingOrder,
+    services::{locks::SymbolLockRegistry, notifier::NotifierBackend, outbox::OutboxWorker},
+};
+
+pub struct PendingOrderService {
+    pool: SqlitePool,
+    settings: Settings,
+    binance: Arc<dyn BinanceApi>,
+    notifier: Arc<dyn NotifierBackend>,
+    symbol_locks: Arc<SymbolLockRegistry>,
+    outbox: Arc<OutboxWorker>,
+}
+
+impl PendingOrderService {
+    pub fn new(
+        pool: SqlitePool,
+        settings: Settings,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        symbol_locks: Arc<SymbolLockRegistry>,
+        outbox: Arc<OutboxWorker>,
+    ) -> Self {
+        Self {
+            pool,
+            settings,
+            binance,
+            notifier,
+            symbol_locks,
+            outbox,
+        }
+    }
+
+    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+        let svc = Arc::clone(self);
+        let poll_sec = self.settings.copy_limit_poll_interval_sec.clamp(2, 60);
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(poll_sec));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        tracing::info!("PendingOrderService stopped");
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let _ = svc.poll_once().await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn safe_decimal(val: Option<&Value>) -> Decimal {
+        let Some(v) = val else {
+            return Decimal::ZERO;
+        };
+        if let Some(s) = v.as_str() {
+            return Decimal::from_str(s.trim()).unwrap_or(Decimal::ZERO);
+        }
+        if let Some(f) = v.as_f64() {
+            return Decimal::from_f64_retain(f).unwrap_or(Decimal::ZERO);
+        }
+        if let Some(i) = v.as_i64() {
+            return Decimal::from(i);
+        }
+        Decimal::ZERO
+    }
+
+    async fn insert_order_log(
+        &self,
+        trader_id: i64,
+        sub_pos_id: &str,
+        action: &str,
+        binance_symbol: &str,
+        binance_order_id: Option<&str>,
+        client_order_id: Option<&str>,
+        side: &str,
+        quantity: Decimal,
+        price: Option<Decimal>,
+        notional_usd: Option<Decimal>,
+        status: &str,
+        error_message: Option<&str>,
+        raw_response: &Value,
+    ) {
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO copy_trade_orders (
+                user_id, trader_id, sub_pos_id, action, binance_symbol,
+                binance_order_id, client_order_id, side, quantity, price,
+                notional_usd, status, error_message, raw_response,
+                created_at, updated_at, is_deleted
+            ) VALUES (
+                'default', ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?14, 0
+            )
+            "#,
+        )
+        .bind(trader_id)
+        .bind(sub_pos_id)
+        .bind(action)
+        .bind(binance_symbol)
+        .bind(binance_order_id)
+        .bind(client_order_id)
+        .bind(side)
+        .bind(quantity.to_string())
+        .bind(price.map(|p| p.to_string()))
+        .bind(notional_usd.map(|n| n.to_string()))
+        .bind(status)
+        .bind(error_message)
+        .bind(raw_response.to_string())
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await;
+    }
+
+    /// Apply incremental limit fill quantity & weighted average open_price to copy_trade_positions.
+    async fn apply_fill_to_position(
+        &self,
+        pending: &CopyTradePendingOrder,
+        delta_qty: Decimal,
+        fill_price: Decimal,
+        remaining_pending: Decimal,
+        new_pending_status: Option<&str>,
+    ) -> Option<(Decimal, Decimal)> {
+        if delta_qty <= Decimal::ZERO {
+            return None;
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let row = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_positions
+            WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status = 'open' AND is_deleted = 0
+            LIMIT 1
+            "#,
+        )
+        .bind(pending.trader_id)
+        .bind(&pending.sub_pos_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let Some(r) = row else {
+            return None;
+        };
+        let pos = row_to_copy_position(&r);
+        let total_qty = pos.binance_qty + delta_qty;
+        let weighted_px = if total_qty > Decimal::ZERO {
+            ((pos.open_price * pos.binance_qty) + (delta_qty * fill_price)) / total_qty
+        } else {
+            fill_price
+        };
+        let new_notional = total_qty * weighted_px;
+
+        let clear_order_id = remaining_pending <= Decimal::ZERO;
+        let _ = if clear_order_id {
+            sqlx::query(
+                r#"
+                UPDATE copy_trade_positions
+                SET binance_qty = ?1, open_price = ?2, notional_usd = ?3,
+                    pending_qty = '0', pending_status = ?4, updated_at = ?5
+                WHERE id = ?6
+                "#,
+            )
+            .bind(total_qty.to_string())
+            .bind(weighted_px.to_string())
+            .bind(new_notional.to_string())
+            .bind(new_pending_status)
+            .bind(&now_str)
+            .bind(pos.id)
+            .execute(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE copy_trade_positions
+                SET binance_qty = ?1, open_price = ?2, notional_usd = ?3,
+                    pending_qty = ?4, pending_status = ?5, updated_at = ?6
+                WHERE id = ?7
+                "#,
+            )
+            .bind(total_qty.to_string())
+            .bind(weighted_px.to_string())
+            .bind(new_notional.to_string())
+            .bind(remaining_pending.to_string())
+            .bind(new_pending_status)
+            .bind(&now_str)
+            .bind(pos.id)
+            .execute(&self.pool)
+            .await
+        };
+
+        self.insert_order_log(
+            pending.trader_id,
+            &pending.sub_pos_id,
+            "LIMIT_FILL",
+            &pending.binance_symbol,
+            pending.binance_order_id.as_deref(),
+            pending.client_order_id.as_deref(),
+            &pending.side,
+            delta_qty,
+            Some(fill_price),
+            Some(delta_qty * fill_price),
+            "FILLED",
+            None,
+            &json!({ "pending_order_id": pending.id, "limit_price": pending.limit_price.to_string() }),
+        )
+        .await;
+
+        Some((total_qty, weighted_px))
+    }
+
+    async fn update_position_pending_state(
+        &self,
+        pending: &CopyTradePendingOrder,
+        pending_qty: Option<Decimal>,
+        pending_status: Option<&str>,
+    ) {
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            r#"
+            UPDATE copy_trade_positions
+            SET pending_qty = ?1, pending_status = ?2, updated_at = ?3
+            WHERE trader_id = ?4 AND sub_pos_id = ?5 AND is_deleted = 0
+            "#,
+        )
+        .bind(pending_qty.map(|d| d.to_string()))
+        .bind(pending_status)
+        .bind(&now_str)
+        .bind(pending.trader_id)
+        .bind(&pending.sub_pos_id)
+        .execute(&self.pool)
+        .await;
+    }
+
+    pub async fn poll_once(&self) -> usize {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_pending_orders
+            WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let pendings: Vec<CopyTradePendingOrder> = rows.iter().map(row_to_pending_order).collect();
+        let mut processed = 0usize;
+
+        for pending in pendings {
+            processed += 1;
+            self.reconcile_one(&pending).await;
+        }
+        processed
+    }
+
+    async fn reconcile_one(&self, pending: &CopyTradePendingOrder) {
+        let lock = self.symbol_locks.get(&pending.binance_symbol).await;
+        let _guard = lock.lock().await;
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        let query_res = self
+            .binance
+            .query_order(
+                &pending.binance_symbol,
+                pending.binance_order_id.as_deref(),
+                pending.client_order_id.as_deref(),
+            )
+            .await;
+
+        if !query_res.success {
+            // If expired and query keeps failing, still attempt cancel / mark expired
+            if now >= pending.expire_at {
+                self.handle_expire(pending, pending.filled_limit_qty, pending.limit_price)
+                    .await;
+            } else {
+                tracing::debug!(
+                    pending_id = pending.id,
+                    symbol = %pending.binance_symbol,
+                    error = ?query_res.error,
+                    "Failed querying pending Binance limit order"
+                );
+            }
+            return;
+        }
+
+        let order_status = query_res
+            .data
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("NEW")
+            .to_uppercase();
+        let cum_filled = Self::safe_decimal(query_res.data.get("executedQty"));
+        let avg_px = Self::safe_decimal(query_res.data.get("avgPrice"));
+        let order_px = Self::safe_decimal(query_res.data.get("price"));
+        let effective_px = if avg_px > Decimal::ZERO {
+            avg_px
+        } else if order_px > Decimal::ZERO {
+            order_px
+        } else {
+            pending.limit_price
+        };
+
+        let delta_filled = (cum_filled - pending.filled_limit_qty).max(Decimal::ZERO);
+        let remaining_after = (pending.pending_qty - cum_filled).max(Decimal::ZERO);
+
+        if delta_filled > Decimal::ZERO {
+            let pos_update = self
+                .apply_fill_to_position(
+                    pending,
+                    delta_filled,
+                    effective_px,
+                    remaining_after,
+                    if order_status == "FILLED" || remaining_after <= Decimal::ZERO {
+                        Some("FILLED")
+                    } else {
+                        Some("PARTIAL")
+                    },
+                )
+                .await;
+
+            if order_status == "FILLED" || remaining_after <= Decimal::ZERO {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_pending_orders
+                    SET status = 'FILLED', filled_limit_qty = ?1, limit_avg_price = ?2, updated_at = ?3
+                    WHERE id = ?4
+                    "#,
+                )
+                .bind(cum_filled.to_string())
+                .bind(effective_px.to_string())
+                .bind(&now_str)
+                .bind(pending.id)
+                .execute(&self.pool)
+                .await;
+
+                let summary_line = pos_update
+                    .map(|(tq, wp)| format!("\n📦 最新总仓位: <code>{tq}</code> | 新均价: <code>{wp:.4}</code>"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "✅ <b>【币安自动跟单 - 挂单补齐成交】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     🪙 标的代码: <code>{}</code> ({})\n\
+                     📊 补齐数量: <code>{}</code> @ <code>{}</code>{summary_line}\n\
+                     ⏱ 成交时间: {} (GMT+8)\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    pending.binance_symbol,
+                    pending.side,
+                    delta_filled,
+                    effective_px,
+                    crate::services::notifier::format_gmt8(now)
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            }
+        }
+
+        if order_status == "FILLED" {
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_pending_orders
+                SET status = 'FILLED', filled_limit_qty = ?1, limit_avg_price = ?2, updated_at = ?3
+                WHERE id = ?4
+                "#,
+            )
+            .bind(cum_filled.to_string())
+            .bind(effective_px.to_string())
+            .bind(&now_str)
+            .bind(pending.id)
+            .execute(&self.pool)
+            .await;
+            self.update_position_pending_state(pending, Some(Decimal::ZERO), Some("FILLED"))
+                .await;
+            return;
+        }
+
+        if matches!(
+            order_status.as_str(),
+            "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED"
+        ) {
+            let final_status = if order_status == "CANCELED" || order_status == "CANCELLED" {
+                "CANCELLED"
+            } else if order_status == "EXPIRED" {
+                "EXPIRED"
+            } else {
+                "FAILED"
+            };
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_pending_orders
+                SET status = ?1, filled_limit_qty = ?2, limit_avg_price = ?3, updated_at = ?4
+                WHERE id = ?5
+                "#,
+            )
+            .bind(final_status)
+            .bind(cum_filled.to_string())
+            .bind((effective_px > Decimal::ZERO).then(|| effective_px.to_string()))
+            .bind(&now_str)
+            .bind(pending.id)
+            .execute(&self.pool)
+            .await;
+            self.update_position_pending_state(pending, Some(Decimal::ZERO), Some(final_status))
+                .await;
+            return;
+        }
+
+        // Order is still NEW or PARTIALLY_FILLED on Binance
+        if cum_filled > pending.filled_limit_qty {
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_pending_orders
+                SET status = 'PARTIAL', filled_limit_qty = ?1, limit_avg_price = ?2, updated_at = ?3
+                WHERE id = ?4
+                "#,
+            )
+            .bind(cum_filled.to_string())
+            .bind(effective_px.to_string())
+            .bind(&now_str)
+            .bind(pending.id)
+            .execute(&self.pool)
+            .await;
+        }
+
+        if now >= pending.expire_at {
+            self.handle_expire(pending, cum_filled, effective_px).await;
+        }
+    }
+
+    async fn handle_expire(
+        &self,
+        pending: &CopyTradePendingOrder,
+        known_filled: Decimal,
+        known_px: Decimal,
+    ) {
+        let cancel_res = self
+            .binance
+            .cancel_order(
+                &pending.binance_symbol,
+                pending.binance_order_id.as_deref(),
+                pending.client_order_id.as_deref(),
+            )
+            .await;
+
+        let mut latest_filled = known_filled;
+        let mut latest_px = known_px;
+        if cancel_res.success {
+            let exec_from_cancel = Self::safe_decimal(cancel_res.data.get("executedQty"));
+            if exec_from_cancel > latest_filled {
+                let extra = exec_from_cancel - latest_filled;
+                let px = Self::safe_decimal(cancel_res.data.get("avgPrice"));
+                let fill_px = if px > Decimal::ZERO { px } else { pending.limit_price };
+                latest_filled = exec_from_cancel;
+                latest_px = fill_px;
+                let _ = self
+                    .apply_fill_to_position(
+                        pending,
+                        extra,
+                        fill_px,
+                        (pending.pending_qty - latest_filled).max(Decimal::ZERO),
+                        Some("PARTIAL"),
+                    )
+                    .await;
+            }
+        }
+
+        let mut unfilled_qty = (pending.pending_qty - latest_filled).max(Decimal::ZERO);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut final_status = "EXPIRED";
+
+        if self.settings.copy_limit_expire_fallback_market && unfilled_qty > Decimal::ZERO {
+            if let Some(rules) = self.binance.get_symbol_rules(&pending.binance_symbol).await {
+                let mkt_px = self
+                    .binance
+                    .get_symbol_price(&pending.binance_symbol)
+                    .await
+                    .unwrap_or(pending.limit_price);
+                unfilled_qty = format_quantity(unfilled_qty, rules.step_size);
+                if unfilled_qty >= rules.min_qty && unfilled_qty * mkt_px >= rules.min_notional {
+                    let mkt_res = self
+                        .binance
+                        .place_market_order(
+                            &pending.binance_symbol,
+                            &pending.side,
+                            unfilled_qty,
+                            "BOTH",
+                            false,
+                        )
+                        .await;
+                    if mkt_res.success {
+                        let fill_px = Self::safe_decimal(mkt_res.data.get("avgPrice"));
+                        let used_px = if fill_px > Decimal::ZERO { fill_px } else { mkt_px };
+                        let _ = self
+                            .apply_fill_to_position(
+                                pending,
+                                unfilled_qty,
+                                used_px,
+                                Decimal::ZERO,
+                                Some("EXPIRED_FILLED"),
+                            )
+                            .await;
+                        self.insert_order_log(
+                            pending.trader_id,
+                            &pending.sub_pos_id,
+                            "LIMIT_EXPIRE_MARKET",
+                            &pending.binance_symbol,
+                            mkt_res.data.get("orderId").and_then(|v| v.as_str()),
+                            mkt_res.data.get("clientOrderId").and_then(|v| v.as_str()),
+                            &pending.side,
+                            unfilled_qty,
+                            Some(used_px),
+                            Some(unfilled_qty * used_px),
+                            "FILLED",
+                            None,
+                            &mkt_res.data,
+                        )
+                        .await;
+                        final_status = "EXPIRED_FILLED";
+                    }
+                } else {
+                    let padded = calculate_order_quantity(
+                        rules.min_notional,
+                        mkt_px,
+                        rules.min_qty,
+                        rules.step_size,
+                        rules.min_notional,
+                    );
+                    tracing::info!(
+                        symbol = %pending.binance_symbol,
+                        unfilled_qty = %unfilled_qty,
+                        min_viable = %padded,
+                        "Expired pending remainder below min_notional, skipping fallback market"
+                    );
+                }
+            }
+        }
+
+        let _ = sqlx::query(
+            r#"
+            UPDATE copy_trade_pending_orders
+            SET status = ?1, filled_limit_qty = ?2, limit_avg_price = ?3, updated_at = ?4
+            WHERE id = ?5
+            "#,
+        )
+        .bind(final_status)
+        .bind(latest_filled.to_string())
+        .bind((latest_px > Decimal::ZERO).then(|| latest_px.to_string()))
+        .bind(&now_str)
+        .bind(pending.id)
+        .execute(&self.pool)
+        .await;
+
+        self.update_position_pending_state(pending, Some(Decimal::ZERO), Some(final_status))
+            .await;
+
+        if final_status == "EXPIRED" {
+            self.insert_order_log(
+                pending.trader_id,
+                &pending.sub_pos_id,
+                "LIMIT_EXPIRE",
+                &pending.binance_symbol,
+                pending.binance_order_id.as_deref(),
+                pending.client_order_id.as_deref(),
+                &pending.side,
+                unfilled_qty,
+                Some(pending.limit_price),
+                None,
+                "SKIPPED",
+                Some("Limit pending order expired and cancelled"),
+                &cancel_res.raw,
+            )
+            .await;
+
+            let msg = format!(
+                "🕒 <b>【币安自动跟单 - 挂单超时已撤单】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 🪙 标的代码: <code>{}</code> ({})\n\
+                 🎯 原定挂单价: <code>{}</code>\n\
+                 📊 撤单剩余量: <code>{}</code> (已补齐: <code>{}</code>)\n\
+                 ⏱ 处理时间: {} (GMT+8)\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                pending.binance_symbol,
+                pending.side,
+                pending.limit_price,
+                unfilled_qty,
+                latest_filled,
+                crate::services::notifier::format_gmt8(now)
+            );
+            self.notifier.send_html_message(&msg).await;
+        }
+    }
+
+    /// Cancel all active pending limit orders for a sub_pos_id (and optionally same trader/symbol on full CLOSE).
+    pub async fn cancel_for_sub_pos(
+        &self,
+        trader_id: i64,
+        sub_pos_id: &str,
+        binance_symbol_fallback: Option<&str>,
+    ) -> usize {
+        let mut rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_pending_orders
+            WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(trader_id)
+        .bind(sub_pos_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        if rows.is_empty() {
+            if let Some(sym) = binance_symbol_fallback {
+                rows = sqlx::query(
+                    r#"
+                    SELECT * FROM copy_trade_pending_orders
+                    WHERE trader_id = ?1 AND binance_symbol = ?2 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                    ORDER BY id ASC
+                    "#,
+                )
+                .bind(trader_id)
+                .bind(sym)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+            }
+        }
+
+        let pendings: Vec<CopyTradePendingOrder> = rows.iter().map(row_to_pending_order).collect();
+        let mut cancelled_count = 0usize;
+        let now_str = Utc::now().to_rfc3339();
+
+        for pending in pendings {
+            let cancel_res = self
+                .binance
+                .cancel_order(
+                    &pending.binance_symbol,
+                    pending.binance_order_id.as_deref(),
+                    pending.client_order_id.as_deref(),
+                )
+                .await;
+
+            let is_missing_order = cancel_res
+                .error
+                .as_deref()
+                .map(|e| e.contains("-2011") || e.contains("Unknown order"))
+                .unwrap_or(false);
+
+            if !cancel_res.success && !is_missing_order {
+                let err_msg = cancel_res
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Cancel order failed".to_string());
+                tracing::warn!(
+                    pending_id = pending.id,
+                    symbol = %pending.binance_symbol,
+                    error = %err_msg,
+                    "Failed cancelling pending order; enqueueing RETRY_CANCEL in outbox"
+                );
+                self.outbox
+                    .enqueue(
+                        &format!("retry_cancel:{}", pending.id),
+                        "RETRY_CANCEL",
+                        json!({
+                            "symbol": pending.binance_symbol,
+                            "pending_id": pending.id,
+                            "order_id": pending.binance_order_id,
+                            "client_order_id": pending.client_order_id,
+                        }),
+                        6,
+                    )
+                    .await;
+                self.insert_order_log(
+                    pending.trader_id,
+                    &pending.sub_pos_id,
+                    "LIMIT_CANCEL",
+                    &pending.binance_symbol,
+                    pending.binance_order_id.as_deref(),
+                    pending.client_order_id.as_deref(),
+                    &pending.side,
+                    pending.pending_qty,
+                    Some(pending.limit_price),
+                    None,
+                    "FAILED",
+                    Some(&err_msg),
+                    &cancel_res.raw,
+                )
+                .await;
+                continue;
+            }
+
+            let mut filled_qty = pending.filled_limit_qty;
+            if cancel_res.success {
+                let exec_qty = Self::safe_decimal(cancel_res.data.get("executedQty"));
+                if exec_qty > filled_qty {
+                    let delta = exec_qty - filled_qty;
+                    let avg_px = Self::safe_decimal(cancel_res.data.get("avgPrice"));
+                    let fill_px = if avg_px > Decimal::ZERO {
+                        avg_px
+                    } else {
+                        pending.limit_price
+                    };
+                    filled_qty = exec_qty;
+                    let _ = self
+                        .apply_fill_to_position(&pending, delta, fill_px, Decimal::ZERO, Some("CANCELLED"))
+                        .await;
+                }
+            }
+
+            let cancelled_qty = (pending.pending_qty - filled_qty).max(Decimal::ZERO);
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_pending_orders
+                SET status = 'CANCELLED', filled_limit_qty = ?1, updated_at = ?2
+                WHERE id = ?3
+                "#,
+            )
+            .bind(filled_qty.to_string())
+            .bind(&now_str)
+            .bind(pending.id)
+            .execute(&self.pool)
+            .await;
+
+            self.update_position_pending_state(&pending, Some(Decimal::ZERO), Some("CANCELLED"))
+                .await;
+
+            self.insert_order_log(
+                pending.trader_id,
+                &pending.sub_pos_id,
+                "LIMIT_CANCEL",
+                &pending.binance_symbol,
+                pending.binance_order_id.as_deref(),
+                pending.client_order_id.as_deref(),
+                &pending.side,
+                cancelled_qty,
+                Some(pending.limit_price),
+                None,
+                "CANCELLED",
+                Some("Cancelled on trader close/reduce/add"),
+                &cancel_res.data,
+            )
+            .await;
+
+            cancelled_count += 1;
+        }
+
+        cancelled_count
+    }
+
+    /// Sweep open orders on Binance that carry the system `okx_` clientOrderId prefix
+    /// but are no longer tracked as active pending orders for an open target symbol.
+    pub async fn sweep_orphan_open_orders(&self, open_target_symbols: &HashSet<String>) -> usize {
+        let open_orders = self.binance.query_open_orders(None).await;
+        if open_orders.is_empty() {
+            return 0;
+        }
+
+        let active_rows = sqlx::query_as::<_, (Option<String>, Option<String>, String)>(
+            "SELECT binance_order_id, client_order_id, binance_symbol FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let mut active_oids: HashSet<String> = HashSet::new();
+        let mut active_cids: HashSet<String> = HashSet::new();
+        for (oid, cid, _) in active_rows {
+            if let Some(o) = oid.filter(|s| !s.is_empty()) {
+                active_oids.insert(o);
+            }
+            if let Some(c) = cid.filter(|s| !s.is_empty()) {
+                active_cids.insert(c);
+            }
+        }
+
+        let mut cancelled = 0usize;
+        for ord in open_orders {
+            let cid = ord
+                .get("clientOrderId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !cid.starts_with("okx_") {
+                continue;
+            }
+            let sym = ord
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            if sym.is_empty() {
+                continue;
+            }
+            let oid_opt = ord
+                .get("orderId")
+                .map(|v| v.to_string().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty());
+
+            let tracked_active = active_cids.contains(&cid)
+                || oid_opt.as_ref().map(|o| active_oids.contains(o)).unwrap_or(false);
+            let symbol_still_open = open_target_symbols.contains(&sym);
+            if tracked_active && symbol_still_open {
+                continue;
+            }
+
+            let lock = self.symbol_locks.get(&sym).await;
+            let _guard = lock.lock().await;
+            let res = self
+                .binance
+                .cancel_order(&sym, oid_opt.as_deref(), Some(&cid))
+                .await;
+            if res.success {
+                cancelled += 1;
+                tracing::warn!(
+                    symbol = %sym,
+                    client_order_id = %cid,
+                    tracked_active,
+                    symbol_still_open,
+                    "Auto-cancelled orphan okx_ open order on Binance"
+                );
+                let msg = format!(
+                    "🧹 <b>【币安自动跟单 - 孤儿挂单已自动撤销】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     🪙 标的代码: <code>{sym}</code>\n\
+                     🔖 订单号: <code>{cid}</code>\n\
+                     ℹ️ 说明: 检测到遗留系统挂单且无对应活跃跟单仓位，已自动撤单。\n\
+                     ━━━━━━━━━━━━━━━━━━━━"
+                );
+                self.notifier.send_html_message(&msg).await;
+            }
+        }
+        cancelled
+    }
+}

@@ -1,0 +1,3347 @@
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+};
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+};
+use chrono::Utc;
+use futures::future::BoxFuture;
+use http_body_util::BodyExt;
+use okx_sentinel_backend::{
+    api::build_router,
+    collectors::{
+        binance::{
+            calculate_order_quantity, format_price, format_quantity, BinanceApi,
+            OrderExecutionResult, SymbolRules,
+        },
+        binance_ws::UserOrderUpdate,
+        okx::OKXExchangeAdapter,
+        okx_ws::OkxWsClient,
+    },
+    config::{parse_symbol_caps, Settings},
+    db::{create_pool, row_to_copy_position, row_to_pending_order},
+    models::{PositionEvent, StandardPositionDTO, TraderPosition},
+    services::{
+        copytrade::CopyTradeService,
+        detector::ChangeDetector,
+        locks::SymbolLockRegistry,
+        martin::{MartinStrategyService, GRID_PCTS, MARTIN_SYMBOL, SAFETY_ORDER_ALLOCATIONS},
+        metrics::MetricsRegistry,
+        notifier::{escape_markdown_v2, format_gmt8, MessageFormatter, NotifierBackend, TelegramNotifier},
+        outbox::OutboxWorker,
+        pending::PendingOrderService,
+        risk::{RiskEngine, RiskVerdict},
+        rules::CopyRuleEngine,
+    },
+    AppState,
+};
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct FakeNotifier {
+    html_messages: Mutex<Vec<String>>,
+}
+
+impl NotifierBackend for FakeNotifier {
+    fn send_position_event(
+        &self,
+        _event: &PositionEvent,
+        _trader_name: &str,
+        _exchange: &str,
+    ) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+
+    fn send_html_message(&self, html_text: &str) -> BoxFuture<'_, bool> {
+        let msg = html_text.to_string();
+        Box::pin(async move {
+            self.html_messages.lock().await.push(msg);
+            true
+        })
+    }
+}
+
+struct FakeBinance {
+    prices: Mutex<HashMap<String, Decimal>>,
+    max_leverages: HashMap<String, i64>,
+    rules: HashMap<String, SymbolRules>,
+    margin_calls: Mutex<Vec<(String, String)>>,
+    leverage_calls: Mutex<Vec<(String, i64)>>,
+    orders: Mutex<Vec<(String, String, Decimal, bool)>>,
+    limit_orders: Mutex<Vec<(String, String, Decimal, Decimal, String)>>,
+    order_states: Mutex<HashMap<String, Value>>,
+    cancelled_orders: Mutex<Vec<String>>,
+    live_positions: Mutex<HashMap<String, Decimal>>,
+    user_trades: Mutex<Vec<Value>>,
+    next_fill_price: Mutex<Option<Decimal>>,
+    fail_position_risk_remaining: Mutex<usize>,
+    fail_market_order_remaining: Mutex<usize>,
+    seq: Mutex<i64>,
+}
+
+impl FakeBinance {
+    fn new() -> Self {
+        let mut prices = HashMap::new();
+        prices.insert("BTCUSDT".into(), Decimal::from(60000));
+        prices.insert("ETHUSDT".into(), Decimal::from(2000));
+        prices.insert("ANTUSDT".into(), Decimal::from(10));
+        prices.insert("HYPEUSDT".into(), Decimal::from(20));
+
+        let mut max_leverages = HashMap::new();
+        max_leverages.insert("BTCUSDT".into(), 150);
+        max_leverages.insert("ETHUSDT".into(), 100);
+        max_leverages.insert("ANTUSDT".into(), 50);
+        max_leverages.insert("HYPEUSDT".into(), 20);
+
+        let mut rules = HashMap::new();
+        rules.insert(
+            "BTCUSDT".into(),
+            SymbolRules {
+                min_qty: Decimal::from_str("0.001").unwrap(),
+                step_size: Decimal::from_str("0.001").unwrap(),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.1").unwrap(),
+            },
+        );
+        rules.insert(
+            "ETHUSDT".into(),
+            SymbolRules {
+                min_qty: Decimal::from_str("0.001").unwrap(),
+                step_size: Decimal::from_str("0.001").unwrap(),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.01").unwrap(),
+            },
+        );
+        rules.insert(
+            "ANTUSDT".into(),
+            SymbolRules {
+                min_qty: Decimal::from_str("0.1").unwrap(),
+                step_size: Decimal::from_str("0.1").unwrap(),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.001").unwrap(),
+            },
+        );
+        rules.insert(
+            "HYPEUSDT".into(),
+            SymbolRules {
+                min_qty: Decimal::from_str("0.01").unwrap(),
+                step_size: Decimal::from_str("0.01").unwrap(),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.001").unwrap(),
+            },
+        );
+
+        Self {
+            prices: Mutex::new(prices),
+            max_leverages,
+            rules,
+            margin_calls: Mutex::new(vec![]),
+            leverage_calls: Mutex::new(vec![]),
+            orders: Mutex::new(vec![]),
+            limit_orders: Mutex::new(vec![]),
+            order_states: Mutex::new(HashMap::new()),
+            cancelled_orders: Mutex::new(vec![]),
+            live_positions: Mutex::new(HashMap::new()),
+            user_trades: Mutex::new(vec![]),
+            next_fill_price: Mutex::new(None),
+            fail_position_risk_remaining: Mutex::new(0),
+            fail_market_order_remaining: Mutex::new(0),
+            seq: Mutex::new(1000),
+        }
+    }
+}
+
+impl BinanceApi for FakeBinance {
+    fn has_credentials(&self) -> bool {
+        true
+    }
+
+    fn get_exchange_info(&self) -> BoxFuture<'_, HashMap<String, Value>> {
+        let map: HashMap<String, Value> = self
+            .rules
+            .keys()
+            .map(|k| (k.clone(), json!({ "symbol": k, "status": "TRADING" })))
+            .collect();
+        Box::pin(async move { map })
+    }
+
+    fn get_symbol_rules(&self, symbol: &str) -> BoxFuture<'_, Option<SymbolRules>> {
+        let r = self.rules.get(symbol).cloned();
+        Box::pin(async move { r })
+    }
+
+    fn get_symbol_price(&self, symbol: &str) -> BoxFuture<'_, Option<Decimal>> {
+        let sym = symbol.to_string();
+        Box::pin(async move { self.prices.lock().await.get(&sym).copied() })
+    }
+
+    fn get_symbol_max_leverage(&self, symbol: &str) -> BoxFuture<'_, i64> {
+        let lev = self.max_leverages.get(symbol).copied().unwrap_or(20);
+        Box::pin(async move { lev })
+    }
+
+    fn set_margin_type(&self, symbol: &str, margin_type: &str) -> BoxFuture<'_, bool> {
+        let s = symbol.to_string();
+        let m = margin_type.to_string();
+        Box::pin(async move {
+            self.margin_calls.lock().await.push((s, m));
+            true
+        })
+    }
+
+    fn set_leverage(&self, symbol: &str, leverage: i64) -> BoxFuture<'_, i64> {
+        let s = symbol.to_string();
+        Box::pin(async move {
+            self.leverage_calls.lock().await.push((s, leverage));
+            leverage
+        })
+    }
+
+    fn place_market_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        quantity: Decimal,
+        position_side: &str,
+        reduce_only: bool,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        self.place_market_order_with_cid(symbol, side, quantity, position_side, reduce_only, None)
+    }
+
+    fn place_market_order_with_cid(
+        &self,
+        symbol: &str,
+        side: &str,
+        quantity: Decimal,
+        _position_side: &str,
+        reduce_only: bool,
+        client_order_id: Option<&str>,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        let sym = symbol.to_string();
+        let side_s = side.to_string();
+        let cid_opt = client_order_id.map(|s| s.to_string());
+        Box::pin(async move {
+            {
+                let mut fail_cnt = self.fail_market_order_remaining.lock().await;
+                if *fail_cnt > 0 {
+                    *fail_cnt -= 1;
+                    return OrderExecutionResult {
+                        success: false,
+                        data: json!({}),
+                        error: Some("simulated transient error".into()),
+                        raw: json!({ "code": -1001, "msg": "simulated transient error" }),
+                    };
+                }
+            }
+            let mut seq = self.seq.lock().await;
+            *seq += 1;
+            let oid = *seq;
+            let cid = cid_opt.unwrap_or_else(|| format!("cid_{oid}"));
+
+            let fill_px = self
+                .next_fill_price
+                .lock()
+                .await
+                .unwrap_or_else(|| Decimal::ZERO);
+            let px = if fill_px > Decimal::ZERO {
+                fill_px
+            } else {
+                self.prices
+                    .lock()
+                    .await
+                    .get(&sym)
+                    .copied()
+                    .unwrap_or(Decimal::ONE)
+            };
+
+            let delta = if side_s == "BUY" { quantity } else { -quantity };
+            {
+                let mut lp = self.live_positions.lock().await;
+                let entry = lp.entry(sym.clone()).or_insert(Decimal::ZERO);
+                *entry += delta;
+            }
+            self.orders
+                .lock()
+                .await
+                .push((sym.clone(), side_s.clone(), quantity, reduce_only));
+
+            OrderExecutionResult {
+                success: true,
+                data: json!({
+                    "orderId": oid,
+                    "clientOrderId": cid,
+                    "symbol": sym,
+                    "side": side_s,
+                    "executedQty": quantity.to_string(),
+                    "avgPrice": px.to_string(),
+                }),
+                error: None,
+                raw: json!({}),
+            }
+        })
+    }
+
+    fn place_limit_order(
+        &self,
+        symbol: &str,
+        side: &str,
+        quantity: Decimal,
+        price: Decimal,
+        position_side: &str,
+        time_in_force: &str,
+        reduce_only: bool,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        self.place_limit_order_with_cid(
+            symbol,
+            side,
+            quantity,
+            price,
+            position_side,
+            time_in_force,
+            reduce_only,
+            None,
+        )
+    }
+
+    fn place_limit_order_with_cid(
+        &self,
+        symbol: &str,
+        side: &str,
+        quantity: Decimal,
+        price: Decimal,
+        _position_side: &str,
+        time_in_force: &str,
+        reduce_only: bool,
+        client_order_id: Option<&str>,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        let sym = symbol.to_string();
+        let side_s = side.to_string();
+        let tif = time_in_force.to_string();
+        let cid_opt = client_order_id.map(|s| s.to_string());
+        Box::pin(async move {
+            let mut seq = self.seq.lock().await;
+            *seq += 1;
+            let oid = *seq;
+            let oid_str = oid.to_string();
+            let cid = cid_opt.unwrap_or_else(|| format!("cid_lim_{oid}"));
+            self.limit_orders.lock().await.push((
+                sym.clone(),
+                side_s.clone(),
+                quantity,
+                price,
+                tif.clone(),
+            ));
+            let order_val = json!({
+                "orderId": oid,
+                "clientOrderId": cid,
+                "symbol": sym,
+                "side": side_s,
+                "type": "LIMIT",
+                "reduceOnly": reduce_only,
+                "status": "NEW",
+                "price": price.to_string(),
+                "origQty": quantity.to_string(),
+                "executedQty": "0",
+                "avgPrice": "0",
+                "timeInForce": tif,
+            });
+            self.order_states.lock().await.insert(oid_str, order_val.clone());
+            OrderExecutionResult {
+                success: true,
+                data: order_val,
+                error: None,
+                raw: json!({}),
+            }
+        })
+    }
+
+    fn query_order(
+        &self,
+        _symbol: &str,
+        order_id: Option<&str>,
+        client_order_id: Option<&str>,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        let oid = order_id.unwrap_or("").to_string();
+        let cid = client_order_id.unwrap_or("").to_string();
+        Box::pin(async move {
+            let states = self.order_states.lock().await;
+            let found = if !oid.is_empty() {
+                states.get(&oid).cloned()
+            } else {
+                None
+            }
+            .or_else(|| {
+                if cid.is_empty() {
+                    None
+                } else {
+                    states
+                        .values()
+                        .find(|v| v.get("clientOrderId").and_then(|c| c.as_str()) == Some(cid.as_str()))
+                        .cloned()
+                }
+            });
+            if let Some(val) = found {
+                OrderExecutionResult {
+                    success: true,
+                    data: val,
+                    error: None,
+                    raw: json!({}),
+                }
+            } else {
+                OrderExecutionResult {
+                    success: false,
+                    data: json!({}),
+                    error: Some("-2013 Order does not exist".into()),
+                    raw: json!({ "code": -2013 }),
+                }
+            }
+        })
+    }
+
+    fn query_open_orders(&self, _symbol: Option<&str>) -> BoxFuture<'_, Vec<Value>> {
+        Box::pin(async move {
+            self.order_states
+                .lock()
+                .await
+                .values()
+                .filter(|v| matches!(v.get("status").and_then(|s| s.as_str()), Some("NEW" | "PARTIALLY_FILLED")))
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn cancel_order(
+        &self,
+        _symbol: &str,
+        order_id: Option<&str>,
+        client_order_id: Option<&str>,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        let oid = order_id.unwrap_or("").to_string();
+        let cid = client_order_id.unwrap_or("").to_string();
+        Box::pin(async move {
+            let mut states = self.order_states.lock().await;
+            let key = if !oid.is_empty() && states.contains_key(&oid) {
+                oid.clone()
+            } else if !cid.is_empty() {
+                states
+                    .iter()
+                    .find(|(_, v)| v.get("clientOrderId").and_then(|c| c.as_str()) == Some(cid.as_str()))
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_else(|| oid.clone())
+            } else {
+                oid.clone()
+            };
+            self.cancelled_orders.lock().await.push(if !oid.is_empty() { oid } else { cid });
+            let entry = states.entry(key).or_insert_with(|| json!({"executedQty": "0"}));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("status".into(), json!("CANCELED"));
+            }
+            OrderExecutionResult {
+                success: true,
+                data: entry.clone(),
+                error: None,
+                raw: json!({}),
+            }
+        })
+    }
+
+    fn get_position_risk(&self, symbol: Option<&str>) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        let sym = symbol.unwrap_or("").to_string();
+        Box::pin(async move {
+            {
+                let mut fail_cnt = self.fail_position_risk_remaining.lock().await;
+                if *fail_cnt > 0 {
+                    *fail_cnt -= 1;
+                    return Err("simulated binance timeout".into());
+                }
+            }
+            if sym.is_empty() {
+                let lp = self.live_positions.lock().await.clone();
+                let prices = self.prices.lock().await.clone();
+                let list = lp
+                    .into_iter()
+                    .filter(|(_, a)| *a != Decimal::ZERO)
+                    .map(|(s, a)| {
+                        let px = prices.get(&s).copied().unwrap_or(Decimal::ZERO);
+                        json!({
+                            "symbol": s,
+                            "positionAmt": a.to_string(),
+                            "entryPrice": px.to_string(),
+                        })
+                    })
+                    .collect();
+                return Ok(list);
+            }
+            let amt = self
+                .live_positions
+                .lock()
+                .await
+                .get(&sym)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if amt == Decimal::ZERO {
+                return Ok(vec![]);
+            }
+            let px = self
+                .prices
+                .lock()
+                .await
+                .get(&sym)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            Ok(vec![json!({
+                "symbol": sym,
+                "positionAmt": amt.to_string(),
+                "entryPrice": px.to_string(),
+            })])
+        })
+    }
+
+    fn get_account_summary(&self) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            Ok(json!({
+                "totalWalletBalance": "1000",
+                "totalUnrealizedProfit": "0",
+                "availableBalance": "1000",
+                "totalMarginBalance": "1000",
+            }))
+        })
+    }
+
+    fn get_realized_pnl_income(&self, _limit: usize) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async move { Ok(vec![]) })
+    }
+
+    fn get_user_trades(
+        &self,
+        _symbol: &str,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async move { Ok(self.user_trades.lock().await.clone()) })
+    }
+
+    fn modify_limit_order(
+        &self,
+        _symbol: &str,
+        order_id: &str,
+        side: &str,
+        quantity: Decimal,
+        price: Decimal,
+    ) -> BoxFuture<'_, OrderExecutionResult> {
+        let oid = order_id.to_string();
+        let side_s = side.to_string();
+        Box::pin(async move {
+            let mut states = self.order_states.lock().await;
+            let Some(val) = states.get_mut(&oid) else {
+                return OrderExecutionResult {
+                    success: false,
+                    data: json!({}),
+                    error: Some("-2013 Order does not exist".into()),
+                    raw: json!({ "code": -2013 }),
+                };
+            };
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("side".into(), json!(side_s));
+                obj.insert("origQty".into(), json!(quantity.to_string()));
+                obj.insert("price".into(), json!(price.to_string()));
+            }
+            OrderExecutionResult {
+                success: true,
+                data: val.clone(),
+                error: None,
+                raw: json!({}),
+            }
+        })
+    }
+}
+
+fn test_settings(db_path: &str) -> Settings {
+    let mut s = Settings::from_env();
+    s.database_url = db_path.to_string();
+    s.binance_copy_trade_enabled = true;
+    s.binance_target_trader_codes = vec!["TRADER_TEST_1".to_string()];
+    s.binance_notional_multiplier = 10.0;
+    s.binance_max_slippage_pct = 0.05;
+    s.binance_max_open_age_sec = 60;
+    s.binance_max_add_multiplier = 5.0;
+    s.binance_avg_px_drift_warn_pct = 0.01;
+    s.binance_symbol_leverage_caps = parse_symbol_caps("ANTUSDT:20,SOXLUSDT:20");
+    s.admin_password = "test_password".to_string();
+    s.telegram_bot_token = String::new();
+    s.telegram_chat_id = String::new();
+    s.binance_api_key = String::new();
+    s.binance_secret_key = String::new();
+    s.okx_api_key = String::new();
+    s.okx_secret_key = String::new();
+    s.okx_passphrase = String::new();
+    s.okx_ws_auto_subscribe = false;
+    s
+}
+
+fn make_event(
+    event_type: &str,
+    inst_id: &str,
+    pos_side: &str,
+    trigger_price: Decimal,
+    sub_pos_id: &str,
+    pos_size: Option<Decimal>,
+    raw_data: Option<Value>,
+) -> PositionEvent {
+    let now_ms = Utc::now().timestamp_millis();
+    PositionEvent {
+        id: 1,
+        dedup_id: format!("dedup_{event_type}_{sub_pos_id}_{now_ms}"),
+        trader_id: 1,
+        sub_pos_id: sub_pos_id.to_string(),
+        event_type: event_type.to_string(),
+        inst_id: inst_id.to_string(),
+        pos_side: pos_side.to_string(),
+        trigger_price,
+        current_price: None,
+        pos_size,
+        raw_data: raw_data.or_else(|| Some(json!({ "signal_time_ms": now_ms }))),
+        notify_status: "PENDING".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: Utc::now(),
+    }
+}
+
+async fn setup_trader_in_db(pool: &sqlx::SqlitePool) {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted)
+        VALUES (1, 'default', 'okx', 'TRADER_TEST_1', 'YANGMING.C', 1, 3, ?1, ?1, 0)
+        "#,
+    )
+    .bind(&now)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[test]
+fn test_calculate_order_quantity_exact_ceil_padding() {
+    let qty = calculate_order_quantity(
+        Decimal::from(1),
+        Decimal::from(10),
+        Decimal::from_str("0.001").unwrap(),
+        Decimal::from_str("0.001").unwrap(),
+        Decimal::from(5),
+    );
+    assert_eq!(qty, Decimal::from_str("0.500").unwrap());
+    assert!(qty * Decimal::from(10) >= Decimal::from(5));
+}
+
+#[test]
+fn test_markdown_escaping_and_formatter() {
+    let raw = "BTC-USDT-SWAP [10x] +12.5%!";
+    let escaped = escape_markdown_v2(raw);
+    assert!(escaped.contains("\\-"));
+    assert!(escaped.contains("\\["));
+    assert!(escaped.contains("\\+"));
+    assert!(escaped.contains("\\."));
+    assert!(escaped.contains("\\!"));
+
+    let ev = make_event(
+        "OPEN",
+        "BTC-USDT-SWAP",
+        "long",
+        Decimal::from(69000),
+        "SUB_1",
+        Some(Decimal::from(10)),
+        None,
+    );
+    let md = MessageFormatter::format_event_markdown(&ev, "TestTrader", "okx");
+    assert!(md.contains("新开多单"));
+    assert!(md.contains("BTC\\-USDT 永续"));
+}
+
+#[test]
+fn test_change_detector_open_add_reduce_close() {
+    let old_ms = Utc::now().timestamp_millis() - 7_200_000;
+    let dto1 = StandardPositionDTO {
+        sub_pos_id: "S1".into(),
+        inst_id: "ETH-USDT-SWAP".into(),
+        pos_side: "short".into(),
+        open_avg_px: Decimal::from(2000),
+        open_time: old_ms,
+        sub_pos_status: "open".into(),
+        margin_mode: "cross".into(),
+        leverage: Decimal::from(10),
+        mark_px: None,
+        unrealized_pnl: None,
+        pos_size: Some(Decimal::from(10)),
+        raw_data: json!({ "subPos": "10" }),
+    };
+
+    let (evs, closed) = ChangeDetector::detect_changes(1, &HashMap::new(), &[dto1]);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].event_type, "OPEN");
+    assert!(closed.is_empty());
+
+    let mut prev = HashMap::new();
+    prev.insert(
+        "S1".into(),
+        TraderPosition {
+            id: 1,
+            trader_id: 1,
+            sub_pos_id: "S1".into(),
+            inst_id: "ETH-USDT-SWAP".into(),
+            pos_side: "short".into(),
+            open_avg_px: Decimal::from(2000),
+            open_time: old_ms,
+            sub_pos_status: "open".into(),
+            margin_mode: "cross".into(),
+            leverage: Decimal::from(10),
+            raw_data: json!({ "subPos": "10" }),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+    );
+
+    let dto_add = StandardPositionDTO {
+        sub_pos_id: "S1".into(),
+        inst_id: "ETH-USDT-SWAP".into(),
+        pos_side: "short".into(),
+        open_avg_px: Decimal::from(2050),
+        open_time: old_ms,
+        sub_pos_status: "open".into(),
+        margin_mode: "cross".into(),
+        leverage: Decimal::from(10),
+        mark_px: None,
+        unrealized_pnl: None,
+        pos_size: Some(Decimal::from(30)),
+        raw_data: json!({ "subPos": "30" }),
+    };
+    let (add_evs, _) = ChangeDetector::detect_changes(1, &prev, &[dto_add]);
+    assert_eq!(add_evs.len(), 1);
+    assert_eq!(add_evs[0].event_type, "ADD");
+    assert!(add_evs[0].raw_data["signal_time_ms"].as_i64().unwrap() > old_ms);
+
+    let (close_evs, closed_ids) = ChangeDetector::detect_changes(1, &prev, &[]);
+    assert_eq!(close_evs.len(), 1);
+    assert_eq!(close_evs[0].event_type, "CLOSE");
+    assert_eq!(closed_ids, vec!["S1".to_string()]);
+}
+
+#[tokio::test]
+async fn test_copytrade_stale_dynamic_add_cap_drift_reduce_and_concurrency() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // 1. Stale OPEN (120s old > 60s) should be rejected
+    let stale_ms = Utc::now().timestamp_millis() - 120_000;
+    let stale_ev = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2000),
+        "SUB_STALE",
+        Some(Decimal::from(10)),
+        Some(json!({ "openTime": stale_ms.to_string() })),
+    );
+    svc.process_event(&stale_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 0);
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("信号超时拦截")));
+
+    // 2. Fresh OPEN on ETH short @ 2000 (50U -> 0.025 ETH)
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2000), None)
+        .await;
+    let open_ev = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2000),
+        "SUB_1",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&open_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(binance.orders.lock().await[0].2, Decimal::from_str("0.025").unwrap());
+    assert_eq!(binance.leverage_calls.lock().await.len(), 1);
+
+    // 3. In-place ADD: 10 -> 30 (+200% -> 0.050 ETH), no repeat leverage call
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2040), None)
+        .await;
+    binance
+        .prices
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from(2040));
+    let add_ev = make_event(
+        "ADD",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2040),
+        "SUB_1",
+        Some(Decimal::from(30)),
+        Some(json!({
+            "prev_size": "10",
+            "cur_size": "30",
+            "openTime": (Utc::now().timestamp_millis() - 3_600_000).to_string(),
+            "signal_time_ms": Utc::now().timestamp_millis(),
+        })),
+    );
+    svc.process_event(&add_ev, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(binance.orders.lock().await[1].2, Decimal::from_str("0.050").unwrap());
+    assert_eq!(binance.leverage_calls.lock().await.len(), 1);
+
+    // 4. Partial REDUCE by 40% (30 -> 18) -> closes 0.030 ETH, keeps 0.045 ETH open
+    binance
+        .prices
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from(1950));
+    let reduce_ev = make_event(
+        "REDUCE",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(1950),
+        "SUB_1",
+        Some(Decimal::from(18)),
+        Some(json!({ "prev_size": "30", "cur_size": "18" })),
+    );
+    svc.process_event(&reduce_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    let row = sqlx::query(
+        "SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_1' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pos = row_to_copy_position(&row);
+    assert_eq!(pos.status, "open");
+    assert_eq!(pos.binance_qty, Decimal::from_str("0.045").unwrap());
+
+    // 5. Final CLOSE -> closes remaining 0.045
+    let close_ev = make_event(
+        "CLOSE",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(1950),
+        "SUB_1",
+        Some(Decimal::from(18)),
+        None,
+    );
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    let row_closed = sqlx::query(
+        "SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_1' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pos_closed = row_to_copy_position(&row_closed);
+    assert_eq!(pos_closed.status, "closed");
+
+    // 6. Special symbol leverage cap + drift warning on ANTHROPIC-USDT-SWAP -> ANTUSDT (capped at 20x)
+    okx_ws
+        .seed_ticker("ANTHROPIC-USDT-SWAP", Decimal::from(10), None)
+        .await;
+    binance
+        .prices
+        .lock()
+        .await
+        .insert("ANTUSDT".into(), Decimal::from_str("9.8").unwrap());
+    let ant_ev = make_event(
+        "OPEN",
+        "ANTHROPIC-USDT-SWAP",
+        "short",
+        Decimal::from(10),
+        "SUB_ANT",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&ant_ev, "TRADER_TEST_1", "YANGMING.C").await;
+    assert!(binance
+        .leverage_calls
+        .lock()
+        .await
+        .iter()
+        .any(|(s, l)| s == "ANTUSDT" && *l == 20));
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("均价偏离预警")));
+
+    // 7. Concurrent same-symbol events serialized cleanly
+    okx_ws
+        .seed_ticker("BTC-USDT-SWAP", Decimal::from(60000), None)
+        .await;
+    let btc_open = make_event(
+        "OPEN",
+        "BTC-USDT-SWAP",
+        "long",
+        Decimal::from(60000),
+        "BTC_1",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&btc_open, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    let btc_add_1 = make_event(
+        "ADD",
+        "BTC-USDT-SWAP",
+        "long",
+        Decimal::from(60000),
+        "BTC_1",
+        Some(Decimal::from(20)),
+        Some(json!({ "prev_size": "10", "cur_size": "20", "signal_time_ms": Utc::now().timestamp_millis() })),
+    );
+    let btc_add_2 = make_event(
+        "ADD",
+        "BTC-USDT-SWAP",
+        "long",
+        Decimal::from(60000),
+        "BTC_1",
+        Some(Decimal::from(40)),
+        Some(json!({ "prev_size": "20", "cur_size": "40", "signal_time_ms": Utc::now().timestamp_millis() })),
+    );
+    tokio::join!(
+        svc.process_event(&btc_add_1, "TRADER_TEST_1", "YANGMING.C"),
+        svc.process_event(&btc_add_2, "TRADER_TEST_1", "YANGMING.C"),
+    );
+    let btc_row = sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'BTC_1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let btc_pos = row_to_copy_position(&btc_row);
+    assert_eq!(btc_pos.binance_qty, Decimal::from_str("0.004").unwrap());
+}
+
+#[tokio::test]
+async fn test_axum_router_auth_and_endpoints() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let state = AppState::build(pool, settings);
+    let app = build_router(state);
+
+    // 1. /health public
+    let health_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 2. Unauthenticated /api/v1/traders returns 401
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Login sets session cookie
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test_password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 4. Authenticated /api/v1/traders & /api/v1/copytrade/status
+    let traders_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traders_resp.status(), StatusCode::OK);
+    let body_bytes = traders_resp.into_body().collect().await.unwrap().to_bytes();
+    let json_body: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(json_body["code"], 0);
+    assert_eq!(json_body["data"]["total"], 1);
+
+    let ct_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/status")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_resp.status(), StatusCode::OK);
+    let ct_bytes = ct_resp.into_body().collect().await.unwrap().to_bytes();
+    let ct_json: Value = serde_json::from_slice(&ct_bytes).unwrap();
+    assert!(ct_json["data"]["okx_ws"].is_object());
+    assert!(ct_json["data"]["pending_orders_count"].is_number());
+
+    let po_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/pending-orders")
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(po_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_okx_ws_price_parser_and_cache() {
+    let ws = OkxWsClient::new("wss://ws.okx.com:8443/ws/v5/public", true);
+    ws.handle_text_frame("pong").await;
+    ws.handle_text_frame(r#"{"event":"subscribe","arg":{"channel":"tickers","instId":"ETH-USDT-SWAP"}}"#)
+        .await;
+    ws.handle_text_frame(
+        r#"{"arg":{"channel":"tickers","instId":"ETH-USDT-SWAP"},"data":[{"instId":"ETH-USDT-SWAP","last":"2055.5","markPx":"2054.2"}]}"#,
+    )
+    .await;
+
+    let px = ws.get_price("eth-usdt-swap").await.unwrap();
+    assert_eq!(px, Decimal::from_str("2055.5").unwrap());
+
+    let ticker = ws.get_ticker("ETH-USDT-SWAP").await.unwrap();
+    assert_eq!(ticker.mark_px, Some(Decimal::from_str("2054.2").unwrap()));
+}
+
+#[test]
+fn test_format_price_and_favorable_check() {
+    assert_eq!(
+        format_price(Decimal::from_str("10.1234").unwrap(), Decimal::from_str("0.05").unwrap()),
+        Decimal::from_str("10.1").unwrap()
+    );
+    assert!(CopyTradeService::is_favorable_price("BUY", Decimal::from(1990), Decimal::from(2000)));
+    assert!(!CopyTradeService::is_favorable_price("BUY", Decimal::from(2010), Decimal::from(2000)));
+    assert!(CopyTradeService::is_favorable_price("SELL", Decimal::from(2010), Decimal::from(2000)));
+    assert!(!CopyTradeService::is_favorable_price("SELL", Decimal::from(1990), Decimal::from(2000)));
+}
+
+#[tokio::test]
+async fn test_copytrade_favorable_unfavorable_split_and_pending_lifecycle() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.binance_max_slippage_pct = 0.005; // 0.5%: verify spread does NOT block copy-trade
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service.clone(),
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // 1. Favorable BUY even with huge OKX vs Binance spread (should execute 100% market, 0 limit)
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(1950), None)
+        .await;
+    binance
+        .prices
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from(2200)); // >10% spread vs 1950/2000
+    let fav_buy = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2000),
+        "SUB_FAV_LONG",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&fav_buy, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(binance.limit_orders.lock().await.len(), 0);
+
+    // 2. Unfavorable BUY (OKX 2060 > trigger 2000): 50% market + 50% limit @ 2000
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2060), None)
+        .await;
+    binance
+        .prices
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from(2000));
+    let unfav_buy = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2000),
+        "SUB_UNFAV_LONG",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&unfav_buy, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(binance.orders.lock().await[1].2, Decimal::from_str("0.012").unwrap());
+    assert_eq!(binance.limit_orders.lock().await.len(), 1);
+    assert_eq!(binance.limit_orders.lock().await[0].2, Decimal::from_str("0.013").unwrap());
+    assert_eq!(binance.limit_orders.lock().await[0].3, Decimal::from(2000));
+
+    let po_row = sqlx::query(
+        "SELECT * FROM copy_trade_pending_orders WHERE sub_pos_id = 'SUB_UNFAV_LONG' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let po = row_to_pending_order(&po_row);
+    assert_eq!(po.status, "PENDING");
+    let oid = po.binance_order_id.clone().unwrap();
+
+    // 3. Simulate partial fill (0.005) -> poll_once updates position & status PARTIAL
+    {
+        let mut states = binance.order_states.lock().await;
+        let st = states.get_mut(&oid).unwrap().as_object_mut().unwrap();
+        st.insert("status".into(), json!("PARTIALLY_FILLED"));
+        st.insert("executedQty".into(), json!("0.005"));
+        st.insert("avgPrice".into(), json!("2000"));
+    }
+    pending_service.poll_once().await;
+
+    let pos_after_partial = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_UNFAV_LONG'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pos_after_partial.binance_qty, Decimal::from_str("0.017").unwrap());
+    assert_eq!(pos_after_partial.pending_status.as_deref(), Some("PARTIAL"));
+
+    // 4. Simulate complete fill (0.013) -> poll_once completes position & notifies Telegram
+    {
+        let mut states = binance.order_states.lock().await;
+        let st = states.get_mut(&oid).unwrap().as_object_mut().unwrap();
+        st.insert("status".into(), json!("FILLED"));
+        st.insert("executedQty".into(), json!("0.013"));
+        st.insert("avgPrice".into(), json!("2000"));
+    }
+    pending_service.poll_once().await;
+
+    let pos_after_fill = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_UNFAV_LONG'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pos_after_fill.binance_qty, Decimal::from_str("0.025").unwrap());
+    assert_eq!(pos_after_fill.pending_status.as_deref(), Some("FILLED"));
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("挂单补齐成交")));
+
+    // 5. Unfavorable SELL on ANTUSDT (OKX 9.5 < trigger 10.0) -> splits + CANCEL on CLOSE
+    okx_ws
+        .seed_ticker("ANT-USDT-SWAP", Decimal::from_str("9.5").unwrap(), None)
+        .await;
+    let unfav_sell = make_event(
+        "OPEN",
+        "ANT-USDT-SWAP",
+        "short",
+        Decimal::from(10),
+        "SUB_UNFAV_SHORT",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&unfav_sell, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.limit_orders.lock().await.len(), 2);
+
+    let short_po = row_to_pending_order(
+        &sqlx::query("SELECT * FROM copy_trade_pending_orders WHERE sub_pos_id = 'SUB_UNFAV_SHORT'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    let short_oid = short_po.binance_order_id.clone().unwrap();
+
+    // CLOSE triggers cancel of remaining limit order before market close
+    let close_short = make_event(
+        "CLOSE",
+        "ANT-USDT-SWAP",
+        "short",
+        Decimal::from_str("9.5").unwrap(),
+        "SUB_UNFAV_SHORT",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&close_short, "TRADER_TEST_1", "YANGMING.C").await;
+    assert!(binance.cancelled_orders.lock().await.contains(&short_oid));
+    let short_po_after = row_to_pending_order(
+        &sqlx::query("SELECT * FROM copy_trade_pending_orders WHERE id = ?1")
+            .bind(short_po.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(short_po_after.status, "CANCELLED");
+
+    // 6. Expiration test: force pending row expire_at into the past and run poll_once
+    okx_ws
+        .seed_ticker("ANT-USDT-SWAP", Decimal::from_str("9.5").unwrap(), None)
+        .await;
+    let exp_sell = make_event(
+        "OPEN",
+        "ANT-USDT-SWAP",
+        "short",
+        Decimal::from(10),
+        "SUB_EXPIRE_SHORT",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&exp_sell, "TRADER_TEST_1", "YANGMING.C").await;
+    let past_str = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    sqlx::query("UPDATE copy_trade_pending_orders SET expire_at = ?1 WHERE sub_pos_id = 'SUB_EXPIRE_SHORT'")
+        .bind(&past_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pending_service.poll_once().await;
+
+    let exp_po = row_to_pending_order(
+        &sqlx::query("SELECT * FROM copy_trade_pending_orders WHERE sub_pos_id = 'SUB_EXPIRE_SHORT'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(exp_po.status, "EXPIRED");
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("挂单超时已撤单")));
+}
+
+#[tokio::test]
+async fn test_prune_position_events_caps_at_20() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+
+    sqlx::query(
+        "INSERT INTO monitored_traders (user_id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted) VALUES ('default', 'okx', 'T_PRUNE', 'PruneTrader', 1, 3, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for i in 1..=30 {
+        let is_del = if i <= 5 { 1 } else { 0 };
+        sqlx::query(
+            r#"
+            INSERT INTO position_events (
+                user_id, dedup_id, trader_id, sub_pos_id, event_type,
+                inst_id, pos_side, trigger_price, notify_status, is_deleted
+            ) VALUES ('default', ?1, 1, 'SP1', 'OPEN', 'BTC-USDT-SWAP', 'long', '60000', 'SENT', ?2)
+            "#,
+        )
+        .bind(format!("dedup_{i}"))
+        .bind(is_del)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    okx_sentinel_backend::db::prune_position_events(&pool, 20).await;
+
+    let (total_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM position_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(total_cnt, 20);
+
+    let (min_id,): (i64,) = sqlx::query_as("SELECT MIN(id) FROM position_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(min_id, 11);
+}
+
+#[tokio::test]
+async fn test_partial_reduce_never_full_closes_and_sibling_close_partial() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // Open ANTUSDT long @ 10 -> 50U => 5.0 ANT
+    okx_ws
+        .seed_ticker("ANT-USDT-SWAP", Decimal::from(10), None)
+        .await;
+    let open_ev = make_event(
+        "OPEN",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "ANT_SUB_1",
+        Some(Decimal::from(100)),
+        None,
+    );
+    svc.process_event(&open_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ANTUSDT").unwrap(),
+        Decimal::from(5)
+    );
+
+    // 1) Tiny 1% REDUCE (100 -> 99) => desired 0.05 ANT (< min_qty 0.1 and < min_notional $5).
+    // Must SKIP rather than bumping/falling back to full close!
+    let tiny_reduce = make_event(
+        "REDUCE",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "ANT_SUB_1",
+        Some(Decimal::from(99)),
+        Some(json!({ "prev_size": "100", "cur_size": "99" })),
+    );
+    svc.process_event(&tiny_reduce, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ANTUSDT").unwrap(),
+        Decimal::from(5)
+    );
+
+    // 2) REDUCE missing valid prev_size must ALSO SKIP (never full close)
+    let invalid_reduce = make_event(
+        "REDUCE",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "ANT_SUB_1",
+        Some(Decimal::from(50)),
+        Some(json!({})),
+    );
+    svc.process_event(&invalid_reduce, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ANTUSDT").unwrap(),
+        Decimal::from(5)
+    );
+
+    // 3) Valid 40% REDUCE (100 -> 60) => closes 2.0 ANT, keeps 3.0 ANT open
+    let valid_reduce = make_event(
+        "REDUCE",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "ANT_SUB_1",
+        Some(Decimal::from(60)),
+        Some(json!({ "prev_size": "100", "cur_size": "60" })),
+    );
+    svc.process_event(&valid_reduce, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ANTUSDT").unwrap(),
+        Decimal::from(3)
+    );
+
+    // 4) Simulate sibling OKX sub-position still open (60 closed vs 120 still open => close 1/3 = 1.0 ANT, keep 2.0 ANT)
+    sqlx::query(
+        r#"
+        INSERT INTO trader_positions (
+            user_id, trader_id, sub_pos_id, inst_id, pos_side,
+            open_avg_px, open_time, sub_pos_status, margin_mode, leverage, raw_data, is_deleted
+        ) VALUES ('default', 1, 'ANT_SUB_2', 'ANT-USDT-SWAP', 'long', '10', 1000, 'open', 'cross', '10', '{"pos":"120"}', 0)
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let close_one = make_event(
+        "CLOSE",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "ANT_SUB_1",
+        Some(Decimal::from(60)),
+        None,
+    );
+    svc.process_event(&close_one, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+    assert_eq!(binance.orders.lock().await.len(), 3);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ANTUSDT").unwrap(),
+        Decimal::from(2)
+    );
+}
+
+#[tokio::test]
+async fn test_prune_historical_tables_preserves_open_and_caps_closed() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    for _ in 1..=220 {
+        sqlx::query(
+            "INSERT INTO copy_trade_orders (trader_id, sub_pos_id, action, binance_symbol, side, quantity, status, is_deleted) VALUES (1, 'SP', 'OPEN', 'BTCUSDT', 'BUY', '0.01', 'FILLED', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for i in 1..=2 {
+        sqlx::query(
+            "INSERT INTO trader_positions (user_id, trader_id, sub_pos_id, inst_id, pos_side, open_avg_px, open_time, sub_pos_status, margin_mode, leverage, raw_data, is_deleted) VALUES ('default', 1, ?1, 'BTC-USDT-SWAP', 'long', '60000', 1000, 'open', 'cross', '10', '{}', 0)",
+        )
+        .bind(format!("OPEN_TP_{i}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for i in 1..=65 {
+        sqlx::query(
+            "INSERT INTO trader_positions (user_id, trader_id, sub_pos_id, inst_id, pos_side, open_avg_px, open_time, sub_pos_status, margin_mode, leverage, raw_data, is_deleted) VALUES ('default', 1, ?1, 'BTC-USDT-SWAP', 'long', '60000', 1000, 'closed', 'cross', '10', '{}', 0)",
+        )
+        .bind(format!("CLOSED_TP_{i}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    okx_sentinel_backend::db::prune_historical_tables(&pool).await;
+
+    let (orders_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM copy_trade_orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(orders_cnt, 200);
+
+    let (open_tp_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM trader_positions WHERE sub_pos_status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open_tp_cnt, 2);
+
+    let (closed_tp_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM trader_positions WHERE sub_pos_status != 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(closed_tp_cnt, 50);
+}
+
+#[test]
+fn test_close_dedup_id_changes_across_reopen_cycles() {
+    let open_ms = 1_700_000_000_000i64;
+    let t1 = Utc::now() - chrono::Duration::hours(2);
+    let t2 = Utc::now();
+
+    let mut prev1 = HashMap::new();
+    prev1.insert(
+        "S_REOPEN".into(),
+        TraderPosition {
+            id: 1,
+            trader_id: 1,
+            sub_pos_id: "S_REOPEN".into(),
+            inst_id: "BTC-USDT-SWAP".into(),
+            pos_side: "short".into(),
+            open_avg_px: Decimal::from(50000),
+            open_time: open_ms,
+            sub_pos_status: "open".into(),
+            margin_mode: "cross".into(),
+            leverage: Decimal::from(10),
+            raw_data: json!({ "pos": "10" }),
+            created_at: t1,
+            updated_at: t1,
+        },
+    );
+
+    let mut prev2 = HashMap::new();
+    prev2.insert(
+        "S_REOPEN".into(),
+        TraderPosition {
+            id: 1,
+            trader_id: 1,
+            sub_pos_id: "S_REOPEN".into(),
+            inst_id: "BTC-USDT-SWAP".into(),
+            pos_side: "short".into(),
+            open_avg_px: Decimal::from(50000),
+            open_time: open_ms,
+            sub_pos_status: "open".into(),
+            margin_mode: "cross".into(),
+            leverage: Decimal::from(10),
+            raw_data: json!({ "pos": "8" }),
+            created_at: t1,
+            updated_at: t2,
+        },
+    );
+
+    let (ev1, _) = ChangeDetector::detect_changes(1, &prev1, &[]);
+    let (ev2, _) = ChangeDetector::detect_changes(1, &prev2, &[]);
+    assert_eq!(ev1.len(), 1);
+    assert_eq!(ev2.len(), 1);
+    assert_ne!(ev1[0].dedup_id, ev2[0].dedup_id);
+}
+
+#[tokio::test]
+async fn test_orbit_positions_returns_err_without_api_key() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.okx_api_key = String::new();
+    settings.okx_secret_key = String::new();
+    settings.okx_passphrase = String::new();
+
+    let okx = OKXExchangeAdapter::new(&settings);
+    let res = okx.get_orbit_positions("872859615007289344").await;
+    assert!(res.is_err());
+}
+
+#[tokio::test]
+async fn test_close_binance_risk_error_never_marks_closed_and_retries_market_order() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // Open ETH short (0.025 ETH)
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2000), None)
+        .await;
+    let open_ev = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2000),
+        "SUB_RETRY",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&open_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    // Case A: all 3 get_position_risk attempts fail -> DB stays 'open', live position preserved, alert sent
+    *binance.fail_position_risk_remaining.lock().await = 3;
+    let close_ev = make_event(
+        "CLOSE",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(1980),
+        "SUB_RETRY",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    let pos_still_open = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_RETRY'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pos_still_open.status, "open");
+    assert_ne!(
+        *binance.live_positions.lock().await.get("ETHUSDT").unwrap(),
+        Decimal::ZERO
+    );
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("平仓前查仓失败")));
+
+    // Case B: first reduceOnly market order fails, second attempt succeeds via retry
+    *binance.fail_market_order_remaining.lock().await = 1;
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    let pos_closed = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_RETRY'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pos_closed.status, "closed");
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ETHUSDT").unwrap(),
+        Decimal::ZERO
+    );
+}
+
+#[tokio::test]
+async fn test_full_close_converges_full_live_qty_and_closes_all_rows() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance.clone(),
+        notifier,
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // Seed two DB open rows for BTCUSDT totaling 0.010 while live Binance holds -0.015 (drift/manual add)
+    let now = Utc::now().to_rfc3339();
+    for (sub_id, qty) in [("BTC_A", "0.006"), ("BTC_B", "0.004")] {
+        sqlx::query(
+            r#"
+            INSERT INTO copy_trade_positions (
+                user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+                side, binance_qty, open_price, leverage, notional_usd,
+                status, created_at, updated_at, is_deleted
+            ) VALUES ('default', 1, ?1, 'BTC-USDT-SWAP', 'BTCUSDT', 'short', ?2, '60000', 20, '300', 'open', ?3, ?3, 0)
+            "#,
+        )
+        .bind(sub_id)
+        .bind(qty)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("BTCUSDT".into(), Decimal::from_str("-0.015").unwrap());
+
+    let close_ev = make_event(
+        "CLOSE",
+        "BTC-USDT-SWAP",
+        "short",
+        Decimal::from(59000),
+        "BTC_A",
+        Some(Decimal::from(10)),
+        None,
+    );
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    assert_eq!(
+        *binance.live_positions.lock().await.get("BTCUSDT").unwrap(),
+        Decimal::ZERO
+    );
+    let (open_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM copy_trade_positions WHERE binance_symbol = 'BTCUSDT' AND status = 'open'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open_cnt, 0);
+}
+
+#[tokio::test]
+async fn test_orphan_position_reconciler_two_strikes_and_guards() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    let old_created = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+    // 1. Non-target / manual trader position (trader_id = 2, not in target_trader_codes) -> must NEVER be touched
+    sqlx::query(
+        r#"
+        INSERT INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted)
+        VALUES (2, 'default', 'okx', 'NON_TARGET_TRADER', 'Manual', 1, 3, ?1, ?1, 0)
+        "#,
+    )
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES ('default', 2, 'live-ETHUSDT', 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '0.05', '2000', 20, '100', 'open', ?1, ?1, 0)
+        "#,
+    )
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from_str("0.05").unwrap());
+
+    // 2. Trader #1 position on BTCUSDT (currently still open on OKX, and trader last_polled_at is stale)
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES ('default', 1, 'ORPHAN_BTC', 'BTC-USDT-SWAP', 'BTCUSDT', 'short', '0.012', '60000', 20, '720', 'open', ?1, ?1, 0)
+        "#,
+    )
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("BTCUSDT".into(), Decimal::from_str("-0.012").unwrap());
+    sqlx::query(
+        "INSERT INTO trader_positions (user_id, trader_id, sub_pos_id, inst_id, pos_side, open_avg_px, open_time, sub_pos_status, margin_mode, leverage, raw_data, is_deleted) VALUES ('default', 1, 'ORPHAN_BTC', 'BTC-USDT-SWAP', 'short', '60000', 1000, 'open', 'cross', '10', '{}', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Guard A: stale last_polled_at -> 0 closes
+    let stale_poll = (Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+    sqlx::query("UPDATE monitored_traders SET last_polled_at = ?1 WHERE id = 1")
+        .bind(&stale_poll)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 0);
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 0);
+
+    // Guard B: fresh poll, but OKX trader_positions still open -> 0 closes
+    let fresh_poll = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE monitored_traders SET last_polled_at = ?1 WHERE id = 1")
+        .bind(&fresh_poll)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 0);
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 0);
+
+    // Now OKX position is closed in DB, simulating missed CLOSE event
+    sqlx::query("UPDATE trader_positions SET sub_pos_status = 'closed' WHERE sub_pos_id = 'ORPHAN_BTC'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Strike 1: candidate recorded, not closed yet
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 0);
+    assert_ne!(
+        *binance.live_positions.lock().await.get("BTCUSDT").unwrap(),
+        Decimal::ZERO
+    );
+
+    // Strike 2: safety-net triggers full close on BTCUSDT while leaving manual ETHUSDT untouched
+    assert_eq!(svc.reconcile_orphan_positions_inner(2, false).await, 1);
+    assert_eq!(
+        *binance.live_positions.lock().await.get("BTCUSDT").unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ETHUSDT").unwrap(),
+        Decimal::from_str("0.05").unwrap()
+    );
+
+    let btc_row = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'ORPHAN_BTC'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(btc_row.status, "closed");
+
+    let (orphan_log_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM copy_trade_orders WHERE action = 'ORPHAN_CLOSE' AND status = 'FILLED'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(orphan_log_cnt, 1);
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("对账兜底平仓成功")));
+}
+
+#[tokio::test]
+async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.viewer_password = "viewer_readonly_pass".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    // 1. Viewer login -> GET succeeds, POST/DELETE returns 403 and records ACCESS_DENIED audit log
+    let viewer_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "10.0.0.1")
+                .body(Body::from(r#"{"password":"viewer_readonly_pass"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_login.status(), StatusCode::OK);
+    let viewer_cookie = viewer_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let viewer_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::COOKIE, &viewer_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_get.status(), StatusCode::OK);
+
+    let viewer_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/traders/1")
+                .header(header::COOKIE, &viewer_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_del.status(), StatusCode::FORBIDDEN);
+
+    // 2. Brute-force lockout after 5 failed attempts from same IP
+    for _ in 0..5 {
+        let fail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", "10.0.0.99")
+                    .body(Body::from(r#"{"password":"wrong_password"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 6th attempt even with correct admin password must be rate-limited (429)
+    let locked_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "10.0.0.99")
+                .body(Body::from(r#"{"password":"test_password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Admin login, logout invalidates session, audit_logs readable
+    let admin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "10.0.0.2")
+                .body(Body::from(r#"{"password":"test_password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_login.status(), StatusCode::OK);
+    let admin_cookie = admin_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let audit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/audit-logs")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_resp.status(), StatusCode::OK);
+    let audit_bytes = audit_resp.into_body().collect().await.unwrap().to_bytes();
+    let audit_json: Value = serde_json::from_slice(&audit_bytes).unwrap();
+    assert!(audit_json["data"]["total"].as_i64().unwrap() >= 6);
+
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    let after_logout = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_signal_tape_schema_and_prune() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO signal_tape (
+            trader_id, trader_code, event_type, inst_id, pos_side,
+            trigger_price, okx_price, signal_json
+        ) VALUES (1, 'TRADER_TEST_1', 'OPEN', 'BTC-USDT-SWAP', 'short', '60000', '59980', '{}')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    okx_sentinel_backend::db::prune_historical_tables(&pool).await;
+    let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM signal_tape")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cnt, 1);
+}
+
+#[test]
+fn test_format_quantity_non_decimal_step_size() {
+    assert_eq!(
+        format_quantity(Decimal::from_str("12.9").unwrap(), Decimal::from_str("0.5").unwrap()),
+        Decimal::from_str("12.5").unwrap()
+    );
+    assert_eq!(
+        format_quantity(Decimal::from_str("27").unwrap(), Decimal::from(5)),
+        Decimal::from(25)
+    );
+    assert_eq!(
+        format_quantity(Decimal::from_str("4.9").unwrap(), Decimal::from(5)),
+        Decimal::ZERO
+    );
+}
+
+#[tokio::test]
+async fn test_risk_engine_limits_circuit_breaker_and_close_exemption() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk.clone(),
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    ));
+
+    // 1. Manual pause blocks OPEN, but NEVER blocks CLOSE!
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2000), None).await;
+    let open_ev = make_event("OPEN", "ETH-USDT-SWAP", "short", Decimal::from(2000), "RISK_SUB_1", Some(Decimal::from(10)), None);
+    svc.process_event(&open_ev, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+
+    risk.set_manual_paused(true).await.unwrap();
+    let blocked_open = make_event("OPEN", "BTC-USDT-SWAP", "long", Decimal::from(60000), "RISK_BTC_BLK", Some(Decimal::from(10)), None);
+    okx_ws.seed_ticker("BTC-USDT-SWAP", Decimal::from(60000), None).await;
+    svc.process_event(&blocked_open, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 1); // still 1
+
+    let close_ev = make_event("CLOSE", "ETH-USDT-SWAP", "short", Decimal::from(1990), "RISK_SUB_1", Some(Decimal::from(10)), None);
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 2); // CLOSE executed despite manual_paused!
+
+    // 2. Consecutive failure circuit breaker (default threshold = 5)
+    risk.set_manual_paused(false).await.unwrap();
+    for i in 1..=4 {
+        assert!(risk.record_order_failure(&format!("err{i}")).await.is_none());
+    }
+    assert!(risk.record_order_failure("err5").await.is_some());
+    let cb_verdict = risk.evaluate_pre_trade(false).await;
+    assert!(matches!(cb_verdict, RiskVerdict::Reject { ref code, .. } if code == "CIRCUIT_BROKEN"));
+    assert_eq!(risk.evaluate_pre_trade(true).await, RiskVerdict::Approve);
+
+    // 3. Reset circuit restores approval
+    risk.reset_circuit().await.unwrap();
+    assert_eq!(risk.evaluate_pre_trade(false).await, RiskVerdict::Approve);
+}
+
+#[tokio::test]
+async fn test_outbox_unknown_order_and_retry_close_compensation() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let _settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks,
+    ));
+
+    // 1. Seed a live ETHUSDT short position and open copy_trade_positions row
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from_str("-0.05").unwrap());
+    let now_str = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, created_at, updated_at, is_deleted) VALUES ('default', 1, 'UNK_SUB', 'ETH-USDT-SWAP', 'ETHUSDT', 'short', '0.05', '2000', 20, '100', 'open', ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed UNKNOWN close order that actually never reached exchange (-2013)
+    let unk_cid = "okx_c_unknown123456";
+    sqlx::query(
+        "INSERT INTO copy_trade_orders (user_id, trader_id, sub_pos_id, action, binance_symbol, client_order_id, side, quantity, status, created_at, updated_at, is_deleted) VALUES ('default', 1, 'UNK_SUB', 'CLOSE', 'ETHUSDT', ?1, 'BUY', '0.05', 'UNKNOWN', ?2, ?2, 0)",
+    )
+    .bind(unk_cid)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    outbox
+        .enqueue(
+            &format!("qry_unk:{unk_cid}"),
+            "QUERY_UNKNOWN_ORDER",
+            json!({
+                "symbol": "ETHUSDT",
+                "client_order_id": unk_cid,
+                "is_close": true,
+                "trader_id": 1,
+                "sub_pos_id": "UNK_SUB",
+            }),
+            6,
+        )
+        .await;
+
+    // First pass resolves UNKNOWN (-2013) -> FAILED and enqueues RETRY_CLOSE
+    assert_eq!(outbox.process_due_jobs().await, 1);
+    // Second pass executes RETRY_CLOSE -> closes live Binance ETHUSDT position!
+    assert_eq!(outbox.process_due_jobs().await, 1);
+
+    assert_eq!(
+        *binance.live_positions.lock().await.get("ETHUSDT").unwrap(),
+        Decimal::ZERO
+    );
+    let pos_closed = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'UNK_SUB'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(pos_closed.status, "closed");
+    assert!(notifier
+        .html_messages
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.contains("补偿重试平仓成功")));
+}
+
+#[tokio::test]
+async fn test_orphan_pending_order_sweep_only_cancels_okx_prefix() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = PendingOrderService::new(
+        pool.clone(),
+        settings,
+        binance.clone(),
+        notifier,
+        symbol_locks,
+        outbox,
+    );
+
+    // Seed 2 open orders on FakeBinance: one system `okx_...` orphan order and one manual user order
+    {
+        let mut states = binance.order_states.lock().await;
+        states.insert(
+            "9001".into(),
+            json!({
+                "orderId": 9001,
+                "clientOrderId": "okx_l_orphanorder99",
+                "symbol": "ETHUSDT",
+                "side": "SELL",
+                "status": "NEW",
+            }),
+        );
+        states.insert(
+            "9002".into(),
+            json!({
+                "orderId": 9002,
+                "clientOrderId": "manual_user_order_1",
+                "symbol": "ETHUSDT",
+                "side": "SELL",
+                "status": "NEW",
+            }),
+        );
+    }
+
+    let swept = pending_service.sweep_orphan_open_orders(&HashSet::new()).await;
+    assert_eq!(swept, 1);
+
+    let cancelled = binance.cancelled_orders.lock().await.clone();
+    assert!(cancelled.contains(&"9001".to_string()));
+    assert!(!cancelled.contains(&"9002".to_string()));
+}
+
+#[tokio::test]
+async fn test_emergency_control_endpoints_rbac_and_audit() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.viewer_password = "viewer_readonly_pass".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    let admin_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test_password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let admin_cookie = admin_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Pause copytrade
+    let pause_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/copytrade/risk/pause")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+
+    // Verify GET /api/v1/copytrade/risk reflects manual_paused=true
+    let get_risk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/risk")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_risk.status(), StatusCode::OK);
+    let body_bytes = get_risk.into_body().collect().await.unwrap().to_bytes();
+    let risk_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(risk_json["data"]["manual_paused"], true);
+
+    // Verify audit_logs captured PAUSE_COPY
+    let (audit_cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs WHERE action = 'PAUSE_COPY'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_cnt, 1);
+}
+
+#[tokio::test]
+async fn test_copy_rule_engine_filters_sizing_and_close_exemption() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    risk.ensure_initialized().await;
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let rules = Arc::new(okx_sentinel_backend::services::rules::CopyRuleEngine::new(
+        pool.clone(),
+    ));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        rules.clone(),
+        metrics.clone(),
+    ));
+
+    rules
+        .update_config(okx_sentinel_backend::services::rules::CopyRuleConfig {
+            direction_filter: "LONG_ONLY".to_string(),
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec!["antusdt".to_string()],
+        })
+        .await
+        .unwrap();
+
+    // 1. Blacklisted symbol ANTUSDT -> skipped
+    okx_ws
+        .seed_ticker("ANT-USDT-SWAP", Decimal::from(10), None)
+        .await;
+    let ant_open = make_event(
+        "OPEN",
+        "ANT-USDT-SWAP",
+        "long",
+        Decimal::from(10),
+        "RULE_ANT",
+        Some(Decimal::from(100)),
+        None,
+    );
+    svc.process_event(&ant_open, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 0);
+
+    // 2. Short signal filtered by LONG_ONLY -> skipped
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2000), None).await;
+    let eth_short = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2000),
+        "RULE_ETH_SHORT",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&eth_short, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 0);
+    assert_eq!(metrics.snapshot().orders_skipped, 2);
+
+    // 3. Long ETHUSDT -> allowed using default multiplier (10 * 5 = 50U => 0.025 ETH @ 2000)
+    let eth_long = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2000),
+        "RULE_ETH_LONG",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&eth_long, "TRADER_TEST_1", "YANGMING.C").await;
+    {
+        let orders = binance.orders.lock().await;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].1, "BUY");
+        assert_eq!(orders[0].2, Decimal::from_str("0.025").unwrap());
+    }
+
+    // 4. Even if rules tighten to BTC-only whitelist + SHORT_ONLY, CLOSE on ETH long still executes!
+    rules
+        .update_config(okx_sentinel_backend::services::rules::CopyRuleConfig {
+            direction_filter: "SHORT_ONLY".to_string(),
+            symbol_whitelist: vec!["BTCUSDT".to_string()],
+            symbol_blacklist: vec!["ETHUSDT".to_string()],
+        })
+        .await
+        .unwrap();
+
+    let eth_close = make_event(
+        "CLOSE",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2050),
+        "RULE_ETH_LONG",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&eth_close, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn test_metrics_registry_percentiles_and_summary_api() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "admin-pass-metrics".to_string();
+    let pool = create_pool(&settings.database_url).await.unwrap();
+    let state = AppState::build(pool.clone(), settings);
+
+    for ms in [100u64, 200, 300, 400, 1000] {
+        state.metrics.record_signal_latency_ms(ms);
+    }
+    state.metrics.record_slippage_bps(10.0);
+    state.metrics.record_slippage_bps(20.0);
+    state.metrics.inc_order_filled();
+    state.metrics.inc_order_filled();
+    state.metrics.inc_order_filled();
+    state.metrics.inc_order_failed();
+    state.metrics.inc_order_skipped();
+    state.metrics.inc_risk_rejected();
+    state.metrics.inc_okx_poll_error();
+    state.metrics.inc_okx_poll_error();
+
+    let snap = state.metrics.snapshot();
+    assert_eq!(snap.signal_latency_p50_ms, Some(300));
+    assert_eq!(snap.signal_latency_p95_ms, Some(1000));
+    assert_eq!(snap.avg_slippage_bps, Some(15.0));
+    assert_eq!(snap.order_success_rate_pct, Some(75.0));
+    assert_eq!(snap.risk_rejected, 1);
+    assert_eq!(snap.okx_poll_errors, 2);
+
+    let app = build_router(state);
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"admin-pass-metrics"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/metrics/summary")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(val["data"]["signal_latency_p50_ms"], 300);
+    assert_eq!(val["data"]["signal_latency_p95_ms"], 1000);
+    assert_eq!(val["data"]["order_success_rate_pct"], 75.0);
+}
+
+#[tokio::test]
+async fn test_notifier_gmt8_format_and_alert_cooldown() {
+    let dt = chrono::DateTime::parse_from_rfc3339("2026-01-01T16:30:05Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(format_gmt8(dt), "01-02 00:30:05");
+
+    let mut settings = Settings::from_env();
+    settings.telegram_bot_token = "".to_string();
+    settings.telegram_chat_id = "".to_string();
+    let notifier = TelegramNotifier::new(&settings);
+
+    assert!(notifier.send_alert_with_cooldown("ws_disconnect", 300, "alert 1").await);
+    assert!(!notifier.send_alert_with_cooldown("ws_disconnect", 300, "alert 2 suppressed").await);
+    assert!(notifier.send_alert_with_cooldown("poll_error_1", 300, "distinct alert").await);
+}
+
+#[tokio::test]
+async fn test_copy_rules_api_rbac_and_audit_log() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "admin-rules-pass".to_string();
+    settings.viewer_password = "viewer-rules-pass".to_string();
+    let pool = create_pool(&settings.database_url).await.unwrap();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    let login_and_cookie = |pwd: &str| {
+        let app_c = app.clone();
+        let body = json!({ "password": pwd }).to_string();
+        async move {
+            let resp = app_c
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            resp.headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let viewer_cookie = login_and_cookie("viewer-rules-pass").await;
+    let admin_cookie = login_and_cookie("admin-rules-pass").await;
+
+    // Viewer blocked (403)
+    let viewer_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/rules")
+                .header(header::COOKIE, &viewer_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"direction_filter":"LONG_ONLY"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_put.status(), StatusCode::FORBIDDEN);
+
+    // Admin updates rules -> 200 OK + normalized symbols
+    let admin_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/rules")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"direction_filter":"LONG_ONLY","symbol_whitelist":["ethusdt","BTCUSDT"],"symbol_blacklist":["dogeusdt"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_put.status(), StatusCode::OK);
+
+    let get_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/rules")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+    let json_val: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json_val["data"]["direction_filter"], "LONG_ONLY");
+    assert_eq!(json_val["data"]["symbol_whitelist"], json!(["ETHUSDT", "BTCUSDT"]));
+    assert_eq!(json_val["data"]["symbol_blacklist"], json!(["DOGEUSDT"]));
+
+    let (cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs WHERE action = 'RULE_UPDATE'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cnt, 1);
+}
+
+#[tokio::test]
+async fn test_copytrade_reserves_hypeusdt_for_martin_strategy() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    risk.ensure_initialized().await;
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let svc = Arc::new(CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws.clone(),
+        binance.clone(),
+        notifier.clone(),
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        metrics.clone(),
+    ));
+
+    // 1. OKX HYPE-USDT-SWAP OPEN & CLOSE signals must be skipped by CopyTrade
+    okx_ws.seed_ticker("HYPE-USDT-SWAP", Decimal::from(20), None).await;
+    let hype_open = make_event(
+        "OPEN",
+        "HYPE-USDT-SWAP",
+        "long",
+        Decimal::from(20),
+        "SUB_HYPE_1",
+        Some(Decimal::from(5)),
+        None,
+    );
+    svc.process_event(&hype_open, "TRADER_TEST_1", "YANGMING.C").await;
+    assert_eq!(binance.orders.lock().await.len(), 0);
+    assert_eq!(metrics.snapshot().orders_skipped, 1);
+
+    // 2. emergency_close(None) must close ETHUSDT but leave HYPEUSDT untouched
+    binance.live_positions.lock().await.insert("HYPEUSDT".into(), Decimal::from(5));
+    binance.live_positions.lock().await.insert("ETHUSDT".into(), Decimal::from_str("-0.05").unwrap());
+    let emg_res = svc.emergency_close(None, "admin").await.unwrap();
+    let closed_arr = emg_res["closed"].as_array().unwrap();
+    assert_eq!(closed_arr.len(), 1);
+    assert_eq!(closed_arr[0]["symbol"], "ETHUSDT");
+    assert_eq!(
+        *binance.live_positions.lock().await.get("HYPEUSDT").unwrap(),
+        Decimal::from(5)
+    );
+}
+
+#[tokio::test]
+async fn test_martin_strategy_entry_grid_tp_and_cycle_reset() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let _settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let martin = Arc::new(MartinStrategyService::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+    ));
+
+    // Verify grid constants match original 9-level spec
+    assert_eq!(GRID_PCTS.len(), 9);
+    assert_eq!(SAFETY_ORDER_ALLOCATIONS.len(), 9);
+
+    martin.init_and_sync_state().await;
+    assert_eq!(martin.snapshot().await.state, "IDLE");
+
+    // 1. Tick triggers Maker BUY limit at 20.002 (currentPrice + 2*tick)
+    martin.handle_tick(Decimal::from(20)).await;
+    assert_eq!(martin.snapshot().await.state, "WAITING_ENTRY");
+    let base_oid: i64 = {
+        let lims = binance.limit_orders.lock().await;
+        assert_eq!(lims.len(), 1);
+        assert_eq!(lims[0].0, MARTIN_SYMBOL);
+        assert_eq!(lims[0].1, "BUY");
+        assert_eq!(lims[0].3, Decimal::from_str("20.002").unwrap());
+        1001
+    };
+
+    // Seed an unrelated okx_ open order to prove Martin cleanup preserves it
+    binance.order_states.lock().await.insert(
+        "9999".into(),
+        json!({
+            "orderId": 9999,
+            "clientOrderId": "okx_keep_me",
+            "symbol": MARTIN_SYMBOL,
+            "side": "BUY",
+            "type": "LIMIT",
+            "status": "NEW",
+            "price": "15",
+            "origQty": "1",
+        }),
+    );
+
+    // 2. Simulate base order FILLED -> places 9 safety grid BUY orders + 1 SELL TP order
+    let base_qty = Decimal::from_str("2.99").unwrap();
+    binance.live_positions.lock().await.insert(MARTIN_SYMBOL.into(), base_qty);
+    martin
+        .handle_order_update(UserOrderUpdate {
+            symbol: MARTIN_SYMBOL.to_string(),
+            order_id: base_oid,
+            client_order_id: "martin_b_1".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            status: "FILLED".to_string(),
+            avg_price: Decimal::from_str("20.002").unwrap(),
+            last_filled_qty: base_qty,
+            executed_qty: base_qty,
+        })
+        .await;
+
+    for _ in 0..40 {
+        if martin.snapshot().await.grid.placed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    martin.refresh_cache().await;
+    let snap_pos = martin.snapshot().await;
+    assert_eq!(snap_pos.state, "IN_POSITION");
+    assert!(snap_pos.grid.placed);
+    assert_eq!(snap_pos.grid.placed_levels, 9);
+    assert!(snap_pos.tp_order.is_some());
+    assert!((snap_pos.tp_order.as_ref().unwrap().price - 20.16).abs() < 0.01);
+
+    // 3. Simulate L1 Safety BUY fill -> atomic ModifyOrder updates TP qty from 2.99 -> 4.50
+    let safety_qty = Decimal::from_str("1.51").unwrap();
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert(MARTIN_SYMBOL.into(), Decimal::from_str("4.50").unwrap());
+    martin
+        .handle_order_update(UserOrderUpdate {
+            symbol: MARTIN_SYMBOL.to_string(),
+            order_id: 1002,
+            client_order_id: "martin_g1_1".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            status: "FILLED".to_string(),
+            avg_price: Decimal::from_str("19.8").unwrap(),
+            last_filled_qty: safety_qty,
+            executed_qty: safety_qty,
+        })
+        .await;
+
+    for _ in 0..20 {
+        martin.refresh_cache().await;
+        if let Some(tp) = martin.snapshot().await.tp_order {
+            if (tp.quantity - 4.5).abs() < 0.01 {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let snap_after_safety = martin.snapshot().await;
+    assert_eq!(snap_after_safety.grid.filled_levels, 1);
+    assert!((snap_after_safety.tp_order.unwrap().quantity - 4.5).abs() < 0.01);
+
+    // 4. Simulate TP SELL fill + position zero -> cancels remaining martin_ orders, preserves okx_, resets to IDLE
+    binance.live_positions.lock().await.insert(MARTIN_SYMBOL.into(), Decimal::ZERO);
+    martin
+        .handle_order_update(UserOrderUpdate {
+            symbol: MARTIN_SYMBOL.to_string(),
+            order_id: 1011,
+            client_order_id: "martin_tp_1".to_string(),
+            side: "SELL".to_string(),
+            order_type: "LIMIT".to_string(),
+            status: "FILLED".to_string(),
+            avg_price: Decimal::from_str("20.16").unwrap(),
+            last_filled_qty: Decimal::from_str("4.50").unwrap(),
+            executed_qty: Decimal::from_str("4.50").unwrap(),
+        })
+        .await;
+
+    for _ in 0..30 {
+        if martin.snapshot().await.state == "IDLE" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(martin.snapshot().await.state, "IDLE");
+    let states = binance.order_states.lock().await;
+    assert_eq!(states.get("9999").unwrap()["status"], "NEW");
+    assert_eq!(states.get("1003").unwrap()["status"], "CANCELED");
+}
+
+#[tokio::test]
+async fn test_martin_api_endpoints_rbac_and_audit() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "martin-admin-pass".to_string();
+    settings.viewer_password = "martin-viewer-pass".to_string();
+    let pool = create_pool(&settings.database_url).await.unwrap();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    let login = |pwd: &str| {
+        let app_c = app.clone();
+        let body = json!({ "password": pwd }).to_string();
+        async move {
+            let resp = app_c
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            resp.headers()
+                .get(header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let viewer_cookie = login("martin-viewer-pass").await;
+    let admin_cookie = login("martin-admin-pass").await;
+
+    // Viewer can read /api/v1/martin/state but cannot POST /pause (403)
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/state")
+                .header(header::COOKIE, &viewer_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_bytes = state_resp.into_body().collect().await.unwrap().to_bytes();
+    let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert_eq!(state_json["data"]["symbol"], "HYPEUSDT");
+
+    let viewer_pause = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/pause")
+                .header(header::COOKIE, &viewer_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_pause.status(), StatusCode::FORBIDDEN);
+
+    // Admin pause & resume succeed and write audit_logs
+    let admin_pause = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/pause")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_pause.status(), StatusCode::OK);
+
+    let admin_resume = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/resume")
+                .header(header::COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_resume.status(), StatusCode::OK);
+
+    let (cnt,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM audit_logs WHERE action IN ('MARTIN_PAUSE', 'MARTIN_RESUME')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cnt, 2);
+}
+
+#[tokio::test]
+async fn test_martin_ws_envelope_and_rest_user_trades_dedup() {
+    use okx_sentinel_backend::collectors::binance_ws::parse_user_order_update;
+
+    // 1. Both flat and combined-stream wrapped ORDER_TRADE_UPDATE payloads parse cleanly
+    let flat = json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "o": {
+            "s": "HYPEUSDT",
+            "i": 9001,
+            "c": "martin_b_1_1",
+            "S": "BUY",
+            "o": "LIMIT",
+            "X": "FILLED",
+            "ap": "60.0",
+            "l": "0.50",
+            "z": "0.50"
+        }
+    });
+    assert_eq!(parse_user_order_update(&flat, "HYPEUSDT").unwrap().order_id, 9001);
+
+    let wrapped = json!({
+        "stream": "lk_test_123",
+        "data": {
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "HYPEUSDT",
+                "i": 9002,
+                "c": "martin_tp_1_2",
+                "S": "SELL",
+                "o": "LIMIT",
+                "X": "FILLED",
+                "ap": "60.5",
+                "l": "0.50",
+                "z": "0.50"
+            }
+        }
+    });
+    assert_eq!(parse_user_order_update(&wrapped, "HYPEUSDT").unwrap().order_id, 9002);
+
+    // 2. REST userTrades aggregation & order_id deduplication against WS replay
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    let fake_binance = Arc::new(FakeBinance::new());
+    {
+        let mut trades = fake_binance.user_trades.lock().await;
+        trades.push(json!({
+            "id": 1,
+            "orderId": 1001,
+            "side": "BUY",
+            "price": "60.0",
+            "qty": "0.3",
+            "time": 1_700_000_001_000i64
+        }));
+        trades.push(json!({
+            "id": 2,
+            "orderId": 1001,
+            "side": "BUY",
+            "price": "60.2",
+            "qty": "0.2",
+            "time": 1_700_000_002_000i64
+        }));
+        trades.push(json!({
+            "id": 3,
+            "orderId": 1002,
+            "side": "BUY",
+            "price": "59.4",
+            "qty": "0.5",
+            "time": 1_700_000_010_000i64
+        }));
+        trades.push(json!({
+            "id": 4,
+            "orderId": 1003,
+            "side": "SELL",
+            "price": "60.4",
+            "qty": "1.0",
+            "time": 1_700_000_020_000i64
+        }));
+    }
+
+    let svc = Arc::new(MartinStrategyService::new(
+        pool.clone(),
+        fake_binance.clone(),
+        Arc::new(FakeNotifier::default()),
+    ));
+    svc.sync_fills_from_exchange().await;
+
+    let snap = svc.snapshot().await;
+    assert_eq!(snap.fills.len(), 3);
+    assert_eq!(snap.fills[0].fill_type, "BASE");
+    assert!((snap.fills[0].quantity - 0.5).abs() < 1e-6);
+    assert!((snap.fills[0].price - 60.08).abs() < 1e-6);
+    assert_eq!(snap.fills[1].fill_type, "SAFETY");
+    assert_eq!(snap.fills[2].fill_type, "TP");
+
+    // Replaying WS fill for order_id=1003 and re-running REST sync must not duplicate
+    let upd = parse_user_order_update(
+        &json!({
+            "e": "ORDER_TRADE_UPDATE",
+            "o": {
+                "s": "HYPEUSDT",
+                "i": 1003,
+                "c": "martin_tp_1",
+                "S": "SELL",
+                "o": "LIMIT",
+                "X": "FILLED",
+                "ap": "60.4",
+                "l": "1.0",
+                "z": "1.0"
+            }
+        }),
+        "HYPEUSDT",
+    )
+    .unwrap();
+    svc.handle_order_update(upd).await;
+    svc.sync_fills_from_exchange().await;
+
+    let snap2 = svc.snapshot().await;
+    assert_eq!(snap2.fills.len(), 3);
+}
+
+#[test]
+fn test_parse_binance_kline_event_and_interval_whitelist() {
+    use okx_sentinel_backend::collectors::binance_ws::{
+        binance_market_kline_ws_url, normalize_kline_interval, parse_binance_kline_event,
+    };
+
+    assert_eq!(normalize_kline_interval(Some("15m")), "15m");
+    assert_eq!(normalize_kline_interval(Some("1M")), "1M");
+    assert_eq!(normalize_kline_interval(Some("bad/../../inject")), "1h");
+    assert_eq!(normalize_kline_interval(None), "1h");
+    assert_eq!(
+        binance_market_kline_ws_url("HYPEUSDT", "1h"),
+        "wss://fstream.binance.com/market/ws/hypeusdt@kline_1h"
+    );
+
+    let flat = json!({
+        "e": "kline",
+        "E": 1700000001000i64,
+        "s": "HYPEUSDT",
+        "k": {
+            "t": 1700000000000i64,
+            "o": "61.100",
+            "h": "61.500",
+            "l": "61.000",
+            "c": "61.425",
+            "v": "1234.56",
+            "x": false
+        }
+    });
+    let parsed = parse_binance_kline_event(&flat).unwrap();
+    assert_eq!(parsed["time"], 1700000000i64);
+    assert_eq!(parsed["timestamp"], 1700000000000i64);
+    assert!((parsed["close"].as_f64().unwrap() - 61.425).abs() < 1e-6);
+    assert_eq!(parsed["closed"], false);
+
+    let wrapped = json!({
+        "stream": "hypeusdt@kline_1h",
+        "data": {
+            "e": "kline",
+            "k": {
+                "t": 1700003600000i64,
+                "o": "61.4",
+                "h": "62.0",
+                "l": "61.3",
+                "c": "61.9",
+                "v": "500.0",
+                "x": true
+            }
+        }
+    });
+    let parsed_w = parse_binance_kline_event(&wrapped).unwrap();
+    assert_eq!(parsed_w["timestamp"], 1700003600000i64);
+    assert_eq!(parsed_w["closed"], true);
+}

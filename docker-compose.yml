@@ -1,0 +1,24 @@
+services:
+  okx-sentinel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: okx_sentinel
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: sqlite:////app/data/app.db
+      STATIC_DIR: /app/frontend/dist
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8000
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${SERVER_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

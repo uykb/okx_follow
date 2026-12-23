@@ -1,0 +1,313 @@
+export interface ApiResponse<T> {
+  code: number;
+  msg: string;
+  data: T;
+}
+
+export interface PageResult<T> {
+  total: number;
+  page: number;
+  page_size: number;
+  items: T[];
+}
+
+export interface Trader {
+  id: number;
+  exchange: string;
+  unique_code: string;
+  nick_name: string;
+  is_active: boolean;
+  poll_interval: number;
+  last_polled_at: string | null;
+  created_at: string;
+  updated_at: string;
+  active_position_count?: number;
+}
+
+export interface TraderCreatePayload {
+  exchange: string;
+  unique_code: string;
+  nick_name?: string;
+  poll_interval: number;
+}
+
+export interface TraderUpdatePayload {
+  nick_name?: string;
+  is_active?: boolean;
+  poll_interval?: number;
+}
+
+export interface Position {
+  id: number;
+  trader_id: number;
+  sub_pos_id: string;
+  inst_id: string;
+  pos_side: "long" | "short" | "net";
+  open_avg_px: string;
+  open_time: number;
+  sub_pos_status: string;
+  margin_mode: string;
+  leverage: string;
+  raw_data: Record<string, any>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TraderPositionsData {
+  trader_id: number;
+  positions: Position[];
+}
+
+export interface NotificationEvent {
+  id: number;
+  dedup_id: string;
+  trader_id: number;
+  sub_pos_id: string;
+  event_type: "OPEN" | "CLOSE" | "ADD" | "REDUCE" | "UPDATE" | string;
+  inst_id: string;
+  pos_side: "long" | "short" | "net";
+  trigger_price: string;
+  current_price?: string | null;
+  notify_status: "PENDING" | "SENT" | "FAILED" | "SKIPPED";
+  notify_error: string | null;
+  sent_at: string | null;
+  created_at: string;
+}
+
+export interface OkxWsStatus {
+  connected: boolean;
+  auto_subscribe: boolean;
+  ws_url: string;
+  subscribed_count: number;
+  subscribed_inst_ids: string[];
+  cached_ticker_count: number;
+}
+
+export interface CopyTradeStatus {
+  enabled: boolean;
+  manual_paused?: boolean;
+  circuit_broken?: boolean;
+  circuit_reason?: string | null;
+  dead_jobs_count?: number;
+  has_api_key: boolean;
+  target_trader_codes: string[];
+  margin_type: string;
+  notional_multiplier: number;
+  max_slippage_pct: number;
+  max_open_age_sec: number;
+  max_add_multiplier: number;
+  avg_px_drift_warn_pct: number;
+  symbol_leverage_caps: Record<string, number>;
+  copy_unfavorable_half_ratio?: number;
+  copy_limit_time_in_force?: string;
+  copy_limit_max_wait_sec?: number;
+  copy_limit_move_price_ticks?: number;
+  copy_limit_expire_fallback_market?: boolean;
+  copy_limit_poll_interval_sec?: number;
+  open_positions_count: number;
+  total_orders_count: number;
+  pending_orders_count?: number;
+  total_realized_pnl: string;
+  unrealized_pnl?: string | null;
+  wallet_balance?: string | null;
+  available_balance?: string | null;
+  margin_balance?: string | null;
+  okx_ws?: OkxWsStatus;
+}
+
+export interface CopyTradePosition {
+  id: number;
+  trader_id: number;
+  sub_pos_id: string;
+  inst_id: string;
+  binance_symbol: string;
+  side: "long" | "short";
+  binance_qty: string;
+  open_price: string;
+  close_price: string | null;
+  leverage: number;
+  notional_usd: string;
+  status: "open" | "closed" | string;
+  realized_pnl: string | null;
+  mark_price?: string | null;
+  unrealized_pnl?: string | null;
+  margin_type?: string | null;
+  closed_at: string | null;
+  pending_qty?: string | null;
+  pending_price?: string | null;
+  pending_order_id?: string | null;
+  pending_status?: string | null;
+  pending_expire_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CopyTradeOrder {
+  id: number;
+  trader_id: number;
+  sub_pos_id: string;
+  action: string;
+  binance_symbol: string;
+  binance_order_id: string | null;
+  client_order_id: string | null;
+  side: string;
+  quantity: string;
+  price: string | null;
+  notional_usd: string | null;
+  status: "FILLED" | "FAILED" | "SKIPPED" | "PENDING" | "CANCELLED" | string;
+  error_message: string | null;
+  raw_response: Record<string, any>;
+  created_at: string;
+}
+
+export interface CopyTradePendingOrder {
+  id: number;
+  trader_id: number;
+  sub_pos_id: string;
+  inst_id: string;
+  binance_symbol: string;
+  side: string;
+  pos_side: string;
+  trigger_price: string;
+  limit_price: string;
+  total_target_qty: string;
+  filled_market_qty: string;
+  pending_qty: string;
+  filled_limit_qty: string;
+  limit_avg_price: string | null;
+  binance_order_id: string | null;
+  client_order_id: string | null;
+  time_in_force: string;
+  status: "PENDING" | "PARTIAL" | "FILLED" | "CANCELLED" | "EXPIRED" | "EXPIRED_FILLED" | "FAILED" | string;
+  error_message: string | null;
+  expire_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditLog {
+  id: number;
+  actor: string;
+  role: string;
+  ip_addr: string | null;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  before_json: string | null;
+  after_json: string | null;
+  result: string;
+  created_at: string;
+}
+
+export interface RiskStatus {
+  manual_paused: boolean;
+  circuit_broken: boolean;
+  circuit_reason: string | null;
+  circuit_broken_at: string | null;
+  max_consecutive_failures: number;
+  consecutive_failures: number;
+  total_exposure_usd: string;
+  today_realized_loss_usd: string;
+}
+
+export interface CopyRuleConfig {
+  direction_filter: "BOTH" | "LONG_ONLY" | "SHORT_ONLY" | string;
+  symbol_whitelist: string[];
+  symbol_blacklist: string[];
+}
+
+export interface CopyRuleUpdatePayload {
+  direction_filter?: string;
+  symbol_whitelist?: string[];
+  symbol_blacklist?: string[];
+}
+
+export interface MetricsSummary {
+  signal_latency_p50_ms: number | null;
+  signal_latency_p95_ms: number | null;
+  signal_latency_samples: number;
+  avg_slippage_bps: number | null;
+  slippage_samples: number;
+  orders_filled: number;
+  orders_failed: number;
+  orders_skipped: number;
+  risk_rejected: number;
+  okx_poll_errors: number;
+  order_success_rate_pct: number | null;
+  pending_outbox_count: number;
+  dead_outbox_count: number;
+  ws_connected: boolean;
+  ws_last_rx_age_sec: number | null;
+}
+
+export interface MartinPositionInfo {
+  has_position: boolean;
+  side: string;
+  size: number;
+  entry_price: number;
+  initial_entry_price: number;
+  mark_price: number;
+  leverage: number;
+  unrealized_pnl: number;
+  unrealized_pct: number;
+}
+
+export interface MartinOrderInfo {
+  order_id: string;
+  client_order_id: string;
+  side: string;
+  type: string;
+  price: number;
+  quantity: number;
+  status: string;
+  reduce_only: boolean;
+}
+
+export interface MartinGridInfo {
+  placed: boolean;
+  max_levels: number;
+  filled_levels: number;
+  placed_levels: number;
+}
+
+export interface MartinFillInfo {
+  time: string;
+  side: string;
+  price: number;
+  quantity: number;
+  type: string;
+  cycle_id: number;
+}
+
+export interface MartinAlertInfo {
+  time: string;
+  level: string;
+  message: string;
+}
+
+export interface MartinDashboardState {
+  running: boolean;
+  paused: boolean;
+  state: "IDLE" | "WAITING_ENTRY" | "PLACING_GRID" | "IN_POSITION" | "CLOSING" | string;
+  state_label: string;
+  symbol: string;
+  cycle_id: number;
+  balance: number;
+  equity: number;
+  position: MartinPositionInfo;
+  open_orders: MartinOrderInfo[];
+  tp_order: MartinOrderInfo | null;
+  grid: MartinGridInfo;
+  fills: MartinFillInfo[];
+  alerts: MartinAlertInfo[];
+  updated_at: number;
+}
+
+export interface MartinKlineBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}

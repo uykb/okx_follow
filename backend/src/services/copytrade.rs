@@ -1,0 +1,2432 @@
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::Mutex;
+use tokio::time::sleep;
+
+use crate::{
+    collectors::{
+        binance::{
+            calculate_order_quantity, format_price, format_quantity, make_client_order_id,
+            BinanceApi, OrderExecutionResult,
+        },
+        okx::OKXExchangeAdapter,
+        okx_ws::OkxWsClient,
+    },
+    config::Settings,
+    db::{row_to_copy_position, row_to_trader},
+    models::{CopyTradePosition, PositionEvent},
+    services::{
+        detector::ChangeDetector,
+        locks::SymbolLockRegistry,
+        martin::MARTIN_SYMBOL,
+        metrics::MetricsRegistry,
+        notifier::NotifierBackend,
+        outbox::OutboxWorker,
+        pending::PendingOrderService,
+        risk::{RiskEngine, RiskVerdict},
+        rules::{CopyRuleEngine, RuleVerdict},
+    },
+};
+
+pub struct CopyTradeService {
+    pool: SqlitePool,
+    settings: Settings,
+    okx: Arc<OKXExchangeAdapter>,
+    okx_ws: Arc<OkxWsClient>,
+    binance: Arc<dyn BinanceApi>,
+    notifier: Arc<dyn NotifierBackend>,
+    pending_service: Arc<PendingOrderService>,
+    symbol_locks: Arc<SymbolLockRegistry>,
+    risk: Arc<RiskEngine>,
+    outbox: Arc<OutboxWorker>,
+    rules: Arc<CopyRuleEngine>,
+    metrics: Arc<MetricsRegistry>,
+    orphan_strikes: Mutex<HashMap<(i64, String), u8>>,
+}
+
+impl CopyTradeService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pool: SqlitePool,
+        settings: Settings,
+        okx: Arc<OKXExchangeAdapter>,
+        okx_ws: Arc<OkxWsClient>,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        pending_service: Arc<PendingOrderService>,
+        symbol_locks: Arc<SymbolLockRegistry>,
+        risk: Arc<RiskEngine>,
+        outbox: Arc<OutboxWorker>,
+        rules: Arc<CopyRuleEngine>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        Self {
+            pool,
+            settings,
+            okx,
+            okx_ws,
+            binance,
+            notifier,
+            pending_service,
+            symbol_locks,
+            risk,
+            outbox,
+            rules,
+            metrics,
+            orphan_strikes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_favorable_price(
+        order_side: &str,
+        okx_price: Decimal,
+        trigger_price: Decimal,
+    ) -> bool {
+        if trigger_price <= Decimal::ZERO || okx_price <= Decimal::ZERO {
+            return true;
+        }
+        if order_side.eq_ignore_ascii_case("BUY") {
+            okx_price <= trigger_price
+        } else {
+            okx_price >= trigger_price
+        }
+    }
+
+    async fn get_symbol_lock(&self, binance_symbol: &str) -> Arc<Mutex<()>> {
+        self.symbol_locks.get(binance_symbol).await
+    }
+
+    fn is_transport_or_unknown_error(raw: &Value, err_msg: &str) -> bool {
+        if let Some(code) = raw.get("code").and_then(|c| c.as_i64()) {
+            if code < 0 {
+                return false;
+            }
+        }
+        let low = err_msg.to_ascii_lowercase();
+        if low.contains("-2019")
+            || low.contains("-2022")
+            || low.contains("-1111")
+            || low.contains("-4164")
+            || low.contains("insufficient")
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn convert_okx_inst_to_binance(inst_id: &str) -> String {
+        let special = |key: &str| -> Option<&'static str> {
+            match key {
+                "ANTHROPIC-USDT" | "ANTHROPIC-USDT-SWAP" | "ANTHROPIC" | "ANT-USDT"
+                | "ANT-USDT-SWAP" => Some("ANTUSDT"),
+                "SOXL-USDT" | "SOXL-USDT-SWAP" | "SOXL" => Some("SOXLUSDT"),
+                "SNDK-USDT" | "SNDK-USDT-SWAP" | "SNDK" => Some("SNDKUSDT"),
+                _ => None,
+            }
+        };
+
+        let mut clean = inst_id.trim().to_uppercase();
+        if let Some(mapped) = special(&clean) {
+            return mapped.to_string();
+        }
+        if let Some(stripped) = clean.strip_suffix("-SWAP") {
+            clean = stripped.to_string();
+        }
+        if let Some(mapped) = special(&clean) {
+            return mapped.to_string();
+        }
+        let parts: Vec<&str> = clean.split('-').collect();
+        if parts.len() == 2 {
+            if let Some(mapped) = special(parts[0]) {
+                return mapped.to_string();
+            }
+            return format!("{}{}", parts[0], parts[1]);
+        }
+        clean.replace('-', "")
+    }
+
+    pub fn is_trader_target(&self, trader_unique_code: &str) -> bool {
+        if !self.settings.binance_copy_trade_enabled {
+            return false;
+        }
+        let code = trader_unique_code.trim();
+        self.settings
+            .binance_target_trader_codes
+            .iter()
+            .any(|t| t == code)
+    }
+
+    async fn determine_leverage(&self, binance_symbol: &str) -> i64 {
+        let max_lev = self.binance.get_symbol_max_leverage(binance_symbol).await;
+        if let Some(&cap) = self.settings.binance_symbol_leverage_caps.get(binance_symbol) {
+            max_lev.min(cap)
+        } else {
+            max_lev
+        }
+    }
+
+    fn safe_decimal_val(val: Option<&Value>) -> Decimal {
+        let Some(v) = val else {
+            return Decimal::ZERO;
+        };
+        if let Some(s) = v.as_str() {
+            return Decimal::from_str(s.trim()).unwrap_or(Decimal::ZERO);
+        }
+        if let Some(f) = v.as_f64() {
+            return Decimal::from_f64_retain(f).unwrap_or(Decimal::ZERO);
+        }
+        if let Some(i) = v.as_i64() {
+            return Decimal::from(i);
+        }
+        Decimal::ZERO
+    }
+
+    pub fn get_signal_age_seconds(event: &PositionEvent, now_ms: Option<i64>) -> Option<f64> {
+        let current_ms = now_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+        let raw = event.raw_data.as_ref().and_then(|v| v.as_object());
+        let is_subpos_add = raw
+            .and_then(|m| m.get("is_subpos_add"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let candidate = raw.and_then(|m| {
+            m.get("signal_time_ms").or_else(|| {
+                if event.event_type == "OPEN" || is_subpos_add {
+                    m.get("open_time_ms")
+                        .or_else(|| m.get("openTime"))
+                        .or_else(|| m.get("cTime"))
+                } else {
+                    m.get("uTime")
+                }
+            })
+        });
+
+        if let Some(v) = candidate {
+            let parsed = v.as_i64().or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.split('.').next())
+                    .and_then(|h| h.trim().parse::<i64>().ok())
+            });
+            if let Some(mut ts_num) = parsed {
+                if ts_num > 0 {
+                    if ts_num < 1_000_000_000_000 {
+                        ts_num *= 1000;
+                    }
+                    return Some((current_ms - ts_num) as f64 / 1000.0);
+                }
+            }
+        }
+
+        let created_ms = event.created_at.timestamp_millis();
+        Some((current_ms - created_ms) as f64 / 1000.0)
+    }
+
+    fn calculate_add_target_notional(
+        &self,
+        event: &PositionEvent,
+        base_notional: Decimal,
+        current_price: Decimal,
+        same_subpos_open: Option<&CopyTradePosition>,
+        symbol_open_positions: &[CopyTradePosition],
+    ) -> (Decimal, Option<Decimal>) {
+        let raw = event.raw_data.as_ref().and_then(|v| v.as_object());
+        let mut add_ratio: Option<Decimal> = None;
+
+        let mut target_notional = if let Some(pos) = same_subpos_open.filter(|p| p.binance_qty > Decimal::ZERO) {
+            let prev_size = Self::safe_decimal_val(raw.and_then(|m| m.get("prev_size")));
+            let cur_size = Self::safe_decimal_val(raw.and_then(|m| m.get("cur_size")))
+                .max(event.pos_size.unwrap_or(Decimal::ZERO));
+            if prev_size > Decimal::ZERO && cur_size > prev_size {
+                let r = (cur_size - prev_size) / prev_size;
+                add_ratio = Some(r);
+                pos.binance_qty * r * current_price
+            } else {
+                base_notional
+            }
+        } else if raw
+            .and_then(|m| m.get("is_subpos_add"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !symbol_open_positions.is_empty()
+        {
+            let prev_total = Self::safe_decimal_val(raw.and_then(|m| m.get("prev_total_size")));
+            let cur_size = event.pos_size.unwrap_or_else(|| {
+                Self::safe_decimal_val(
+                    raw.and_then(|m| m.get("subPos").or_else(|| m.get("pos"))),
+                )
+            });
+            let existing_qty: Decimal = symbol_open_positions.iter().map(|p| p.binance_qty).sum();
+            if prev_total > Decimal::ZERO && cur_size > Decimal::ZERO && existing_qty > Decimal::ZERO {
+                let r = cur_size / prev_total;
+                add_ratio = Some(r);
+                existing_qty * r * current_price
+            } else {
+                base_notional
+            }
+        } else {
+            base_notional
+        };
+
+        if target_notional <= Decimal::ZERO {
+            target_notional = base_notional;
+        }
+
+        let max_mult = Decimal::from_f64_retain(self.settings.binance_max_add_multiplier)
+            .unwrap_or(Decimal::from(5));
+        let max_add_notional = base_notional * max_mult;
+        if max_mult > Decimal::ZERO && target_notional > max_add_notional {
+            tracing::warn!(
+                target = %target_notional,
+                cap = %max_add_notional,
+                "Dynamic ADD notional clamped to BINANCE_MAX_ADD_MULTIPLIER"
+            );
+            target_notional = max_add_notional;
+        }
+
+        (target_notional, add_ratio)
+    }
+
+    fn calculate_worse_drift_pct(
+        order_side: &str,
+        our_avg_price: Decimal,
+        trader_price: Decimal,
+    ) -> Decimal {
+        if trader_price <= Decimal::ZERO || our_avg_price <= Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        if order_side == "BUY" {
+            (our_avg_price - trader_price) / trader_price
+        } else {
+            (trader_price - our_avg_price) / trader_price
+        }
+    }
+
+    async fn insert_order_log(
+        &self,
+        trader_id: i64,
+        sub_pos_id: &str,
+        action: &str,
+        binance_symbol: &str,
+        binance_order_id: Option<&str>,
+        client_order_id: Option<&str>,
+        side: &str,
+        quantity: Decimal,
+        price: Option<Decimal>,
+        notional_usd: Option<Decimal>,
+        status: &str,
+        error_message: Option<&str>,
+        raw_response: &Value,
+    ) {
+        self.insert_order_log_ext(
+            trader_id,
+            sub_pos_id,
+            action,
+            binance_symbol,
+            binance_order_id,
+            client_order_id,
+            side,
+            quantity,
+            None,
+            price,
+            notional_usd,
+            None,
+            status,
+            error_message,
+            raw_response,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_order_log_ext(
+        &self,
+        trader_id: i64,
+        sub_pos_id: &str,
+        action: &str,
+        binance_symbol: &str,
+        binance_order_id: Option<&str>,
+        client_order_id: Option<&str>,
+        side: &str,
+        quantity: Decimal,
+        executed_qty: Option<Decimal>,
+        price: Option<Decimal>,
+        notional_usd: Option<Decimal>,
+        slippage_bps: Option<Decimal>,
+        status: &str,
+        error_message: Option<&str>,
+        raw_response: &Value,
+    ) {
+        let now_str = Utc::now().to_rfc3339();
+        let raw_str = raw_response.to_string();
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT INTO copy_trade_orders (
+                user_id, trader_id, sub_pos_id, action, binance_symbol,
+                binance_order_id, client_order_id, side, quantity, executed_qty,
+                price, notional_usd, slippage_bps, status, error_message, raw_response,
+                created_at, updated_at, is_deleted
+            ) VALUES (
+                'default', ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?16, 0
+            )
+            "#,
+        )
+        .bind(trader_id)
+        .bind(sub_pos_id)
+        .bind(action)
+        .bind(binance_symbol)
+        .bind(binance_order_id)
+        .bind(client_order_id)
+        .bind(side)
+        .bind(quantity.to_string())
+        .bind(executed_qty.map(|q| q.to_string()))
+        .bind(price.map(|p| p.to_string()))
+        .bind(notional_usd.map(|n| n.to_string()))
+        .bind(slippage_bps.map(|s| s.to_string()))
+        .bind(status)
+        .bind(error_message)
+        .bind(raw_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::error!(error = %err, symbol = %binance_symbol, "Failed inserting copy_trade_orders row");
+        }
+    }
+
+    pub async fn process_event(
+        &self,
+        event: &PositionEvent,
+        trader_unique_code: &str,
+        trader_name: &str,
+    ) {
+        if !self.is_trader_target(trader_unique_code) {
+            return;
+        }
+
+        let binance_symbol = Self::convert_okx_inst_to_binance(&event.inst_id);
+        let lock = self.get_symbol_lock(&binance_symbol).await;
+        let _guard = lock.lock().await;
+
+        if binance_symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+            tracing::info!(
+                binance_symbol = %binance_symbol,
+                event_type = %event.event_type,
+                "Skip copy trade: HYPEUSDT is reserved for MartinStrategy"
+            );
+            if matches!(event.event_type.as_str(), "OPEN" | "ADD") {
+                self.metrics.inc_order_skipped();
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    &binance_symbol,
+                    None,
+                    None,
+                    "NONE",
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some("Symbol HYPEUSDT is reserved for MartinStrategy."),
+                    &json!({ "reserved_for_martin": true }),
+                )
+                .await;
+            }
+            return;
+        }
+
+        let exchange_info = self.binance.get_exchange_info().await;
+        if !exchange_info.contains_key(&binance_symbol) {
+            tracing::info!(
+                binance_symbol = %binance_symbol,
+                inst_id = %event.inst_id,
+                "Skip copy trade: contract not listed on Binance Futures"
+            );
+            self.insert_order_log(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                &binance_symbol,
+                None,
+                None,
+                "NONE",
+                Decimal::ZERO,
+                None,
+                None,
+                "SKIPPED",
+                Some("Binance Futures does not support this contract."),
+                &json!({}),
+            )
+            .await;
+
+            let msg = format!(
+                "⚠️ <b>【币安自动跟单 - 未上线跳过】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的代码: <code>{}</code>\n\
+                 ℹ️ 说明: 币安合约未上线该代币，已跳过自动跟单，仅作消息提醒。\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                event.inst_id
+            );
+            self.notifier.send_html_message(&msg).await;
+            return;
+        }
+
+        match event.event_type.as_str() {
+            "OPEN" | "ADD" => {
+                self.handle_open_or_add(event, &binance_symbol, trader_name)
+                    .await;
+            }
+            "CLOSE" | "REDUCE" => {
+                self.handle_close_or_reduce(event, &binance_symbol, trader_name)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_open_or_add(
+        &self,
+        event: &PositionEvent,
+        binance_symbol: &str,
+        trader_name: &str,
+    ) {
+        // 0. Stale signal guard
+        let max_age_sec = self.settings.binance_max_open_age_sec;
+        if max_age_sec > 0 {
+            if let Some(age_sec) = Self::get_signal_age_seconds(event, None) {
+                if age_sec > max_age_sec as f64 {
+                    let err_msg =
+                        format!("Stale signal rejected: age {age_sec:.1}s > {max_age_sec}s");
+                    tracing::warn!(symbol = %binance_symbol, age_sec, max_age_sec, "Stale open/add signal intercepted");
+                    self.metrics.inc_order_skipped();
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        &event.event_type,
+                        binance_symbol,
+                        None,
+                        None,
+                        "NONE",
+                        Decimal::ZERO,
+                        None,
+                        None,
+                        "SKIPPED",
+                        Some(&err_msg),
+                        &json!({}),
+                    )
+                    .await;
+
+                    let msg = format!(
+                        "⚠️ <b>【币安自动跟单 - 信号超时拦截】</b>\n\
+                         ━━━━━━━━━━━━━━━━━━━━\n\
+                         👤 交易员: <b>{trader_name}</b>\n\
+                         🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                         ⏱ 信号延迟: <b>{age_sec:.1} 秒</b> (上限 {max_age_sec} 秒)\n\
+                         🛡 已自动放弃追单，避免劣势点位建仓。\n\
+                         ━━━━━━━━━━━━━━━━━━━━",
+                        event.event_type
+                    );
+                    self.notifier.send_html_message(&msg).await;
+                    return;
+                }
+            }
+        }
+
+        // 1. Rules + OKX real-time price (WS -> event -> REST) & Binance price (NO spread block)
+        let Some(rules) = self.binance.get_symbol_rules(binance_symbol).await else {
+            tracing::error!(symbol = %binance_symbol, "Cannot get symbol rules");
+            return;
+        };
+        if let RuleVerdict::Skip(reason) = self
+            .rules
+            .evaluate_entry(binance_symbol, &event.pos_side)
+            .await
+        {
+            tracing::warn!(symbol = %binance_symbol, reason = %reason, "Copy rule skipped open/add signal");
+            self.metrics.inc_order_skipped();
+            self.insert_order_log(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                None,
+                None,
+                "NONE",
+                Decimal::ZERO,
+                None,
+                None,
+                "SKIPPED",
+                Some(&reason),
+                &json!({ "rule_skip": true }),
+            )
+            .await;
+            return;
+        }
+        let mult = Decimal::from_f64_retain(self.settings.binance_notional_multiplier)
+            .unwrap_or(Decimal::from(10));
+        let base_notional = rules.min_notional * mult;
+
+        self.okx_ws
+            .ensure_subscribed(&[event.inst_id.clone()])
+            .await;
+
+        let binance_price_opt = self
+            .binance
+            .get_symbol_price(binance_symbol)
+            .await
+            .filter(|&p| p > Decimal::ZERO);
+
+        let mut okx_price_source = "ws";
+        let okx_price = if let Some(p) = self.okx_ws.get_price(&event.inst_id).await {
+            p
+        } else if let Some(p) = event.current_price.filter(|&p| p > Decimal::ZERO) {
+            okx_price_source = "event";
+            self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
+            p
+        } else if let Some(p) = self.okx.get_ticker_price(&event.inst_id).await {
+            okx_price_source = "rest";
+            self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
+            p
+        } else if event.trigger_price > Decimal::ZERO {
+            okx_price_source = "trigger_fallback";
+            event.trigger_price
+        } else {
+            okx_price_source = "binance_fallback";
+            binance_price_opt.unwrap_or(Decimal::ZERO)
+        };
+
+        let sizing_price = binance_price_opt.unwrap_or(okx_price);
+        if sizing_price <= Decimal::ZERO {
+            tracing::error!(symbol = %binance_symbol, "Cannot determine valid price for copy trade");
+            return;
+        }
+
+        let pos_side_lower = event.pos_side.to_lowercase();
+        let order_side = if pos_side_lower == "short" || pos_side_lower == "net" {
+            "SELL"
+        } else {
+            "BUY"
+        };
+        let favorable = Self::is_favorable_price(order_side, okx_price, event.trigger_price);
+
+        // On ADD with unfavorable split, cancel stale active pending orders on the same sub_pos_id first
+        if event.event_type == "ADD" && !favorable {
+            let _ = self
+                .pending_service
+                .cancel_for_sub_pos(event.trader_id, &event.sub_pos_id, None)
+                .await;
+        }
+
+        // 2. Load existing active copy positions for this trader & symbol
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_positions
+            WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0
+            "#,
+        )
+        .bind(event.trader_id)
+        .bind(binance_symbol)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let symbol_open_positions: Vec<CopyTradePosition> =
+            rows.iter().map(row_to_copy_position).collect();
+        let same_subpos_open = symbol_open_positions
+            .iter()
+            .find(|p| p.sub_pos_id == event.sub_pos_id);
+
+        // 3. Only set margin type & leverage on fresh open (avoid redundant churn on ADD)
+        let actual_leverage = if symbol_open_positions.is_empty() {
+            self.binance
+                .set_margin_type(binance_symbol, &self.settings.binance_margin_type)
+                .await;
+            let target_lev = self.determine_leverage(binance_symbol).await;
+            self.binance.set_leverage(binance_symbol, target_lev).await
+        } else {
+            symbol_open_positions[0].leverage
+        };
+
+        // 4. Compute dynamic order size & favorable/unfavorable split
+        let (target_notional, add_ratio) = if event.event_type == "ADD" {
+            self.calculate_add_target_notional(
+                event,
+                base_notional,
+                sizing_price,
+                same_subpos_open,
+                &symbol_open_positions,
+            )
+        } else {
+            (base_notional, None)
+        };
+
+        let total_qty = calculate_order_quantity(
+            target_notional,
+            sizing_price,
+            rules.min_qty,
+            rules.step_size,
+            rules.min_notional,
+        );
+
+        let ticks = self.settings.copy_limit_move_price_ticks;
+        let raw_limit_px = if ticks > 0 && rules.tick_size > Decimal::ZERO {
+            let offset = rules.tick_size * Decimal::from(ticks);
+            if order_side == "BUY" {
+                event.trigger_price + offset
+            } else {
+                (event.trigger_price - offset).max(rules.tick_size)
+            }
+        } else {
+            event.trigger_price
+        };
+        let limit_price = format_price(raw_limit_px, rules.tick_size);
+
+        let (formatted_qty, pending_limit_qty, split_fallback_reason) =
+            if !favorable && limit_price > Decimal::ZERO {
+                let half_ratio =
+                    Decimal::from_f64_retain(self.settings.copy_unfavorable_half_ratio)
+                        .unwrap_or_else(|| Decimal::from_str("0.5").unwrap());
+                let mkt_qty = format_quantity(total_qty * half_ratio, rules.step_size);
+                let rem_qty = format_quantity(total_qty - mkt_qty, rules.step_size);
+                if mkt_qty >= rules.min_qty
+                    && mkt_qty * sizing_price >= rules.min_notional
+                    && rem_qty >= rules.min_qty
+                    && rem_qty * limit_price >= rules.min_notional
+                {
+                    (mkt_qty, Some(rem_qty), None)
+                } else {
+                    tracing::info!(
+                        symbol = %binance_symbol,
+                        total_qty = %total_qty,
+                        mkt_qty = %mkt_qty,
+                        rem_qty = %rem_qty,
+                        "Split leg below Binance min_qty/min_notional; falling back to full market order"
+                    );
+                    (total_qty, None, Some("拆单后低于币安最小下单名义金额/精度，已降级全额市价跟随"))
+                }
+            } else {
+                (total_qty, None, None)
+            };
+
+        if let RiskVerdict::Reject {
+            code,
+            reason,
+            tripped_circuit,
+        } = self.risk.evaluate_pre_trade(false).await
+        {
+            let full_reason = format!("[{code}] {reason}");
+            tracing::warn!(symbol = %binance_symbol, code = %code, reason = %reason, "Pre-trade risk rejected order");
+            self.metrics.inc_risk_rejected();
+            self.metrics.inc_order_skipped();
+            self.insert_order_log(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                None,
+                None,
+                order_side,
+                total_qty,
+                None,
+                Some(total_qty * sizing_price),
+                "SKIPPED",
+                Some(&full_reason),
+                &json!({ "risk_code": code, "tripped_circuit": tripped_circuit }),
+            )
+            .await;
+
+            let circuit_note = if tripped_circuit {
+                "\n🚨 <b>系统已触发自动熔断，暂停新开/加仓</b>"
+            } else {
+                ""
+            };
+            let msg = format!(
+                "🛡️ <b>【币安自动跟单 - 风控拦截】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                 🚫 拦截规则: <code>{code}</code>\n\
+                 📝 说明: {reason}{circuit_note}\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                event.event_type
+            );
+            self.notifier.send_html_message(&msg).await;
+            return;
+        }
+
+        let mkt_cid = make_client_order_id(
+            if event.event_type == "ADD" { "a" } else { "o" },
+            &event.dedup_id,
+        );
+        let order_res = self
+            .binance
+            .place_market_order_with_cid(
+                binance_symbol,
+                order_side,
+                formatted_qty,
+                "BOTH",
+                false,
+                Some(&mkt_cid),
+            )
+            .await;
+
+        let now_str = Utc::now().to_rfc3339();
+        if order_res.success {
+            self.risk.record_order_success().await;
+            let avg_px = order_res
+                .data
+                .get("avgPrice")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|&p| p > Decimal::ZERO)
+                .unwrap_or(sizing_price);
+            let exec_qty = Self::safe_decimal_val(order_res.data.get("executedQty"));
+            let filled_qty = if exec_qty > Decimal::ZERO {
+                exec_qty
+            } else {
+                formatted_qty
+            };
+            let real_notional = filled_qty * avg_px;
+            let slippage_bps = -Self::calculate_worse_drift_pct(
+                order_side,
+                avg_px,
+                event.trigger_price,
+            ) * Decimal::from(10_000);
+            self.metrics.inc_order_filled();
+            if let Ok(bps_f) = slippage_bps.to_string().parse::<f64>() {
+                self.metrics.record_slippage_bps(bps_f);
+            }
+
+            let tracked_open_price = if let Some(existing) = same_subpos_open {
+                let total_pos_qty = existing.binance_qty + filled_qty;
+                let weighted_px = if total_pos_qty > Decimal::ZERO {
+                    ((existing.open_price * existing.binance_qty) + real_notional) / total_pos_qty
+                } else {
+                    avg_px
+                };
+                let new_notional = total_pos_qty * weighted_px;
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET binance_qty = ?1, open_price = ?2, notional_usd = ?3, updated_at = ?4
+                    WHERE id = ?5
+                    "#,
+                )
+                .bind(total_pos_qty.to_string())
+                .bind(weighted_px.to_string())
+                .bind(new_notional.to_string())
+                .bind(&now_str)
+                .bind(existing.id)
+                .execute(&self.pool)
+                .await;
+                weighted_px
+            } else {
+                let side_label = if order_side == "SELL" { "short" } else { "long" };
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO copy_trade_positions (
+                        user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+                        side, binance_qty, open_price, leverage, notional_usd,
+                        status, created_at, updated_at, is_deleted
+                    ) VALUES (
+                        'default', ?1, ?2, ?3, ?4,
+                        ?5, ?6, ?7, ?8, ?9,
+                        'open', ?10, ?10, 0
+                    )
+                    "#,
+                )
+                .bind(event.trader_id)
+                .bind(&event.sub_pos_id)
+                .bind(&event.inst_id)
+                .bind(binance_symbol)
+                .bind(side_label)
+                .bind(filled_qty.to_string())
+                .bind(avg_px.to_string())
+                .bind(actual_leverage)
+                .bind(real_notional.to_string())
+                .bind(&now_str)
+                .execute(&self.pool)
+                .await;
+                avg_px
+            };
+
+            let order_id_str = order_res
+                .data
+                .get("orderId")
+                .map(|v| v.to_string().trim_matches('"').to_string());
+            let client_oid_str = order_res
+                .data
+                .get("clientOrderId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or(Some(mkt_cid.clone()));
+
+            self.insert_order_log_ext(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                order_id_str.as_deref(),
+                client_oid_str.as_deref(),
+                order_side,
+                formatted_qty,
+                Some(filled_qty),
+                Some(avg_px),
+                Some(real_notional),
+                Some(slippage_bps),
+                "FILLED",
+                None,
+                &order_res.data,
+            )
+            .await;
+
+            // Place complementary LIMIT order when price is unfavorable
+            let mut limit_summary_line = String::new();
+            let mut split_mode_tag = "全仓立即跟随";
+            if let Some(rem_qty) = pending_limit_qty {
+                let tif = &self.settings.copy_limit_time_in_force;
+                let lim_req_cid = make_client_order_id("l", &event.dedup_id);
+                let limit_res = self
+                    .binance
+                    .place_limit_order_with_cid(
+                        binance_symbol,
+                        order_side,
+                        rem_qty,
+                        limit_price,
+                        "BOTH",
+                        tif,
+                        false,
+                        Some(&lim_req_cid),
+                    )
+                    .await;
+                let limit_action = if event.event_type == "ADD" {
+                    "LIMIT_ADD"
+                } else {
+                    "LIMIT_OPEN"
+                };
+                if limit_res.success {
+                    split_mode_tag = "半仓跟随 + 挂单";
+                    let lim_oid = limit_res
+                        .data
+                        .get("orderId")
+                        .map(|v| v.to_string().trim_matches('"').to_string());
+                    let lim_cid = limit_res
+                        .data
+                        .get("clientOrderId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let expire_at = Utc::now()
+                        + chrono::Duration::seconds(self.settings.copy_limit_max_wait_sec);
+                    let expire_str = expire_at.to_rfc3339();
+                    let pos_side_label = if order_side == "SELL" { "short" } else { "long" };
+
+                    let _ = sqlx::query(
+                        r#"
+                        INSERT INTO copy_trade_pending_orders (
+                            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+                            side, pos_side, trigger_price, limit_price, total_target_qty,
+                            filled_market_qty, pending_qty, filled_limit_qty, binance_order_id,
+                            client_order_id, time_in_force, status, expire_at,
+                            created_at, updated_at, is_deleted
+                        ) VALUES (
+                            'default', ?1, ?2, ?3, ?4,
+                            ?5, ?6, ?7, ?8, ?9,
+                            ?10, ?11, '0', ?12,
+                            ?13, ?14, 'PENDING', ?15,
+                            ?16, ?16, 0
+                        )
+                        "#,
+                    )
+                    .bind(event.trader_id)
+                    .bind(&event.sub_pos_id)
+                    .bind(&event.inst_id)
+                    .bind(binance_symbol)
+                    .bind(order_side)
+                    .bind(pos_side_label)
+                    .bind(event.trigger_price.to_string())
+                    .bind(limit_price.to_string())
+                    .bind(total_qty.to_string())
+                    .bind(formatted_qty.to_string())
+                    .bind(rem_qty.to_string())
+                    .bind(lim_oid.as_deref())
+                    .bind(lim_cid.as_deref())
+                    .bind(tif)
+                    .bind(&expire_str)
+                    .bind(&now_str)
+                    .execute(&self.pool)
+                    .await;
+
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE copy_trade_positions
+                        SET pending_qty = ?1, pending_price = ?2, pending_order_id = ?3,
+                            pending_status = 'PENDING', pending_expire_at = ?4, updated_at = ?5
+                        WHERE trader_id = ?6 AND sub_pos_id = ?7 AND status = 'open' AND is_deleted = 0
+                        "#,
+                    )
+                    .bind(rem_qty.to_string())
+                    .bind(limit_price.to_string())
+                    .bind(lim_oid.as_deref())
+                    .bind(&expire_str)
+                    .bind(&now_str)
+                    .bind(event.trader_id)
+                    .bind(&event.sub_pos_id)
+                    .execute(&self.pool)
+                    .await;
+
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        limit_action,
+                        binance_symbol,
+                        lim_oid.as_deref(),
+                        lim_cid.as_deref(),
+                        order_side,
+                        rem_qty,
+                        Some(limit_price),
+                        Some(rem_qty * limit_price),
+                        "PENDING",
+                        None,
+                        &limit_res.data,
+                    )
+                    .await;
+
+                    limit_summary_line = format!(
+                        "\n🎯 剩余挂单: <code>{rem_qty}</code> @ <code>{limit_price}</code> ({tif}, 有效期 {}s)",
+                        self.settings.copy_limit_max_wait_sec
+                    );
+                } else {
+                    split_mode_tag = "半仓跟随 (挂单失败)";
+                    let err_lim = limit_res
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Unknown limit order error".to_string());
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        limit_action,
+                        binance_symbol,
+                        None,
+                        None,
+                        order_side,
+                        rem_qty,
+                        Some(limit_price),
+                        None,
+                        "FAILED",
+                        Some(&err_lim),
+                        &limit_res.raw,
+                    )
+                    .await;
+                    limit_summary_line = format!("\n⚠️ 剩余挂单失败: {err_lim}");
+                }
+            } else if let Some(reason) = split_fallback_reason {
+                limit_summary_line = format!("\nℹ️ 策略回退: {reason}");
+            }
+
+            // Post-fill avgPx drift warning
+            let warn_threshold =
+                Decimal::from_f64_retain(self.settings.binance_avg_px_drift_warn_pct)
+                    .unwrap_or_else(|| Decimal::from_str("0.01").unwrap());
+            let worse_pct = Self::calculate_worse_drift_pct(
+                order_side,
+                tracked_open_price,
+                event.trigger_price,
+            );
+            let drift_warning_line = if warn_threshold > Decimal::ZERO && worse_pct > warn_threshold {
+                tracing::warn!(
+                    symbol = %binance_symbol,
+                    ours = %tracked_open_price,
+                    trader = %event.trigger_price,
+                    "AvgPx drift warning triggered"
+                );
+                format!(
+                    "\n⚠️ <b>均价偏离预警</b>: 我方持仓均价 <code>{:.4}</code> 劣于交易员 <code>{}</code> 达 <b>{:.2}%</b>，平仓时可能存在亏损风险",
+                    tracked_open_price,
+                    event.trigger_price,
+                    worse_pct * Decimal::from(100)
+                )
+            } else {
+                String::new()
+            };
+
+            let action_title = if event.event_type == "ADD" {
+                "加仓"
+            } else {
+                "开仓"
+            };
+            let header_emoji = if pending_limit_qty.is_some() { "⚠️" } else { "🤖" };
+            let ratio_line = add_ratio
+                .map(|r| format!("\n📐 动态权重: <b>{:.2}x</b> (按交易员增量等比放大)", r))
+                .unwrap_or_default();
+            let direction_text = if order_side == "SELL" {
+                "做空 🔴 (SELL)"
+            } else {
+                "做多 🟢 (BUY)"
+            };
+            let okx_judge_line = format!(
+                "\n📡 OKX实时价 ({okx_price_source}): <code>{okx_price}</code> | 交易员开仓价: <code>{}</code> ({})",
+                event.trigger_price,
+                if favorable { "优势价位" } else { "劣势价位" }
+            );
+            let msg = format!(
+                "{header_emoji} <b>【{split_mode_tag} - {action_title}】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的代码: <code>{binance_symbol}</code>\n\
+                 🧭 持仓方向: <b>{direction_text}</b>{okx_judge_line}\n\
+                 📊 立即成交: <code>{formatted_qty}</code> (名义价值约 {real_notional:.1} USDT){ratio_line}{limit_summary_line}\n\
+                 💲 成交均价: <code>{avg_px}</code> (持仓均价: <code>{tracked_open_price:.4}</code>)\n\
+                 ⚡ 杠杆模式: <b>{actual_leverage}x</b> ({} 全仓){drift_warning_line}\n\
+                 ⏱ 发生时间: {} (GMT+8)\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                self.settings.binance_margin_type,
+                crate::services::notifier::format_gmt8_now()
+            );
+            self.notifier.send_html_message(&msg).await;
+        } else {
+            let err_msg = order_res
+                .error
+                .clone()
+                .unwrap_or_else(|| "Unknown error".to_string());
+            let unknown_state = Self::is_transport_or_unknown_error(&order_res.raw, &err_msg);
+            let log_status = if unknown_state { "UNKNOWN" } else { "FAILED" };
+            let tripped = self.risk.record_order_failure(&err_msg).await;
+            self.metrics.inc_order_failed();
+
+            self.insert_order_log(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                None,
+                Some(&mkt_cid),
+                order_side,
+                formatted_qty,
+                None,
+                None,
+                log_status,
+                Some(&err_msg),
+                &order_res.raw,
+            )
+            .await;
+
+            if unknown_state {
+                self.outbox
+                    .enqueue(
+                        &format!("qry_unk:{mkt_cid}"),
+                        "QUERY_UNKNOWN_ORDER",
+                        json!({
+                            "symbol": binance_symbol,
+                            "client_order_id": mkt_cid,
+                            "is_close": false,
+                            "trader_id": event.trader_id,
+                            "sub_pos_id": event.sub_pos_id,
+                        }),
+                        6,
+                    )
+                    .await;
+            }
+
+            let circuit_line = tripped
+                .map(|r| format!("\n🚨 <b>触发连续失败自动熔断</b>: {r}"))
+                .unwrap_or_default();
+            let msg = format!(
+                "❌ <b>【币安自动跟单 - 开仓失败】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的: <code>{binance_symbol}</code>\n\
+                 🚨 错误原因: {err_msg}{circuit_line}\n\
+                 ━━━━━━━━━━━━━━━━━━━━"
+            );
+            self.notifier.send_html_message(&msg).await;
+        }
+    }
+
+    async fn fetch_live_position_with_retry(
+        &self,
+        binance_symbol: &str,
+    ) -> Result<Option<(Decimal, Decimal)>, String> {
+        let backoff_ms = [0u64, 400, 1200];
+        let mut last_err = String::new();
+        for (attempt, delay) in backoff_ms.iter().enumerate() {
+            if *delay > 0 {
+                sleep(Duration::from_millis(*delay)).await;
+            }
+            match self.binance.get_position_risk(Some(binance_symbol)).await {
+                Ok(list) => {
+                    for p in list {
+                        let amt = Self::safe_decimal_val(p.get("positionAmt"));
+                        if amt != Decimal::ZERO {
+                            let entry_price = Self::safe_decimal_val(p.get("entryPrice"));
+                            return Ok(Some((amt, entry_price)));
+                        }
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        symbol = %binance_symbol,
+                        attempt,
+                        error = %err,
+                        "Binance get_position_risk failed"
+                    );
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn place_reduce_only_market_with_retry(
+        &self,
+        binance_symbol: &str,
+        close_side: &str,
+        close_qty: Decimal,
+        client_order_id: Option<&str>,
+    ) -> OrderExecutionResult {
+        let backoff_ms = [0u64, 500, 1500];
+        let mut last_res = OrderExecutionResult {
+            success: false,
+            data: json!({}),
+            error: Some("Not attempted".to_string()),
+            raw: json!({}),
+        };
+        for (attempt, delay) in backoff_ms.iter().enumerate() {
+            if *delay > 0 {
+                sleep(Duration::from_millis(*delay)).await;
+            }
+            let res = self
+                .binance
+                .place_market_order_with_cid(
+                    binance_symbol,
+                    close_side,
+                    close_qty,
+                    "BOTH",
+                    true,
+                    client_order_id,
+                )
+                .await;
+            if res.success {
+                return res;
+            }
+            let is_reduce_rejected = res.raw.get("code").and_then(|c| c.as_i64()) == Some(-2022)
+                || res
+                    .error
+                    .as_deref()
+                    .map(|e| e.contains("-2022") || e.contains("ReduceOnly Order is rejected"))
+                    .unwrap_or(false);
+            last_res = res;
+            if is_reduce_rejected {
+                break;
+            }
+            tracing::warn!(
+                symbol = %binance_symbol,
+                side = %close_side,
+                qty = %close_qty,
+                attempt,
+                error = ?last_res.error,
+                "Binance reduceOnly close order failed; retrying"
+            );
+        }
+        last_res
+    }
+
+    async fn has_any_target_trader_open_okx_symbol(&self, binance_symbol: &str) -> bool {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.unique_code, p.inst_id
+            FROM trader_positions p
+            JOIN monitored_traders t ON p.trader_id = t.id
+            WHERE p.sub_pos_status = 'open'
+              AND p.is_deleted = 0
+              AND t.is_deleted = 0
+              AND t.is_active = 1
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        for row in rows {
+            let unique_code: String = row.try_get("unique_code").unwrap_or_default();
+            let inst_id: String = row.try_get("inst_id").unwrap_or_default();
+            if self.is_trader_target(&unique_code)
+                && Self::convert_okx_inst_to_binance(&inst_id) == binance_symbol
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn handle_close_or_reduce(
+        &self,
+        event: &PositionEvent,
+        binance_symbol: &str,
+        trader_name: &str,
+    ) {
+        let sibling_okx_rows = if event.event_type == "CLOSE" {
+            sqlx::query(
+                "SELECT raw_data FROM trader_positions WHERE trader_id = ?1 AND inst_id = ?2 AND sub_pos_id != ?3 AND sub_pos_status = 'open' AND is_deleted = 0",
+            )
+            .bind(event.trader_id)
+            .bind(&event.inst_id)
+            .bind(&event.sub_pos_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            vec![]
+        };
+
+        // Cancel active pending limit orders; only cancel by symbol if no other sub-position remains open
+        let symbol_fallback = if event.event_type == "CLOSE" && sibling_okx_rows.is_empty() {
+            Some(binance_symbol)
+        } else {
+            None
+        };
+        let cancelled_pending = self
+            .pending_service
+            .cancel_for_sub_pos(event.trader_id, &event.sub_pos_id, symbol_fallback)
+            .await;
+        if cancelled_pending > 0 {
+            tracing::info!(
+                symbol = %binance_symbol,
+                sub_pos_id = %event.sub_pos_id,
+                cancelled_pending,
+                "Cancelled pending limit orders before close/reduce"
+            );
+        }
+
+        // 1. Short DB read
+        let exact_row = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_positions
+            WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status = 'open' AND is_deleted = 0
+            LIMIT 1
+            "#,
+        )
+        .bind(event.trader_id)
+        .bind(&event.sub_pos_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let open_pos = match exact_row {
+            Some(r) => Some(row_to_copy_position(&r)),
+            None => sqlx::query(
+                r#"
+                SELECT * FROM copy_trade_positions
+                WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0
+                LIMIT 1
+                "#,
+            )
+            .bind(event.trader_id)
+            .bind(binance_symbol)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|r| row_to_copy_position(&r)),
+        };
+
+        // 2. External HTTP I/O outside any transaction (never swallow errors as empty position)
+        let live_pos = match self.fetch_live_position_with_retry(binance_symbol).await {
+            Ok(pos) => pos,
+            Err(err_msg) => {
+                tracing::error!(
+                    symbol = %binance_symbol,
+                    sub_pos_id = %event.sub_pos_id,
+                    error = %err_msg,
+                    "Failed to query live Binance position before close/reduce; keeping DB position open for safety-net"
+                );
+                let full_err = format!("平仓前查询币安实时持仓失败，已保留持仓等待兜底: {err_msg}");
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    "NONE",
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "FAILED",
+                    Some(&full_err),
+                    &json!({}),
+                )
+                .await;
+                let msg = format!(
+                    "❌ <b>【币安自动跟单 - 平仓前查仓失败】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code>\n\
+                     🚨 错误原因: {err_msg}\n\
+                     🛡 已保留本地持仓记录，等待对账兜底自动补平。\n\
+                     ━━━━━━━━━━━━━━━━━━━━"
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            }
+        };
+
+        let now_str = Utc::now().to_rfc3339();
+        let Some((live_amt, live_entry_price)) = live_pos else {
+            if event.event_type == "CLOSE" && sibling_okx_rows.is_empty() {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
+                )
+                .bind(&now_str)
+                .bind(event.trader_id)
+                .bind(binance_symbol)
+                .execute(&self.pool)
+                .await;
+            } else if let Some(pos) = open_pos {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = ?1, updated_at = ?1 WHERE id = ?2",
+                )
+                .bind(&now_str)
+                .bind(pos.id)
+                .execute(&self.pool)
+                .await;
+            }
+            return;
+        };
+
+        let is_full_symbol_close = event.event_type == "CLOSE"
+            && sibling_okx_rows.is_empty()
+            && !self.has_any_target_trader_open_okx_symbol(binance_symbol).await;
+
+        let close_side = if live_amt < Decimal::ZERO {
+            "BUY"
+        } else {
+            "SELL"
+        };
+        let (avail_qty, base_open_price) = if is_full_symbol_close {
+            let entry_px = open_pos
+                .as_ref()
+                .map(|p| p.open_price)
+                .filter(|&p| p > Decimal::ZERO)
+                .unwrap_or(live_entry_price);
+            (live_amt.abs(), entry_px)
+        } else if let Some(ref pos) = open_pos {
+            (pos.binance_qty.min(live_amt.abs()), pos.open_price)
+        } else {
+            (live_amt.abs(), live_entry_price)
+        };
+
+        let rules = self.binance.get_symbol_rules(binance_symbol).await;
+        let (step_size, min_qty, min_notional) = rules
+            .as_ref()
+            .map(|r| (r.step_size, r.min_qty, r.min_notional))
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+
+        let mut is_partial_reduce = false;
+        let mut target_qty = avail_qty;
+        if event.event_type == "REDUCE" {
+            let raw = event.raw_data.as_ref().and_then(|v| v.as_object());
+            let prev_size = Self::safe_decimal_val(raw.and_then(|m| m.get("prev_size")));
+            let cur_size = Self::safe_decimal_val(raw.and_then(|m| m.get("cur_size")))
+                .max(event.pos_size.unwrap_or(Decimal::ZERO));
+
+            if prev_size <= Decimal::ZERO || cur_size <= Decimal::ZERO || cur_size >= prev_size {
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    close_side,
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some("REDUCE 事件缺少有效的仓位缩减比例，已跳过以免误全平"),
+                    &json!({ "prev_size": prev_size.to_string(), "cur_size": cur_size.to_string() }),
+                )
+                .await;
+                return;
+            }
+
+            let desired_qty = (avail_qty * (prev_size - cur_size)) / prev_size;
+            let mut formatted_reduce = if step_size > Decimal::ZERO {
+                format_quantity(desired_qty, step_size)
+            } else {
+                desired_qty
+            };
+
+            let cur_price = self
+                .binance
+                .get_symbol_price(binance_symbol)
+                .await
+                .unwrap_or(base_open_price);
+            let mut min_valid_qty = min_qty;
+            if cur_price > Decimal::ZERO && min_notional > Decimal::ZERO {
+                let notional_qty = calculate_order_quantity(
+                    min_notional,
+                    cur_price,
+                    min_qty,
+                    step_size,
+                    min_notional,
+                );
+                if notional_qty > min_valid_qty {
+                    min_valid_qty = notional_qty;
+                }
+            }
+
+            let below_min = formatted_reduce < min_qty
+                || (cur_price > Decimal::ZERO
+                    && min_notional > Decimal::ZERO
+                    && formatted_reduce * cur_price < min_notional);
+
+            if below_min {
+                let safe_to_bump = desired_qty > Decimal::ZERO
+                    && min_valid_qty > Decimal::ZERO
+                    && min_valid_qty < avail_qty
+                    && (avail_qty - min_valid_qty) >= min_qty
+                    && min_valid_qty <= desired_qty * Decimal::from(2);
+                if safe_to_bump {
+                    formatted_reduce = min_valid_qty;
+                } else {
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        &event.event_type,
+                        binance_symbol,
+                        None,
+                        None,
+                        close_side,
+                        Decimal::ZERO,
+                        None,
+                        None,
+                        "SKIPPED",
+                        Some("按比例减仓数量低于币安最小下单门槛，已跳过本次减仓以保留仓位"),
+                        &json!({
+                            "desired_qty": desired_qty.to_string(),
+                            "min_valid_qty": min_valid_qty.to_string(),
+                            "avail_qty": avail_qty.to_string()
+                        }),
+                    )
+                    .await;
+                    return;
+                }
+            }
+
+            let remaining_after = avail_qty - formatted_reduce;
+            if formatted_reduce <= Decimal::ZERO
+                || remaining_after < min_qty
+                || remaining_after <= Decimal::ZERO
+            {
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    close_side,
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some("减仓后剩余仓位不足最小保留门槛，已跳过以免误全平"),
+                    &json!({
+                        "formatted_reduce": formatted_reduce.to_string(),
+                        "remaining_after": remaining_after.to_string(),
+                        "avail_qty": avail_qty.to_string()
+                    }),
+                )
+                .await;
+                return;
+            }
+
+            target_qty = formatted_reduce;
+            is_partial_reduce = true;
+        } else if !sibling_okx_rows.is_empty() {
+            // Trader closed one sub-position while other sub-positions for the same symbol remain open on OKX.
+            let open_symbol_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0",
+            )
+            .bind(event.trader_id)
+            .bind(binance_symbol)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+
+            if open_symbol_rows <= 1 {
+                let remaining_okx_size: Decimal = sibling_okx_rows
+                    .iter()
+                    .filter_map(|r| r.try_get::<String, _>("raw_data").ok())
+                    .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+                    .map(|v| ChangeDetector::extract_pos_size(&v, None))
+                    .sum();
+                let closed_okx_size = event.pos_size.unwrap_or(Decimal::ZERO);
+                let total_okx_size = closed_okx_size + remaining_okx_size;
+                if closed_okx_size > Decimal::ZERO
+                    && remaining_okx_size > Decimal::ZERO
+                    && total_okx_size > Decimal::ZERO
+                {
+                    let desired_qty = (avail_qty * closed_okx_size) / total_okx_size;
+                    let formatted_reduce = if step_size > Decimal::ZERO {
+                        format_quantity(desired_qty, step_size)
+                    } else {
+                        desired_qty
+                    };
+                    let remaining_after = avail_qty - formatted_reduce;
+                    if formatted_reduce >= min_qty
+                        && formatted_reduce > Decimal::ZERO
+                        && remaining_after >= min_qty
+                        && remaining_after > Decimal::ZERO
+                    {
+                        target_qty = formatted_reduce;
+                        is_partial_reduce = true;
+                    }
+                }
+            }
+        }
+
+        let mut close_qty = if step_size > Decimal::ZERO {
+            format_quantity(target_qty, step_size)
+        } else {
+            target_qty
+        };
+        if close_qty <= Decimal::ZERO {
+            if is_partial_reduce || event.event_type == "REDUCE" {
+                return;
+            }
+            close_qty = avail_qty;
+        }
+
+        let close_cid = make_client_order_id("c", &event.dedup_id);
+        let order_res = self
+            .place_reduce_only_market_with_retry(
+                binance_symbol,
+                close_side,
+                close_qty,
+                Some(&close_cid),
+            )
+            .await;
+
+        if order_res.success {
+            self.risk.record_order_success().await;
+            let exec_qty_raw = Self::safe_decimal_val(order_res.data.get("executedQty"));
+            let actual_close_qty = if exec_qty_raw > Decimal::ZERO {
+                exec_qty_raw
+            } else {
+                close_qty
+            };
+            let mut close_px = order_res
+                .data
+                .get("avgPrice")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|&p| p > Decimal::ZERO)
+                .unwrap_or(Decimal::ZERO);
+            if close_px <= Decimal::ZERO {
+                close_px = self
+                    .binance
+                    .get_symbol_price(binance_symbol)
+                    .await
+                    .unwrap_or(event.trigger_price);
+            }
+
+            let pnl = if close_side == "BUY" {
+                (base_open_price - close_px) * actual_close_qty
+            } else {
+                (close_px - base_open_price) * actual_close_qty
+            };
+            let slippage_bps = -Self::calculate_worse_drift_pct(
+                close_side,
+                close_px,
+                event.trigger_price,
+            ) * Decimal::from(10_000);
+            self.metrics.inc_order_filled();
+            if let Ok(bps_f) = slippage_bps.to_string().parse::<f64>() {
+                self.metrics.record_slippage_bps(bps_f);
+            }
+
+            let fully_closed = !is_partial_reduce
+                || (actual_close_qty >= live_amt.abs())
+                || open_pos
+                    .as_ref()
+                    .map(|p| (p.binance_qty - actual_close_qty) <= Decimal::ZERO)
+                    .unwrap_or(false);
+
+            let mut remaining_qty = Decimal::ZERO;
+            if let Some(pos) = open_pos {
+                let new_realized = pos.realized_pnl.unwrap_or(Decimal::ZERO) + pnl;
+                if fully_closed {
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE copy_trade_positions
+                        SET status = 'closed', close_price = ?1, realized_pnl = ?2, closed_at = ?3, updated_at = ?3
+                        WHERE id = ?4
+                        "#,
+                    )
+                    .bind(close_px.to_string())
+                    .bind(new_realized.to_string())
+                    .bind(&now_str)
+                    .bind(pos.id)
+                    .execute(&self.pool)
+                    .await;
+
+                    if is_full_symbol_close {
+                        let _ = sqlx::query(
+                            r#"
+                            UPDATE copy_trade_positions
+                            SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2
+                            WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0 AND id != ?5
+                            "#,
+                        )
+                        .bind(close_px.to_string())
+                        .bind(&now_str)
+                        .bind(event.trader_id)
+                        .bind(binance_symbol)
+                        .bind(pos.id)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                } else {
+                    remaining_qty = pos.binance_qty - actual_close_qty;
+                    let new_notional = remaining_qty * pos.open_price;
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE copy_trade_positions
+                        SET binance_qty = ?1, notional_usd = ?2, realized_pnl = ?3, updated_at = ?4
+                        WHERE id = ?5
+                        "#,
+                    )
+                    .bind(remaining_qty.to_string())
+                    .bind(new_notional.to_string())
+                    .bind(new_realized.to_string())
+                    .bind(&now_str)
+                    .bind(pos.id)
+                    .execute(&self.pool)
+                    .await;
+                }
+            } else {
+                let tracked_qty = if fully_closed {
+                    actual_close_qty
+                } else {
+                    let rem = (live_amt.abs() - actual_close_qty).max(Decimal::ZERO);
+                    remaining_qty = rem;
+                    rem
+                };
+                let side_label = if close_side == "BUY" { "short" } else { "long" };
+                let status_label = if fully_closed { "closed" } else { "open" };
+                let close_px_opt = if fully_closed {
+                    Some(close_px.to_string())
+                } else {
+                    None
+                };
+                let closed_at_opt = if fully_closed {
+                    Some(now_str.clone())
+                } else {
+                    None
+                };
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO copy_trade_positions (
+                        user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+                        side, binance_qty, open_price, close_price, leverage,
+                        notional_usd, status, realized_pnl, closed_at,
+                        created_at, updated_at, is_deleted
+                    ) VALUES (
+                        'default', ?1, ?2, ?3, ?4,
+                        ?5, ?6, ?7, ?8, 20,
+                        ?9, ?10, ?11, ?12,
+                        ?13, ?13, 0
+                    )
+                    "#,
+                )
+                .bind(event.trader_id)
+                .bind(&event.sub_pos_id)
+                .bind(&event.inst_id)
+                .bind(binance_symbol)
+                .bind(side_label)
+                .bind(tracked_qty.to_string())
+                .bind(base_open_price.to_string())
+                .bind(close_px_opt)
+                .bind((tracked_qty * base_open_price).to_string())
+                .bind(status_label)
+                .bind(pnl.to_string())
+                .bind(closed_at_opt)
+                .bind(&now_str)
+                .execute(&self.pool)
+                .await;
+            }
+
+            let order_id_str = order_res
+                .data
+                .get("orderId")
+                .map(|v| v.to_string().trim_matches('"').to_string());
+            let client_oid_str = order_res
+                .data
+                .get("clientOrderId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or(Some(close_cid));
+
+            self.insert_order_log_ext(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                order_id_str.as_deref(),
+                client_oid_str.as_deref(),
+                close_side,
+                close_qty,
+                Some(actual_close_qty),
+                Some(close_px),
+                Some(actual_close_qty * close_px),
+                Some(slippage_bps),
+                "FILLED",
+                None,
+                &order_res.data,
+            )
+            .await;
+
+            let pnl_sign = if pnl >= Decimal::ZERO { "+" } else { "" };
+            let pnl_emoji = if pnl >= Decimal::ZERO { "🎉" } else { "📉" };
+            let action_label = if fully_closed {
+                "平仓成功"
+            } else {
+                "部分减仓成功"
+            };
+            let remain_line = if !fully_closed {
+                format!("\n📦 剩余持仓: <code>{remaining_qty}</code>")
+            } else {
+                String::new()
+            };
+            let side_action = if close_side == "BUY" {
+                "买入平空 (BUY)"
+            } else {
+                "卖出平多 (SELL)"
+            };
+            let msg = format!(
+                "🤖 <b>【币安自动跟单 - {action_label}】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的代码: <code>{binance_symbol}</code>\n\
+                 🧭 执行动作: <b>{side_action}</b>\n\
+                 📊 执行数量: <code>{actual_close_qty}</code>{remain_line}\n\
+                 💲 开仓均价: <code>{base_open_price}</code>\n\
+                 💲 平仓均价: <code>{close_px}</code>\n\
+                 {pnl_emoji} 本次盈亏: <b>{pnl_sign}{pnl:.2} USDT</b>\n\
+                 ⏱ 发生时间: {} (GMT+8)\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                crate::services::notifier::format_gmt8_now()
+            );
+            self.notifier.send_html_message(&msg).await;
+        } else {
+            let err_msg = order_res
+                .error
+                .clone()
+                .unwrap_or_else(|| "Unknown error".to_string());
+            let unknown_state = Self::is_transport_or_unknown_error(&order_res.raw, &err_msg);
+            let log_status = if unknown_state { "UNKNOWN" } else { "FAILED" };
+            let tripped = self.risk.record_order_failure(&err_msg).await;
+            self.metrics.inc_order_failed();
+
+            self.insert_order_log(
+                event.trader_id,
+                &event.sub_pos_id,
+                &event.event_type,
+                binance_symbol,
+                None,
+                Some(&close_cid),
+                close_side,
+                close_qty,
+                None,
+                None,
+                log_status,
+                Some(&err_msg),
+                &order_res.raw,
+            )
+            .await;
+
+            if unknown_state {
+                self.outbox
+                    .enqueue(
+                        &format!("qry_unk:{close_cid}"),
+                        "QUERY_UNKNOWN_ORDER",
+                        json!({
+                            "symbol": binance_symbol,
+                            "client_order_id": close_cid,
+                            "is_close": event.event_type == "CLOSE",
+                            "trader_id": event.trader_id,
+                            "sub_pos_id": event.sub_pos_id,
+                        }),
+                        6,
+                    )
+                    .await;
+            } else if event.event_type == "CLOSE" && !err_msg.contains("-2022") {
+                self.outbox
+                    .enqueue(
+                        &format!("retry_close:{}:{}:{binance_symbol}", event.trader_id, event.sub_pos_id),
+                        "RETRY_CLOSE",
+                        json!({
+                            "symbol": binance_symbol,
+                            "trader_id": event.trader_id,
+                            "sub_pos_id": event.sub_pos_id,
+                        }),
+                        6,
+                    )
+                    .await;
+            }
+
+            let circuit_line = tripped
+                .map(|r| format!("\n🚨 <b>触发连续失败自动熔断</b>: {r}"))
+                .unwrap_or_default();
+            let msg = format!(
+                "❌ <b>【币安自动跟单 - 平仓失败】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b>\n\
+                 🪙 标的: <code>{binance_symbol}</code>\n\
+                 🚨 错误原因: {err_msg}{circuit_line}\n\
+                 🛡 已加入持久化补偿队列自动重试。\n\
+                 ━━━━━━━━━━━━━━━━━━━━"
+            );
+            self.notifier.send_html_message(&msg).await;
+        }
+    }
+
+    /// Level-triggered safety-net: close Binance copy-trade positions whose target trader
+    /// has zero open OKX positions on that symbol (guarded by freshness, grace period, 2-strike & live OKX recheck).
+    pub async fn reconcile_orphan_positions(&self) -> usize {
+        self.reconcile_orphan_positions_inner(2, true).await
+    }
+
+    pub async fn reconcile_orphan_positions_inner(
+        &self,
+        required_strikes: u8,
+        verify_live_okx: bool,
+    ) -> usize {
+        if !self.settings.binance_copy_trade_enabled
+            || self.settings.binance_target_trader_codes.is_empty()
+        {
+            return 0;
+        }
+
+        let rows = sqlx::query(
+            "SELECT * FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND trader_id > 0 ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let mut grouped: HashMap<(i64, String), Vec<CopyTradePosition>> = HashMap::new();
+        for r in &rows {
+            let pos = row_to_copy_position(r);
+            grouped
+                .entry((pos.trader_id, pos.binance_symbol.clone()))
+                .or_default()
+                .push(pos);
+        }
+
+        {
+            let mut strikes = self.orphan_strikes.lock().await;
+            strikes.retain(|k, _| grouped.contains_key(k));
+        }
+
+        let mut closed_count = 0usize;
+        let needed_strikes = required_strikes.max(1);
+
+        for ((trader_id, binance_symbol), group) in grouped {
+            if binance_symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                continue;
+            }
+            let key = (trader_id, binance_symbol.clone());
+
+            let trader_row = sqlx::query(
+                "SELECT * FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 AND is_active = 1 LIMIT 1",
+            )
+            .bind(trader_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+
+            let Some(tr_row) = trader_row else {
+                continue;
+            };
+            let trader = row_to_trader(&tr_row);
+            if !self.is_trader_target(&trader.unique_code) {
+                continue;
+            }
+
+            let now = Utc::now();
+            let poll_fresh = trader
+                .last_polled_at
+                .map(|dt| (now - dt).num_seconds() <= 30)
+                .unwrap_or(false);
+            if !poll_fresh {
+                self.orphan_strikes.lock().await.remove(&key);
+                continue;
+            }
+
+            let in_grace = group
+                .iter()
+                .any(|p| (now - p.created_at).num_seconds() < 15);
+            if in_grace {
+                continue;
+            }
+
+            if self.has_any_target_trader_open_okx_symbol(&binance_symbol).await {
+                self.orphan_strikes.lock().await.remove(&key);
+                continue;
+            }
+
+            let strike = {
+                let mut strikes = self.orphan_strikes.lock().await;
+                let entry = strikes.entry(key.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            if strike < needed_strikes {
+                tracing::info!(
+                    trader_id,
+                    symbol = %binance_symbol,
+                    strike,
+                    needed_strikes,
+                    "Orphan position candidate detected; waiting for confirmation cycle"
+                );
+                continue;
+            }
+
+            if verify_live_okx {
+                match self.okx.get_current_positions(&trader.unique_code).await {
+                    Ok(live_okx) => {
+                        let still_open_on_okx = live_okx.iter().any(|p| {
+                            Self::convert_okx_inst_to_binance(&p.inst_id) == binance_symbol
+                        });
+                        if still_open_on_okx {
+                            self.orphan_strikes.lock().await.remove(&key);
+                            continue;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            trader_id,
+                            symbol = %binance_symbol,
+                            error = %err,
+                            "Live OKX verification failed during orphan check; skipping close"
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let lock = self.get_symbol_lock(&binance_symbol).await;
+            let _guard = lock.lock().await;
+
+            // Re-check OKX DB state inside symbol lock in case an event arrived concurrently
+            if self.has_any_target_trader_open_okx_symbol(&binance_symbol).await {
+                self.orphan_strikes.lock().await.remove(&key);
+                continue;
+            }
+
+            let primary = &group[0];
+            let _ = self
+                .pending_service
+                .cancel_for_sub_pos(trader_id, &primary.sub_pos_id, Some(&binance_symbol))
+                .await;
+
+            let live_pos = match self.fetch_live_position_with_retry(&binance_symbol).await {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        trader_id,
+                        symbol = %binance_symbol,
+                        error = %err,
+                        "Binance get_position_risk failed in orphan reconciler"
+                    );
+                    continue;
+                }
+            };
+
+            let now_str = Utc::now().to_rfc3339();
+            let Some((live_amt, live_entry_price)) = live_pos else {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
+                )
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&binance_symbol)
+                .execute(&self.pool)
+                .await;
+                self.orphan_strikes.lock().await.remove(&key);
+                continue;
+            };
+
+            let close_side = if live_amt < Decimal::ZERO {
+                "BUY"
+            } else {
+                "SELL"
+            };
+            let rules = self.binance.get_symbol_rules(&binance_symbol).await;
+            let step_size = rules
+                .as_ref()
+                .map(|r| r.step_size)
+                .unwrap_or(Decimal::ZERO);
+            let mut close_qty = if step_size > Decimal::ZERO {
+                format_quantity(live_amt.abs(), step_size)
+            } else {
+                live_amt.abs()
+            };
+            if close_qty <= Decimal::ZERO {
+                close_qty = live_amt.abs();
+            }
+
+            let trader_name = if trader.nick_name.trim().is_empty() {
+                trader.unique_code.clone()
+            } else {
+                trader.nick_name.clone()
+            };
+
+            let orph_cid = make_client_order_id("oc", &format!("{}_{}", primary.sub_pos_id, Utc::now().timestamp_millis()));
+            let order_res = self
+                .place_reduce_only_market_with_retry(
+                    &binance_symbol,
+                    close_side,
+                    close_qty,
+                    Some(&orph_cid),
+                )
+                .await;
+
+            if order_res.success {
+                self.metrics.inc_order_filled();
+                let mut close_px = order_res
+                    .data
+                    .get("avgPrice")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|&p| p > Decimal::ZERO)
+                    .unwrap_or(Decimal::ZERO);
+                if close_px <= Decimal::ZERO {
+                    close_px = self
+                        .binance
+                        .get_symbol_price(&binance_symbol)
+                        .await
+                        .unwrap_or(live_entry_price);
+                }
+
+                let base_open_price = if primary.open_price > Decimal::ZERO {
+                    primary.open_price
+                } else {
+                    live_entry_price
+                };
+                let pnl = if close_side == "BUY" {
+                    (base_open_price - close_px) * close_qty
+                } else {
+                    (close_px - base_open_price) * close_qty
+                };
+                let new_realized = primary.realized_pnl.unwrap_or(Decimal::ZERO) + pnl;
+
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET status = 'closed', close_price = ?1, realized_pnl = ?2, closed_at = COALESCE(closed_at, ?3), updated_at = ?3
+                    WHERE id = ?4
+                    "#,
+                )
+                .bind(close_px.to_string())
+                .bind(new_realized.to_string())
+                .bind(&now_str)
+                .bind(primary.id)
+                .execute(&self.pool)
+                .await;
+
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2
+                    WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0 AND id != ?5
+                    "#,
+                )
+                .bind(close_px.to_string())
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&binance_symbol)
+                .bind(primary.id)
+                .execute(&self.pool)
+                .await;
+
+                let order_id_str = order_res
+                    .data
+                    .get("orderId")
+                    .map(|v| v.to_string().trim_matches('"').to_string());
+                let client_oid_str = order_res
+                    .data
+                    .get("clientOrderId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+
+                self.insert_order_log(
+                    trader_id,
+                    &primary.sub_pos_id,
+                    "ORPHAN_CLOSE",
+                    &binance_symbol,
+                    order_id_str.as_deref(),
+                    client_oid_str.as_deref(),
+                    close_side,
+                    close_qty,
+                    Some(close_px),
+                    Some(close_qty * close_px),
+                    "FILLED",
+                    None,
+                    &order_res.data,
+                )
+                .await;
+
+                let pnl_sign = if pnl >= Decimal::ZERO { "+" } else { "" };
+                let pnl_emoji = if pnl >= Decimal::ZERO { "🎉" } else { "📉" };
+                let side_action = if close_side == "BUY" {
+                    "买入平空 (BUY)"
+                } else {
+                    "卖出平多 (SELL)"
+                };
+                let msg = format!(
+                    "🛡️ <b>【币安自动跟单 - 对账兜底平仓成功】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的代码: <code>{binance_symbol}</code>\n\
+                     🧭 执行动作: <b>{side_action}</b>\n\
+                     📊 平仓数量: <code>{close_qty}</code>\n\
+                     💲 开仓均价: <code>{base_open_price}</code>\n\
+                     💲 平仓均价: <code>{close_px}</code>\n\
+                     {pnl_emoji} 本次盈亏: <b>{pnl_sign}{pnl:.2} USDT</b>\n\
+                     ℹ️ 说明: 检测到带单员已无该标的实盘持仓，系统已自动兜底平仓。\n\
+                     ⏱ 发生时间: {} (GMT+8)\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    crate::services::notifier::format_gmt8_now()
+                );
+                self.notifier.send_html_message(&msg).await;
+                self.orphan_strikes.lock().await.remove(&key);
+                closed_count += 1;
+            } else {
+                self.metrics.inc_order_failed();
+                let err_msg = order_res
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Unknown error".to_string());
+                self.insert_order_log(
+                    trader_id,
+                    &primary.sub_pos_id,
+                    "ORPHAN_CLOSE",
+                    &binance_symbol,
+                    None,
+                    None,
+                    close_side,
+                    close_qty,
+                    None,
+                    None,
+                    "FAILED",
+                    Some(&err_msg),
+                    &order_res.raw,
+                )
+                .await;
+                let msg = format!(
+                    "❌ <b>【币安自动跟单 - 对账兜底平仓失败】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code>\n\
+                     🚨 错误原因: {err_msg}\n\
+                     ━━━━━━━━━━━━━━━━━━━━"
+                );
+                self.notifier.send_html_message(&msg).await;
+            }
+        }
+
+        closed_count
+    }
+
+    pub async fn get_active_target_symbols(&self) -> HashSet<String> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.unique_code, p.inst_id
+            FROM trader_positions p
+            JOIN monitored_traders t ON p.trader_id = t.id
+            WHERE p.sub_pos_status = 'open'
+              AND p.is_deleted = 0
+              AND t.is_deleted = 0
+              AND t.is_active = 1
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let mut set = HashSet::new();
+        for r in rows {
+            let code: String = r.try_get("unique_code").unwrap_or_default();
+            let inst: String = r.try_get("inst_id").unwrap_or_default();
+            if self.is_trader_target(&code) {
+                set.insert(Self::convert_okx_inst_to_binance(&inst));
+            }
+        }
+        set
+    }
+
+    pub async fn emergency_close(
+        &self,
+        symbol_filter: Option<&str>,
+        actor: &str,
+    ) -> Result<Value, String> {
+        let filter_up = symbol_filter
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty());
+
+        let live_list = self.binance.get_position_risk(filter_up.as_deref()).await?;
+        let mut closed_symbols: Vec<Value> = Vec::new();
+        let mut failed_symbols: Vec<Value> = Vec::new();
+        let now_str = Utc::now().to_rfc3339();
+
+        for p in live_list {
+            let amt = Self::safe_decimal_val(p.get("positionAmt"));
+            if amt == Decimal::ZERO {
+                continue;
+            }
+            let Some(sym) = p.get("symbol").and_then(|v| v.as_str()).map(|s| s.to_uppercase()) else {
+                continue;
+            };
+            if let Some(ref f) = filter_up {
+                if &sym != f {
+                    continue;
+                }
+            } else if sym.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                continue;
+            }
+
+            let lock = self.get_symbol_lock(&sym).await;
+            let _guard = lock.lock().await;
+
+            // Cancel all active pending orders for this symbol across any trader first
+            let pending_tids: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT trader_id FROM copy_trade_pending_orders WHERE binance_symbol = ?1 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+            )
+            .bind(&sym)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            for tid in pending_tids {
+                let _ = self
+                    .pending_service
+                    .cancel_for_sub_pos(tid, "__emergency__", Some(&sym))
+                    .await;
+            }
+
+            let close_side = if amt < Decimal::ZERO { "BUY" } else { "SELL" };
+            let step_size = self
+                .binance
+                .get_symbol_rules(&sym)
+                .await
+                .map(|r| r.step_size)
+                .unwrap_or(Decimal::ZERO);
+            let mut close_qty = if step_size > Decimal::ZERO {
+                format_quantity(amt.abs(), step_size)
+            } else {
+                amt.abs()
+            };
+            if close_qty <= Decimal::ZERO {
+                close_qty = amt.abs();
+            }
+
+            let cid = make_client_order_id("emg", &format!("{sym}{}", Utc::now().timestamp_millis()));
+            let res = self
+                .place_reduce_only_market_with_retry(&sym, close_side, close_qty, Some(&cid))
+                .await;
+
+            if res.success {
+                let exec_qty = Self::safe_decimal_val(res.data.get("executedQty"));
+                let used_qty = if exec_qty > Decimal::ZERO { exec_qty } else { close_qty };
+                let avg_px = Self::safe_decimal_val(res.data.get("avgPrice"));
+                let px_opt = (avg_px > Decimal::ZERO).then_some(avg_px);
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2 WHERE binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
+                )
+                .bind(px_opt.map(|d| d.to_string()))
+                .bind(&now_str)
+                .bind(&sym)
+                .execute(&self.pool)
+                .await;
+
+                let oid = res
+                    .data
+                    .get("orderId")
+                    .map(|v| v.to_string().trim_matches('"').to_string());
+                self.insert_order_log_ext(
+                    1,
+                    "emergency",
+                    "EMERGENCY_CLOSE",
+                    &sym,
+                    oid.as_deref(),
+                    Some(&cid),
+                    close_side,
+                    close_qty,
+                    Some(used_qty),
+                    px_opt,
+                    px_opt.map(|d| d * used_qty),
+                    None,
+                    "FILLED",
+                    Some(&format!("Triggered by {actor}")),
+                    &res.data,
+                )
+                .await;
+                closed_symbols.push(json!({ "symbol": sym, "side": close_side, "qty": used_qty.to_string() }));
+            } else {
+                let err_msg = res.error.unwrap_or_else(|| "Unknown error".to_string());
+                self.insert_order_log(
+                    1,
+                    "emergency",
+                    "EMERGENCY_CLOSE",
+                    &sym,
+                    None,
+                    Some(&cid),
+                    close_side,
+                    close_qty,
+                    None,
+                    None,
+                    "FAILED",
+                    Some(&err_msg),
+                    &res.raw,
+                )
+                .await;
+                failed_symbols.push(json!({ "symbol": sym, "error": err_msg }));
+            }
+        }
+
+        let msg = format!(
+            "🚨 <b>【币安自动跟单 - 一键紧急平仓完成】</b>\n\
+             ━━━━━━━━━━━━━━━━━━━━\n\
+             👤 操作人: <b>{actor}</b>\n\
+             ✅ 成功平仓: {} 个标的\n\
+             ❌ 平仓失败: {} 个标的\n\
+             ━━━━━━━━━━━━━━━━━━━━",
+            closed_symbols.len(),
+            failed_symbols.len()
+        );
+        self.notifier.send_html_message(&msg).await;
+
+        Ok(json!({
+            "closed": closed_symbols,
+            "failed": failed_symbols,
+        }))
+    }
+}

@@ -1,0 +1,489 @@
+use std::{str::FromStr, sync::Arc, time::Duration};
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+use tokio::time::{interval, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    collectors::binance::{format_quantity, make_client_order_id, BinanceApi},
+    services::{locks::SymbolLockRegistry, notifier::NotifierBackend},
+};
+
+pub struct OutboxWorker {
+    pool: SqlitePool,
+    binance: Arc<dyn BinanceApi>,
+    notifier: Arc<dyn NotifierBackend>,
+    symbol_locks: Arc<SymbolLockRegistry>,
+}
+
+impl OutboxWorker {
+    pub fn new(
+        pool: SqlitePool,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        symbol_locks: Arc<SymbolLockRegistry>,
+    ) -> Self {
+        Self {
+            pool,
+            binance,
+            notifier,
+            symbol_locks,
+        }
+    }
+
+    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+        let worker = Arc::clone(self);
+        tokio::spawn(async move {
+            worker.recover_stale_running_jobs().await;
+            let mut ticker = interval(Duration::from_secs(3));
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        tracing::info!("OutboxWorker stopped");
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let _ = worker.process_due_jobs().await;
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn enqueue(&self, job_key: &str, job_type: &str, payload: Value, max_attempts: i64) {
+        let now_str = Utc::now().to_rfc3339();
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO outbox_jobs (
+                job_key, job_type, payload, status, attempts, max_attempts,
+                next_run_at, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, 'PENDING', 0, ?4, ?5, ?5, ?5)
+            "#,
+        )
+        .bind(job_key)
+        .bind(job_type)
+        .bind(payload.to_string())
+        .bind(max_attempts.max(1))
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::error!(error = %err, job_key, job_type, "Failed enqueueing outbox job");
+        }
+    }
+
+    pub async fn recover_stale_running_jobs(&self) {
+        let cutoff = (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE outbox_jobs SET status = 'PENDING', updated_at = ?1 WHERE status = 'RUNNING' AND updated_at < ?2",
+        )
+        .bind(&now_str)
+        .bind(&cutoff)
+        .execute(&self.pool)
+        .await;
+    }
+
+    pub async fn process_due_jobs(&self) -> usize {
+        let now_str = Utc::now().to_rfc3339();
+        let rows = sqlx::query(
+            r#"
+            SELECT id, job_key, job_type, payload, attempts, max_attempts
+            FROM outbox_jobs
+            WHERE status = 'PENDING' AND next_run_at <= ?1
+            ORDER BY id ASC
+            LIMIT 10
+            "#,
+        )
+        .bind(&now_str)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let mut processed = 0usize;
+        for row in rows {
+            let id: i64 = row.get("id");
+            let job_key: String = row.get("job_key");
+            let job_type: String = row.get("job_type");
+            let payload_str: String = row.get("payload");
+            let attempts: i64 = row.get("attempts");
+            let max_attempts: i64 = row.get("max_attempts");
+
+            let claim_now = Utc::now().to_rfc3339();
+            let claimed = sqlx::query(
+                "UPDATE outbox_jobs SET status = 'RUNNING', updated_at = ?1 WHERE id = ?2 AND status = 'PENDING'",
+            )
+            .bind(&claim_now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map(|r| r.rows_affected() == 1)
+            .unwrap_or(false);
+
+            if !claimed {
+                continue;
+            }
+            processed += 1;
+
+            let payload: Value = serde_json::from_str(&payload_str).unwrap_or_else(|_| json!({}));
+            let res = match job_type.as_str() {
+                "QUERY_UNKNOWN_ORDER" => self.run_query_unknown_order(&payload).await,
+                "RETRY_CLOSE" => self.run_retry_close(&job_key, &payload).await,
+                "RETRY_CANCEL" => self.run_retry_cancel(&payload).await,
+                _ => Err(format!("Unsupported outbox job_type: {job_type}")),
+            };
+
+            let done_now = Utc::now().to_rfc3339();
+            match res {
+                Ok(()) => {
+                    let _ = sqlx::query(
+                        "UPDATE outbox_jobs SET status = 'DONE', last_error = NULL, updated_at = ?1 WHERE id = ?2",
+                    )
+                    .bind(&done_now)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await;
+                }
+                Err(err_msg) => {
+                    let next_attempts = attempts + 1;
+                    if next_attempts >= max_attempts {
+                        let _ = sqlx::query(
+                            "UPDATE outbox_jobs SET status = 'DEAD', attempts = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+                        )
+                        .bind(next_attempts)
+                        .bind(&err_msg)
+                        .bind(&done_now)
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await;
+                        let msg = format!(
+                            "🚨 <b>【补偿队列死信告警】</b>\n\
+                             ━━━━━━━━━━━━━━━━━━━━\n\
+                             🔖 任务类型: <code>{job_type}</code>\n\
+                             🔑 任务键: <code>{job_key}</code>\n\
+                             🔁 重试次数: {next_attempts}/{max_attempts}\n\
+                             ❌ 最后错误: {err_msg}\n\
+                             ━━━━━━━━━━━━━━━━━━━━"
+                        );
+                        self.notifier.send_html_message(&msg).await;
+                    } else {
+                        let backoff_sec = (1i64 << next_attempts.min(6)).min(60);
+                        let next_run =
+                            (Utc::now() + chrono::Duration::seconds(backoff_sec)).to_rfc3339();
+                        let _ = sqlx::query(
+                            "UPDATE outbox_jobs SET status = 'PENDING', attempts = ?1, next_run_at = ?2, last_error = ?3, updated_at = ?4 WHERE id = ?5",
+                        )
+                        .bind(next_attempts)
+                        .bind(&next_run)
+                        .bind(&err_msg)
+                        .bind(&done_now)
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                }
+            }
+        }
+        processed
+    }
+
+    async fn run_query_unknown_order(&self, payload: &Value) -> Result<(), String> {
+        let symbol = payload
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let cid = payload
+            .get("client_order_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_close = payload
+            .get("is_close")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let trader_id = payload.get("trader_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sub_pos_id = payload
+            .get("sub_pos_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        if symbol.is_empty() || cid.is_empty() {
+            return Err("Missing symbol or client_order_id".to_string());
+        }
+
+        let res = self.binance.query_order(&symbol, None, Some(&cid)).await;
+        let now_str = Utc::now().to_rfc3339();
+        if res.success {
+            let st = res
+                .data
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_uppercase();
+            if st == "FILLED" {
+                let exec_qty = res
+                    .data
+                    .get("executedQty")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
+                let avg_px = res
+                    .data
+                    .get("avgPrice")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "0");
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_orders SET status = 'FILLED', executed_qty = ?1, price = COALESCE(price, ?2), error_message = NULL, updated_at = ?3 WHERE client_order_id = ?4",
+                )
+                .bind(exec_qty)
+                .bind(avg_px)
+                .bind(&now_str)
+                .bind(&cid)
+                .execute(&self.pool)
+                .await;
+                return Ok(());
+            } else if matches!(st.as_str(), "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED") {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_orders SET status = 'FAILED', error_message = ?1, updated_at = ?2 WHERE client_order_id = ?3",
+                )
+                .bind(format!("Order ended with status {st}"))
+                .bind(&now_str)
+                .bind(&cid)
+                .execute(&self.pool)
+                .await;
+                if is_close && trader_id > 0 {
+                    self.enqueue(
+                        &format!("retry_close:{trader_id}:{symbol}:{cid}"),
+                        "RETRY_CLOSE",
+                        json!({ "symbol": symbol, "trader_id": trader_id, "sub_pos_id": sub_pos_id }),
+                        6,
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
+            return Err(format!("Order {cid} still in non-terminal status: {st}"));
+        }
+
+        let err = res.error.unwrap_or_else(|| "Unknown query_order error".into());
+        let missing_on_exchange = err.contains("-2013") || err.contains("Order does not exist");
+        if missing_on_exchange {
+            let _ = sqlx::query(
+                "UPDATE copy_trade_orders SET status = 'FAILED', error_message = ?1, updated_at = ?2 WHERE client_order_id = ?3",
+            )
+            .bind(&err)
+            .bind(&now_str)
+            .bind(&cid)
+            .execute(&self.pool)
+            .await;
+            if is_close && trader_id > 0 {
+                self.enqueue(
+                    &format!("retry_close:{trader_id}:{symbol}:{cid}"),
+                    "RETRY_CLOSE",
+                    json!({ "symbol": symbol, "trader_id": trader_id, "sub_pos_id": sub_pos_id }),
+                    6,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+
+        Err(err)
+    }
+
+    async fn run_retry_close(&self, job_key: &str, payload: &Value) -> Result<(), String> {
+        let symbol = payload
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        let trader_id = payload.get("trader_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let sub_pos_id = payload
+            .get("sub_pos_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("retry");
+
+        if symbol.is_empty() {
+            return Err("Missing symbol in RETRY_CLOSE".to_string());
+        }
+
+        let lock = self.symbol_locks.get(&symbol).await;
+        let _guard = lock.lock().await;
+
+        let pos_list = self.binance.get_position_risk(Some(&symbol)).await?;
+        let mut live_amt = Decimal::ZERO;
+        for p in pos_list {
+            let amt = p
+                .get("positionAmt")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s.trim()).ok())
+                .unwrap_or(Decimal::ZERO);
+            if amt != Decimal::ZERO {
+                live_amt = amt;
+                break;
+            }
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        if live_amt == Decimal::ZERO {
+            if trader_id > 0 {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
+                )
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&symbol)
+                .execute(&self.pool)
+                .await;
+            }
+            return Ok(());
+        }
+
+        let close_side = if live_amt < Decimal::ZERO { "BUY" } else { "SELL" };
+        let step_size = self
+            .binance
+            .get_symbol_rules(&symbol)
+            .await
+            .map(|r| r.step_size)
+            .unwrap_or(Decimal::ZERO);
+        let mut close_qty = if step_size > Decimal::ZERO {
+            format_quantity(live_amt.abs(), step_size)
+        } else {
+            live_amt.abs()
+        };
+        if close_qty <= Decimal::ZERO {
+            close_qty = live_amt.abs();
+        }
+
+        let cid = make_client_order_id("rc", job_key);
+        let res = self
+            .binance
+            .place_market_order_with_cid(&symbol, close_side, close_qty, "BOTH", true, Some(&cid))
+            .await;
+
+        if res.success {
+            let avg_px = res
+                .data
+                .get("avgPrice")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|&p| p > Decimal::ZERO);
+            let exec_qty = res
+                .data
+                .get("executedQty")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|&q| q > Decimal::ZERO)
+                .unwrap_or(close_qty);
+            let oid = res
+                .data
+                .get("orderId")
+                .map(|v| v.to_string().trim_matches('"').to_string());
+
+            if trader_id > 0 {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2 WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0",
+                )
+                .bind(avg_px.map(|p| p.to_string()))
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&symbol)
+                .execute(&self.pool)
+                .await;
+            }
+
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO copy_trade_orders (
+                    user_id, trader_id, sub_pos_id, action, binance_symbol,
+                    binance_order_id, client_order_id, side, quantity, executed_qty,
+                    price, notional_usd, status, raw_response,
+                    created_at, updated_at, is_deleted
+                ) VALUES (
+                    'default', ?1, ?2, 'RETRY_CLOSE', ?3,
+                    ?4, ?5, ?6, ?7, ?8,
+                    ?9, ?10, 'FILLED', ?11,
+                    ?12, ?12, 0
+                )
+                "#,
+            )
+            .bind(trader_id.max(1))
+            .bind(sub_pos_id)
+            .bind(&symbol)
+            .bind(oid)
+            .bind(&cid)
+            .bind(close_side)
+            .bind(close_qty.to_string())
+            .bind(exec_qty.to_string())
+            .bind(avg_px.map(|p| p.to_string()))
+            .bind(avg_px.map(|p| (p * exec_qty).to_string()))
+            .bind(res.data.to_string())
+            .bind(&now_str)
+            .execute(&self.pool)
+            .await;
+
+            let msg = format!(
+                "✅ <b>【币安自动跟单 - 补偿重试平仓成功】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 🪙 标的代码: <code>{symbol}</code>\n\
+                 🧭 执行方向: <b>{close_side}</b>\n\
+                 📊 成交数量: <code>{exec_qty}</code>\n\
+                 ━━━━━━━━━━━━━━━━━━━━"
+            );
+            self.notifier.send_html_message(&msg).await;
+            return Ok(());
+        }
+
+        Err(res.error.unwrap_or_else(|| "RETRY_CLOSE failed".to_string()))
+    }
+
+    async fn run_retry_cancel(&self, payload: &Value) -> Result<(), String> {
+        let symbol = payload
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        let pending_id = payload.get("pending_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let oid = payload.get("order_id").and_then(|v| v.as_str());
+        let cid = payload.get("client_order_id").and_then(|v| v.as_str());
+
+        if symbol.is_empty() {
+            return Err("Missing symbol in RETRY_CANCEL".to_string());
+        }
+
+        let lock = self.symbol_locks.get(&symbol).await;
+        let _guard = lock.lock().await;
+
+        let res = self.binance.cancel_order(&symbol, oid, cid).await;
+        let missing = res
+            .error
+            .as_deref()
+            .map(|e| e.contains("-2011") || e.contains("Unknown order"))
+            .unwrap_or(false);
+
+        if res.success || missing {
+            if pending_id > 0 {
+                let now_str = Utc::now().to_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_pending_orders SET status = 'CANCELLED', updated_at = ?1 WHERE id = ?2 AND status IN ('PENDING', 'PARTIAL')",
+                )
+                .bind(&now_str)
+                .bind(pending_id)
+                .execute(&self.pool)
+                .await;
+            }
+            return Ok(());
+        }
+
+        Err(res.error.unwrap_or_else(|| "RETRY_CANCEL failed".to_string()))
+    }
+}

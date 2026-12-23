@@ -1,0 +1,466 @@
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use chrono::Utc;
+use sqlx::SqlitePool;
+use tokio::sync::Mutex;
+
+use crate::{
+    collectors::{okx::OKXExchangeAdapter, okx_ws::OkxWsClient},
+    db::{row_to_event, row_to_position, row_to_trader},
+    models::{PositionEvent, TraderPosition},
+    services::{
+        copytrade::CopyTradeService,
+        detector::ChangeDetector,
+        metrics::MetricsRegistry,
+        notifier::{format_gmt8_now, NotifierBackend},
+    },
+};
+
+pub struct SyncService {
+    pool: SqlitePool,
+    okx: Arc<OKXExchangeAdapter>,
+    okx_ws: Arc<OkxWsClient>,
+    copytrade: Arc<CopyTradeService>,
+    notifier: Arc<dyn NotifierBackend>,
+    metrics: Arc<MetricsRegistry>,
+    trader_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    error_streaks: Mutex<HashMap<i64, u32>>,
+}
+
+impl SyncService {
+    pub fn new(
+        pool: SqlitePool,
+        okx: Arc<OKXExchangeAdapter>,
+        okx_ws: Arc<OkxWsClient>,
+        copytrade: Arc<CopyTradeService>,
+        notifier: Arc<dyn NotifierBackend>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        Self {
+            pool,
+            okx,
+            okx_ws,
+            copytrade,
+            notifier,
+            metrics,
+            trader_locks: Mutex::new(HashMap::new()),
+            error_streaks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn get_trader_lock(&self, trader_id: i64) -> Arc<Mutex<()>> {
+        let mut map = self.trader_locks.lock().await;
+        map.entry(trader_id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn record_poll_error(&self, trader_id: i64, trader_name: &str, err_msg: &str) {
+        self.metrics.inc_okx_poll_error();
+        let streak = {
+            let mut map = self.error_streaks.lock().await;
+            let entry = map.entry(trader_id).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE monitored_traders SET consecutive_errors = ?1, last_error = ?2, updated_at = ?3 WHERE id = ?4",
+        )
+        .bind(streak as i64)
+        .bind(err_msg)
+        .bind(&now_str)
+        .bind(trader_id)
+        .execute(&self.pool)
+        .await;
+
+        if streak >= 3 {
+            let msg = format!(
+                "⚠️ <b>【信号源告警 - OKX 轮询连续异常】</b>\n\
+                 ━━━━━━━━━━━━━━━━━━━━\n\
+                 👤 交易员: <b>{trader_name}</b> (#{trader_id})\n\
+                 🔁 连续失败: <b>{streak} 次</b>\n\
+                 🚨 最近错误: <code>{err_msg}</code>\n\
+                 ⏱ 告警时间: {} (GMT+8)\n\
+                 ━━━━━━━━━━━━━━━━━━━━",
+                format_gmt8_now()
+            );
+            self.notifier
+                .send_alert_with_cooldown(&format!("okx_poll_err_{trader_id}"), 300, &msg)
+                .await;
+        }
+    }
+
+    async fn clear_poll_error(&self, trader_id: i64, trader_name: &str) {
+        let prev_streak = {
+            let mut map = self.error_streaks.lock().await;
+            map.remove(&trader_id).unwrap_or(0)
+        };
+        if prev_streak > 0 {
+            let now_str = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE monitored_traders SET consecutive_errors = 0, last_error = NULL, updated_at = ?1 WHERE id = ?2",
+            )
+            .bind(&now_str)
+            .bind(trader_id)
+            .execute(&self.pool)
+            .await;
+
+            if prev_streak >= 3 {
+                let msg = format!(
+                    "✅ <b>【信号源恢复 - OKX 轮询正常】</b>\n\
+                     👤 交易员: <b>{trader_name}</b> (#{trader_id}) 已恢复正常仓位抓取（此前连续异常 {prev_streak} 次）。\n\
+                     ⏱ 恢复时间: {} (GMT+8)",
+                    format_gmt8_now()
+                );
+                self.notifier
+                    .send_alert_with_cooldown(&format!("okx_poll_ok_{trader_id}"), 60, &msg)
+                    .await;
+            }
+        }
+    }
+
+    pub async fn sync_trader_positions(&self, trader_id: i64) -> Vec<PositionEvent> {
+        let tlock = self.get_trader_lock(trader_id).await;
+        let _trader_guard = tlock.lock().await;
+
+        let trader_row = sqlx::query(
+            "SELECT * FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+        )
+        .bind(trader_id)
+        .fetch_optional(&self.pool)
+        .await;
+
+        let Ok(Some(row)) = trader_row else {
+            return vec![];
+        };
+        let trader = row_to_trader(&row);
+        if !trader.is_active {
+            return vec![];
+        }
+
+        let trader_name = if trader.nick_name.trim().is_empty() {
+            trader.unique_code.clone()
+        } else {
+            trader.nick_name.clone()
+        };
+
+        // 1. Fetch OKX positions completely outside DB transaction
+        let mut current_positions = match self.okx.get_current_positions(&trader.unique_code).await {
+            Ok(list) => list,
+            Err(err) => {
+                let err_str = err.to_string();
+                tracing::error!(
+                    trader_id,
+                    unique_code = %trader.unique_code,
+                    error = %err_str,
+                    "Failed to fetch OKX positions"
+                );
+                self.record_poll_error(trader_id, &trader_name, &err_str).await;
+                return vec![];
+            }
+        };
+
+        // Guard against transient bulk-empty responses when >= 2 positions were open
+        if current_positions.is_empty() {
+            let prev_open_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM trader_positions WHERE trader_id = ?1 AND sub_pos_status = 'open' AND is_deleted = 0",
+            )
+            .bind(trader_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or(0);
+
+            if prev_open_count >= 2 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                match self.okx.get_current_positions(&trader.unique_code).await {
+                    Ok(rechecked) => {
+                        if !rechecked.is_empty() {
+                            tracing::warn!(
+                                trader_id,
+                                prev_open_count,
+                                recovered_count = rechecked.len(),
+                                "Transient empty position list from OKX recovered on recheck"
+                            );
+                            current_positions = rechecked;
+                        }
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            trader_id,
+                            error = %err_str,
+                            "Recheck after empty OKX position list failed; aborting sync to prevent false CLOSE"
+                        );
+                        self.record_poll_error(trader_id, &trader_name, &err_str).await;
+                        return vec![];
+                    }
+                }
+            }
+        }
+
+        self.clear_poll_error(trader_id, &trader_name).await;
+
+        let active_insts: Vec<String> = current_positions
+            .iter()
+            .map(|p| p.inst_id.clone())
+            .collect();
+        if !active_insts.is_empty() {
+            self.okx_ws.ensure_subscribed(&active_insts).await;
+        }
+        let mut ws_price_cache: HashMap<String, rust_decimal::Decimal> = HashMap::new();
+        for inst in &active_insts {
+            if let Some(px) = self.okx_ws.get_price(inst).await {
+                ws_price_cache.insert(inst.clone(), px);
+            }
+        }
+
+        // 2. Atomic SQLite transaction: read previous -> detect changes -> upsert snapshots & events
+        let mut persisted_events: Vec<PositionEvent> = Vec::new();
+        let mut dedup_fallback_closes: Vec<PositionEvent> = Vec::new();
+        let Ok(mut tx) = self.pool.begin().await else {
+            return vec![];
+        };
+
+        let existing_rows = sqlx::query(
+            "SELECT * FROM trader_positions WHERE trader_id = ?1 AND is_deleted = 0",
+        )
+        .bind(trader_id)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_or_default();
+
+        let all_db_positions: HashMap<String, TraderPosition> = existing_rows
+            .iter()
+            .map(row_to_position)
+            .map(|p| (p.sub_pos_id.clone(), p))
+            .collect();
+
+        let previous_open: HashMap<String, TraderPosition> = all_db_positions
+            .iter()
+            .filter(|(_, p)| p.sub_pos_status == "open")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let (change_events, closed_sub_pos_ids) =
+            ChangeDetector::detect_changes(trader_id, &previous_open, &current_positions);
+
+        let now_str = Utc::now().to_rfc3339();
+
+        for closed_id in &closed_sub_pos_ids {
+            let _ = sqlx::query(
+                "UPDATE trader_positions SET sub_pos_status = 'closed', updated_at = ?1 WHERE trader_id = ?2 AND sub_pos_id = ?3",
+            )
+            .bind(&now_str)
+            .bind(trader_id)
+            .bind(closed_id)
+            .execute(&mut *tx)
+            .await;
+        }
+
+        for pos in &current_positions {
+            let raw_str = pos.raw_data.to_string();
+            if all_db_positions.contains_key(&pos.sub_pos_id) {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE trader_positions
+                    SET sub_pos_status = 'open', open_avg_px = ?1, open_time = ?2,
+                        leverage = ?3, margin_mode = ?4, pos_side = ?5,
+                        raw_data = ?6, updated_at = ?7
+                    WHERE trader_id = ?8 AND sub_pos_id = ?9
+                    "#,
+                )
+                .bind(pos.open_avg_px.to_string())
+                .bind(pos.open_time)
+                .bind(pos.leverage.to_string())
+                .bind(&pos.margin_mode)
+                .bind(&pos.pos_side)
+                .bind(&raw_str)
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&pos.sub_pos_id)
+                .execute(&mut *tx)
+                .await;
+            } else {
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO trader_positions (
+                        user_id, trader_id, sub_pos_id, inst_id, pos_side,
+                        open_avg_px, open_time, sub_pos_status, margin_mode,
+                        leverage, raw_data, created_at, updated_at, is_deleted
+                    ) VALUES (
+                        'default', ?1, ?2, ?3, ?4,
+                        ?5, ?6, 'open', ?7,
+                        ?8, ?9, ?10, ?10, 0
+                    )
+                    "#,
+                )
+                .bind(trader_id)
+                .bind(&pos.sub_pos_id)
+                .bind(&pos.inst_id)
+                .bind(&pos.pos_side)
+                .bind(pos.open_avg_px.to_string())
+                .bind(pos.open_time)
+                .bind(&pos.margin_mode)
+                .bind(pos.leverage.to_string())
+                .bind(&raw_str)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await;
+            }
+        }
+
+        for item in change_events {
+            let exists: Option<(i64,)> =
+                sqlx::query_as("SELECT id FROM position_events WHERE dedup_id = ?1 LIMIT 1")
+                    .bind(&item.dedup_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten();
+            if exists.is_some() {
+                tracing::warn!(
+                    trader_id,
+                    sub_pos_id = %item.sub_pos_id,
+                    event_type = %item.event_type,
+                    "Event dedup_id already exists in position_events"
+                );
+                if item.event_type == "CLOSE" {
+                    dedup_fallback_closes.push(PositionEvent {
+                        id: 0,
+                        dedup_id: item.dedup_id.clone(),
+                        trader_id,
+                        sub_pos_id: item.sub_pos_id.clone(),
+                        event_type: item.event_type.clone(),
+                        inst_id: item.inst_id.clone(),
+                        pos_side: item.pos_side.clone(),
+                        trigger_price: item.trigger_price,
+                        current_price: item.current_price,
+                        pos_size: item.pos_size,
+                        raw_data: Some(item.raw_data.clone()),
+                        notify_status: "SKIPPED_DEDUP".to_string(),
+                        notify_error: None,
+                        sent_at: None,
+                        created_at: Utc::now(),
+                    });
+                }
+                continue;
+            }
+
+            let raw_str = item.raw_data.to_string();
+            let res = sqlx::query(
+                r#"
+                INSERT INTO position_events (
+                    user_id, dedup_id, trader_id, sub_pos_id, event_type,
+                    inst_id, pos_side, trigger_price, current_price, pos_size, raw_data,
+                    notify_status, created_at, updated_at, is_deleted
+                ) VALUES (
+                    'default', ?1, ?2, ?3, ?4,
+                    ?5, ?6, ?7, ?8, ?9, ?10,
+                    'PENDING', ?11, ?11, 0
+                ) RETURNING *
+                "#,
+            )
+            .bind(&item.dedup_id)
+            .bind(trader_id)
+            .bind(&item.sub_pos_id)
+            .bind(&item.event_type)
+            .bind(&item.inst_id)
+            .bind(&item.pos_side)
+            .bind(item.trigger_price.to_string())
+            .bind(item.current_price.map(|d| d.to_string()))
+            .bind(item.pos_size.map(|d| d.to_string()))
+            .bind(&raw_str)
+            .bind(&now_str)
+            .fetch_one(&mut *tx)
+            .await;
+
+            if let Ok(ev_row) = res {
+                let ev = row_to_event(&ev_row);
+                let okx_px = ws_price_cache
+                    .get(&item.inst_id)
+                    .copied()
+                    .or(item.current_price);
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO signal_tape (
+                        recorded_at, trader_id, trader_code, event_type, inst_id,
+                        pos_side, trigger_price, okx_price, signal_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "#,
+                )
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(&trader.unique_code)
+                .bind(&item.event_type)
+                .bind(&item.inst_id)
+                .bind(&item.pos_side)
+                .bind(item.trigger_price.to_string())
+                .bind(okx_px.map(|d| d.to_string()))
+                .bind(&raw_str)
+                .execute(&mut *tx)
+                .await;
+                persisted_events.push(ev);
+            }
+        }
+
+        let _ = sqlx::query(
+            "UPDATE monitored_traders SET last_polled_at = ?1, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(&now_str)
+        .bind(trader_id)
+        .execute(&mut *tx)
+        .await;
+
+        if tx.commit().await.is_err() {
+            return vec![];
+        }
+
+        // 3. Dispatch copy-trading + Telegram outside DB transaction
+        for ev in &dedup_fallback_closes {
+            self.copytrade
+                .process_event(ev, &trader.unique_code, &trader_name)
+                .await;
+        }
+
+        for ev in &persisted_events {
+            if let Some(age_sec) = CopyTradeService::get_signal_age_seconds(ev, None) {
+                let ms = (age_sec.clamp(0.0, 600.0) * 1000.0).round() as u64;
+                self.metrics.record_signal_latency_ms(ms);
+            }
+            self.copytrade
+                .process_event(ev, &trader.unique_code, &trader_name)
+                .await;
+
+            let sent_ok = self
+                .notifier
+                .send_position_event(ev, &trader_name, &trader.exchange)
+                .await;
+            let sent_now = Utc::now().to_rfc3339();
+            let status_str = if sent_ok { "SENT" } else { "FAILED" };
+            let err_opt = if sent_ok {
+                None
+            } else {
+                Some("Notification dispatch failed")
+            };
+            let sent_at_opt = if sent_ok { Some(sent_now.as_str()) } else { None };
+
+            let _ = sqlx::query(
+                "UPDATE position_events SET notify_status = ?1, sent_at = ?2, notify_error = ?3, updated_at = ?4 WHERE id = ?5",
+            )
+            .bind(status_str)
+            .bind(sent_at_opt)
+            .bind(err_opt)
+            .bind(&sent_now)
+            .bind(ev.id)
+            .execute(&self.pool)
+            .await;
+        }
+
+        if !persisted_events.is_empty() {
+            crate::db::prune_position_events(&self.pool, 20).await;
+        }
+
+        persisted_events
+    }
+}

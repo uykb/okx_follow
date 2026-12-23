@@ -1,0 +1,403 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #fafbfc;
+  --bg-hover: #f4f5f7;
+  --border-subtle: #e6e8eb;
+  --text-main: #121212;
+  --scroll-track: #f7f8fa;
+  --scroll-thumb: #d8dadf;
+  --scroll-thumb-hover: #bfc2c9;
+}
+
+html.dark {
+  color-scheme: dark;
+  --bg-canvas: #0b0e11;
+  --bg-surface: #14171c;
+  --bg-subtle: #191d24;
+  --bg-hover: #1e232b;
+  --border-subtle: #262c36;
+  --text-main: #f3f4f6;
+  --scroll-track: #0b0e11;
+  --scroll-thumb: #2b313c;
+  --scroll-thumb-hover: #3c4452;
+}
+
+body {
+  background-color: var(--bg-canvas);
+  color: var(--text-main);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.18s ease-out both;
+}
+
+.animate-modal-in {
+  animation: modalScaleIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--scroll-track);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}
+
+@keyframes emberShimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 200% 50%;
+  }
+}
+
+@keyframes cyberScan {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+@keyframes flameFlicker {
+  0%,
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.95;
+  }
+  50% {
+    transform: translate(-50%, -54%) scale(1.18);
+    opacity: 1;
+  }
+}
+
+@keyframes sparkRise {
+  0% {
+    transform: translate(0, 0) scale(1);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(var(--sx, 3px), -14px) scale(0.2);
+    opacity: 0;
+  }
+}
+
+.martin-burn-fill {
+  background: linear-gradient(90deg, #dc2626 0%, #f97316 38%, #facc15 72%, #fff7ed 100%);
+  background-size: 200% 100%;
+  animation: emberShimmer 2.2s linear infinite;
+}
+
+.martin-cyber-scan {
+  animation: cyberScan 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.martin-flame-tip {
+  animation: flameFlicker 1.1s ease-in-out infinite;
+}
+
+.martin-spark {
+  animation: sparkRise 1.35s ease-out infinite;
+}
+
+/* ============================================================================
+ * ScreenBench-inspired Zero-Dependency Physics Micro-Motions
+ * ============================================================================ */
+
+@property --shimmer-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes shimmerSpin {
+  to {
+    --shimmer-angle: 360deg;
+  }
+}
+
+.motion-shimmer-pill {
+  border-color: transparent !important;
+  background-image:
+    linear-gradient(#eafaf3, #eafaf3),
+    conic-gradient(
+      from var(--shimmer-angle),
+      rgba(0, 192, 118, 0.14) 0deg,
+      rgba(0, 192, 118, 0.14) 245deg,
+      rgba(0, 192, 118, 0.72) 305deg,
+      rgba(255, 255, 255, 0.95) 330deg,
+      rgba(0, 192, 118, 0.14) 360deg
+    );
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  animation: shimmerSpin 4.2s linear infinite;
+}
+
+html.dark .motion-shimmer-pill {
+  background-image:
+    linear-gradient(rgba(16, 40, 32, 0.94), rgba(16, 40, 32, 0.94)),
+    conic-gradient(
+      from var(--shimmer-angle),
+      rgba(0, 192, 118, 0.18) 0deg,
+      rgba(0, 192, 118, 0.18) 245deg,
+      rgba(0, 192, 118, 0.85) 305deg,
+      rgba(220, 252, 231, 0.9) 330deg,
+      rgba(0, 192, 118, 0.18) 360deg
+    );
+}
+
+.motion-shimmer-pill-neutral {
+  border-color: transparent !important;
+  background-image:
+    linear-gradient(var(--bg-subtle), var(--bg-subtle)),
+    conic-gradient(
+      from var(--shimmer-angle),
+      var(--border-subtle) 0deg,
+      var(--border-subtle) 250deg,
+      rgba(100, 116, 139, 0.75) 310deg,
+      rgba(17, 24, 39, 0.85) 335deg,
+      var(--border-subtle) 360deg
+    );
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  animation: shimmerSpin 5.2s linear infinite;
+}
+
+html.dark .motion-shimmer-pill-neutral {
+  background-image:
+    linear-gradient(var(--bg-subtle), var(--bg-subtle)),
+    conic-gradient(
+      from var(--shimmer-angle),
+      var(--border-subtle) 0deg,
+      var(--border-subtle) 250deg,
+      rgba(148, 163, 184, 0.6) 310deg,
+      rgba(255, 255, 255, 0.85) 335deg,
+      var(--border-subtle) 360deg
+    );
+}
+
+@keyframes deltaFlashUp {
+  0% {
+    background-color: rgba(0, 192, 118, 0.22);
+    box-shadow: 0 0 0 2px rgba(0, 192, 118, 0.12);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes deltaFlashDown {
+  0% {
+    background-color: rgba(246, 70, 93, 0.22);
+    box-shadow: 0 0 0 2px rgba(246, 70, 93, 0.12);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.motion-delta-up {
+  animation: deltaFlashUp 650ms ease-out both;
+}
+
+.motion-delta-down {
+  animation: deltaFlashDown 650ms ease-out both;
+}
+
+.motion-spring-pill {
+  transition:
+    transform 340ms cubic-bezier(0.34, 1.38, 0.64, 1),
+    width 340ms cubic-bezier(0.34, 1.38, 0.64, 1),
+    height 340ms cubic-bezier(0.34, 1.38, 0.64, 1),
+    opacity 180ms ease;
+  will-change: transform, width;
+}
+
+@keyframes islandMorphIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes islandMorphOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.88);
+  }
+}
+
+.motion-island-enter {
+  animation: islandMorphIn 360ms cubic-bezier(0.34, 1.42, 0.64, 1) both;
+}
+
+.motion-island-exit {
+  animation: islandMorphOut 200ms ease-in forwards;
+}
+
+.motion-toggle-thumb {
+  transition:
+    transform 320ms cubic-bezier(0.34, 1.48, 0.64, 1),
+    background-color 200ms ease,
+    box-shadow 200ms ease;
+}
+
+/* ============================================================================
+ * Liquid Glass Material Grammar (Zero-Dependency CSS Tokens & Physics)
+ * ============================================================================ */
+
+.glass-surface {
+  background-color: rgba(255, 255, 255, 0.86);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.78),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  backdrop-filter: blur(12px) saturate(1.15);
+}
+
+html.dark .glass-surface {
+  background-color: rgba(20, 23, 28, 0.86);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.glass-panel {
+  background-color: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(226, 232, 240, 0.92);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 16px 40px -8px rgba(15, 23, 42, 0.16),
+    0 0 0 1px rgba(15, 23, 42, 0.03);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  backdrop-filter: blur(18px) saturate(1.25);
+}
+
+html.dark .glass-panel {
+  background-color: rgba(20, 23, 28, 0.94);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.1),
+    0 20px 48px -10px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+.glass-pill {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+html.dark .glass-pill {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+
+.glass-login-grid {
+  background-image: radial-gradient(rgba(15, 23, 42, 0.08) 1px, transparent 1px);
+  background-size: 20px 20px;
+  mask-image: radial-gradient(circle at center, black 35%, transparent 78%);
+  -webkit-mask-image: radial-gradient(circle at center, black 35%, transparent 78%);
+}
+
+html.dark .glass-login-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.07) 1px, transparent 1px);
+}
+
+.motion-digit-roller {
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.motion-accordion {
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease;
+}
+
+.motion-slide-thumb {
+  transition: transform 280ms cubic-bezier(0.34, 1.38, 0.64, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-shimmer-pill,
+  .motion-shimmer-pill-neutral,
+  .martin-burn-fill,
+  .martin-cyber-scan,
+  .martin-flame-tip,
+  .martin-spark {
+    animation: none !important;
+  }
+  .animate-fade-in,
+  .animate-modal-in,
+  .motion-delta-up,
+  .motion-delta-down,
+  .motion-island-enter,
+  .motion-island-exit {
+    animation-duration: 0.01ms !important;
+  }
+  .motion-spring-pill,
+  .motion-toggle-thumb,
+  .motion-digit-roller,
+  .motion-accordion,
+  .motion-slide-thumb {
+    transition-duration: 0.01ms !important;
+  }
+}
