@@ -177,7 +177,7 @@ cargo zigbuild --manifest-path backend/Cargo.toml --release --target x86_64-unkn
 适合从到期 VPS 迁移至临时磁盘容器平台，保持 **纯 SQLite 零改写**、**零新增 Rust Crate**：
 
 1. **先验区域连通性**：Koyeb 免费区仅提供 `was`（美东，币安 `fapi` 返 `451`、OKX 全球站返 `403`，不可用）和 `fra`（法兰克福）。正式迁移前务必在 `fra` 节点实测 `https://fapi.binance.com/fapi/v1/time` 与 `https://www.okx.com/api/v5/public/time`；同时注意 Koyeb 为动态出口 IP，若 API Key 绑了单 IP 白名单需提前放宽或改用代理/VPS。
-2. **使用 GHCR 预构建镜像（规避免费构建器 OOM）**：仓库已包含 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml)，推送 `main` 分支后自动构建并发布 `ghcr.io/<owner>/<repo>:latest`。在 Koyeb 中选择从 Container Registry 部署（私有镜像需填入 GitHub PAT）。
+2. **直接关联 GitHub 仓库自动构建部署**：在 Koyeb 中选择 **GitHub → `uykb/okx_follow` (`main` 分支) → Builder 选择 Dockerfile**，后续推送代码到 `main` 会自动触发重建与滚动部署。[Dockerfile](Dockerfile) 已配置 `CARGO_BUILD_JOBS=2`、`CARGO_INCREMENTAL=0` 与 `NODE_OPTIONS=--max-old-space-size=1024` 降低构建峰值内存，并移除硬编码 `SERVER_PORT` 以便直接兼容 Koyeb 注入的 `PORT` 环境变量。
 3. **配置 Cloudflare R2 环境变量**（免费 10GB / 100 万次 Class A PUT / 零出口费）：
    ```dotenv
    DATABASE_URL=sqlite:////app/data/app.db
