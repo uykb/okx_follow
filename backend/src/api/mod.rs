@@ -21,6 +21,7 @@ use tower_http::{
 use crate::{config::Settings, AppState};
 
 async fn health_check(State(state): State<AppState>) -> Json<Value> {
+    let r2_status = state.r2_backup.status().await;
     Json(json!({
         "code": 0,
         "msg": "success",
@@ -29,6 +30,7 @@ async fn health_check(State(state): State<AppState>) -> Json<Value> {
             "status": "ok",
             "app": state.settings.app_name,
             "env": state.settings.app_env,
+            "r2_backup": r2_status,
         },
         "app": state.settings.app_name,
         "env": state.settings.app_env,

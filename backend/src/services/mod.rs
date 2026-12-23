@@ -6,6 +6,7 @@ pub mod metrics;
 pub mod notifier;
 pub mod outbox;
 pub mod pending;
+pub mod r2_backup;
 pub mod risk;
 pub mod rules;
 pub mod sync;

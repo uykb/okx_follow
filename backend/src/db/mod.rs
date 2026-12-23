@@ -51,7 +51,7 @@ pub async fn create_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> 
     Ok(pool)
 }
 
-fn normalize_sqlite_path(url: &str) -> String {
+pub fn normalize_sqlite_path(url: &str) -> String {
     let trimmed = url.trim();
     if trimmed == ":memory:" || trimmed.ends_with(":memory:") {
         return ":memory:".to_string();
@@ -714,6 +714,28 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     .await;
 
     let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(pool).await;
+}
+
+/// Force both copy-trading and Martin strategy into paused state (fail-closed safety guard).
+pub async fn force_fail_closed_pause(pool: &SqlitePool, reason: &str) {
+    let now_str = Utc::now().to_rfc3339();
+    let _ = sqlx::query("INSERT OR IGNORE INTO risk_limits (id) VALUES (1)")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(
+        "UPDATE risk_limits SET manual_paused = 1, updated_at = ?1 WHERE id = 1",
+    )
+    .bind(&now_str)
+    .execute(pool)
+    .await;
+    let _ = sqlx::query("INSERT OR IGNORE INTO martin_state (id) VALUES (1)")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE martin_state SET paused = 1, updated_at = ?1 WHERE id = 1")
+        .bind(&now_str)
+        .execute(pool)
+        .await;
+    tracing::error!(reason = %reason, "Fail-closed guard engaged: manual_paused=1 and martin.paused=1");
 }
 
 async fn ensure_column_exists(

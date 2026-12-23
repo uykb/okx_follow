@@ -3345,3 +3345,265 @@ fn test_parse_binance_kline_event_and_interval_whitelist() {
     assert_eq!(parsed_w["timestamp"], 1700003600000i64);
     assert_eq!(parsed_w["closed"], true);
 }
+
+#[tokio::test]
+async fn test_r2_sigv4_signing_is_deterministic() {
+    use okx_sentinel_backend::services::r2_backup::{build_object_url, build_sigv4_headers, sha256_hex};
+
+    let url = build_object_url("https://example.r2.cloudflarestorage.com/", "my-bucket", "okx-sentinel/app.db")
+        .unwrap();
+    assert_eq!(
+        url.as_str(),
+        "https://example.r2.cloudflarestorage.com/my-bucket/okx-sentinel/app.db"
+    );
+
+    let payload_hash = sha256_hex(b"hello");
+    let extra = [
+        ("content-type", "application/x-sqlite3"),
+        ("x-amz-meta-sha256", payload_hash.as_str()),
+    ];
+    let h1 = build_sigv4_headers(
+        "PUT",
+        &url,
+        "auto",
+        "AKIA_TEST",
+        "SECRET_TEST",
+        &payload_hash,
+        &extra,
+        "20261223T060000Z",
+    )
+    .unwrap();
+    let h2 = build_sigv4_headers(
+        "PUT",
+        &url,
+        "auto",
+        "AKIA_TEST",
+        "SECRET_TEST",
+        &payload_hash,
+        &extra,
+        "20261223T060000Z",
+    )
+    .unwrap();
+
+    let auth1 = h1.get(header::AUTHORIZATION).unwrap().to_str().unwrap();
+    let auth2 = h2.get(header::AUTHORIZATION).unwrap().to_str().unwrap();
+    assert_eq!(auth1, auth2);
+    assert!(auth1.starts_with("AWS4-HMAC-SHA256 Credential=AKIA_TEST/20261223/auto/s3/aws4_request"));
+    assert!(auth1.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-sha256"));
+    assert_eq!(
+        h1.get("x-amz-meta-sha256").unwrap().to_str().unwrap(),
+        payload_hash
+    );
+}
+
+#[tokio::test]
+async fn test_r2_backup_roundtrip_fingerprint_and_fail_closed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use okx_sentinel_backend::{
+        db::force_fail_closed_pause,
+        services::r2_backup::{restore_if_missing, R2BackupService, RestoreOutcome},
+    };
+    use tokio::sync::RwLock;
+
+    #[derive(Clone, Default)]
+    struct MockS3State {
+        objects: Arc<RwLock<HashMap<String, (Vec<u8>, Option<String>)>>>,
+        put_count: Arc<AtomicUsize>,
+    }
+
+    async fn mock_put(
+        AxumState(st): AxumState<MockS3State>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        let meta_sha = headers
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        st.put_count.fetch_add(1, Ordering::SeqCst);
+        st.objects.write().await.insert(key, (body.to_vec(), meta_sha));
+        StatusCode::OK
+    }
+
+    async fn mock_get(
+        AxumState(st): AxumState<MockS3State>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let guard = st.objects.read().await;
+        match guard.get(&key) {
+            Some((bytes, meta_sha)) => {
+                let mut hm = HeaderMap::new();
+                if let Some(sha) = meta_sha {
+                    if let Ok(hv) = sha.parse() {
+                        hm.insert("x-amz-meta-sha256", hv);
+                    }
+                }
+                (StatusCode::OK, hm, bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    let mock_state = MockS3State::default();
+    let app = Router::new()
+        .route("/*key", put(mock_put).get(mock_get))
+        .with_state(mock_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_file = tmp_dir.path().join("app.db");
+    let db_path = db_file.to_string_lossy().to_string();
+    let db_url = format!("sqlite://{db_path}");
+
+    let mut settings = Settings::from_env();
+    settings.database_url = db_url.clone();
+    settings.r2_endpoint = format!("http://{addr}");
+    settings.r2_bucket = "test-bucket".to_string();
+    settings.r2_access_key_id = "test-ak".to_string();
+    settings.r2_secret_access_key = "test-sk".to_string();
+    settings.r2_region = "auto".to_string();
+    settings.r2_object_key = "okx-sentinel/app.db".to_string();
+    settings.r2_max_backup_age_sec = 3600;
+
+    let pool = create_pool(&db_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO monitored_traders (exchange, unique_code, nick_name, is_active, poll_interval) VALUES ('okx', 'ABC123', 'Alpha', 1, 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE risk_limits SET manual_paused = 1 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copy_rules SET direction_filter = 'LONG_ONLY' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE martin_state SET paused = 1, cycle_id = 7 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let svc = R2BackupService::new(pool.clone(), settings.clone());
+    assert!(svc.sync_if_needed(false, "initial").await.unwrap());
+    assert_eq!(mock_state.put_count.load(Ordering::SeqCst), 1);
+
+    // Polling heartbeat update (last_polled_at) must NOT trigger redundant R2 PUT.
+    sqlx::query("UPDATE monitored_traders SET last_polled_at = '2026-12-23T06:00:00Z' WHERE unique_code = 'ABC123'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!svc.sync_if_needed(false, "poll-tick").await.unwrap());
+    assert_eq!(mock_state.put_count.load(Ordering::SeqCst), 1);
+
+    // Tier-1 risk change MUST trigger an upload immediately.
+    sqlx::query("UPDATE risk_limits SET manual_paused = 0 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(svc.sync_if_needed(false, "risk-change").await.unwrap());
+    assert_eq!(mock_state.put_count.load(Ordering::SeqCst), 2);
+
+    // Restore manual_paused = 1 and force shutdown upload.
+    sqlx::query("UPDATE risk_limits SET manual_paused = 1 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(svc.sync_if_needed(true, "shutdown").await.unwrap());
+    assert_eq!(mock_state.put_count.load(Ordering::SeqCst), 3);
+
+    // Close DB pool cleanly (important on Windows) and wipe local DB files.
+    pool.close().await;
+    drop(svc);
+    let _ = std::fs::remove_file(&db_file);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+    assert!(!db_file.exists());
+
+    // Restore from mock R2 and verify critical state survived.
+    let outcome = restore_if_missing(&settings, &db_path).await;
+    match outcome {
+        RestoreOutcome::Restored { bytes, sha256 } => {
+            assert!(bytes >= 4096);
+            assert_eq!(sha256.len(), 64);
+        }
+        other => panic!("Expected Restored, got {other:?}"),
+    }
+
+    let restored_pool = create_pool(&db_url).await.unwrap();
+    let trader_code: String = sqlx::query_scalar(
+        "SELECT unique_code FROM monitored_traders WHERE is_deleted = 0 LIMIT 1",
+    )
+    .fetch_one(&restored_pool)
+    .await
+    .unwrap();
+    let manual_paused: bool =
+        sqlx::query_scalar("SELECT manual_paused FROM risk_limits WHERE id = 1")
+            .fetch_one(&restored_pool)
+            .await
+            .unwrap();
+    let dir_filter: String =
+        sqlx::query_scalar("SELECT direction_filter FROM copy_rules WHERE id = 1")
+            .fetch_one(&restored_pool)
+            .await
+            .unwrap();
+    let (martin_paused, cycle_id): (bool, i64) =
+        sqlx::query_as("SELECT paused, cycle_id FROM martin_state WHERE id = 1")
+            .fetch_one(&restored_pool)
+            .await
+            .unwrap();
+
+    assert_eq!(trader_code, "ABC123");
+    assert!(manual_paused);
+    assert_eq!(dir_filter, "LONG_ONLY");
+    assert!(martin_paused);
+    assert_eq!(cycle_id, 7);
+
+    // Corrupt object / SHA-256 mismatch must fail closed.
+    let bad_path = tmp_dir.path().join("bad.db").to_string_lossy().to_string();
+    {
+        let mut guard = mock_state.objects.write().await;
+        if let Some((_bytes, sha)) = guard.get_mut("test-bucket/okx-sentinel/app.db") {
+            *sha = Some("0".repeat(64));
+        }
+    }
+    let bad_outcome = restore_if_missing(&settings, &bad_path).await;
+    assert!(matches!(bad_outcome, RestoreOutcome::Failed(_)));
+
+    // force_fail_closed_pause sets both manual_paused=1 and martin.paused=1.
+    sqlx::query("UPDATE risk_limits SET manual_paused = 0 WHERE id = 1")
+        .execute(&restored_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE martin_state SET paused = 0 WHERE id = 1")
+        .execute(&restored_pool)
+        .await
+        .unwrap();
+    force_fail_closed_pause(&restored_pool, "test fail-closed").await;
+    let rp: bool = sqlx::query_scalar("SELECT manual_paused FROM risk_limits WHERE id = 1")
+        .fetch_one(&restored_pool)
+        .await
+        .unwrap();
+    let mp: bool = sqlx::query_scalar("SELECT paused FROM martin_state WHERE id = 1")
+        .fetch_one(&restored_pool)
+        .await
+        .unwrap();
+    assert!(rp);
+    assert!(mp);
+
+    restored_pool.close().await;
+    server.abort();
+}

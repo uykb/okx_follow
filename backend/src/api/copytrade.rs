@@ -719,6 +719,7 @@ async fn pause_copytrade(
             session.username
         ))
         .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -753,6 +754,7 @@ async fn resume_copytrade(
             session.username
         ))
         .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -787,6 +789,7 @@ async fn reset_risk_circuit(
             session.username
         ))
         .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({ "circuit_broken": cfg.circuit_broken }))))
 }
 
@@ -827,6 +830,7 @@ async fn emergency_close_positions(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
 
     Ok(Json(ResponseEnvelope::ok(result)))
 }
@@ -919,6 +923,7 @@ async fn update_copy_rules(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "direction_filter": updated.direction_filter,

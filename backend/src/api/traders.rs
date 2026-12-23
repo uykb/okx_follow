@@ -145,6 +145,7 @@ async fn create_trader(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
 
     Ok((
         StatusCode::CREATED,
@@ -313,6 +314,7 @@ async fn update_trader(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
 
     Ok(Json(ResponseEnvelope::ok(to_response_dto(updated))))
 }
@@ -373,6 +375,7 @@ async fn delete_trader(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
 
     Ok(Json(ResponseEnvelope::ok(
         json!({ "deleted": true, "id": trader_id }),

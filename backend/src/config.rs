@@ -50,9 +50,25 @@ pub struct Settings {
     pub cookie_secure: bool,
     pub session_ttl_days: i64,
     pub static_dir: String,
+
+    pub r2_endpoint: String,
+    pub r2_bucket: String,
+    pub r2_access_key_id: String,
+    pub r2_secret_access_key: String,
+    pub r2_region: String,
+    pub r2_object_key: String,
+    pub r2_sync_interval_sec: u64,
+    pub r2_max_backup_age_sec: u64,
+    pub r2_require_restore: bool,
 }
 
 impl Settings {
+    pub fn r2_enabled(&self) -> bool {
+        !self.r2_endpoint.is_empty()
+            && !self.r2_bucket.is_empty()
+            && !self.r2_access_key_id.is_empty()
+            && !self.r2_secret_access_key.is_empty()
+    }
     pub fn load_dotenv() {
         let candidates = [".env", "../.env"];
         for p in candidates {
@@ -138,13 +154,29 @@ impl Settings {
             copy_limit_poll_interval_sec: env_i64("COPY_LIMIT_POLL_INTERVAL_SEC", 5).clamp(2, 60)
                 as u64,
             server_host: env_str("SERVER_HOST", "0.0.0.0"),
-            server_port: env_i64("SERVER_PORT", 8000).clamp(1, 65535) as u16,
+            server_port: env::var("SERVER_PORT")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .or_else(|| env::var("PORT").ok().and_then(|v| v.trim().parse::<i64>().ok()))
+                .unwrap_or(8000)
+                .clamp(1, 65535) as u16,
             admin_password: env_str("ADMIN_PASSWORD", "okx2026admin"),
             viewer_password: env_str("VIEWER_PASSWORD", ""),
             allowed_origins,
             cookie_secure: env_bool("COOKIE_SECURE", false),
             session_ttl_days: env_i64("SESSION_TTL_DAYS", 7).clamp(1, 90),
             static_dir,
+            r2_endpoint: env_str("R2_ENDPOINT", "").trim_end_matches('/').to_string(),
+            r2_bucket: env_str("R2_BUCKET", ""),
+            r2_access_key_id: env_str("R2_ACCESS_KEY_ID", ""),
+            r2_secret_access_key: env_str("R2_SECRET_ACCESS_KEY", ""),
+            r2_region: env_str("R2_REGION", "auto"),
+            r2_object_key: env_str("R2_OBJECT_KEY", "okx-sentinel/app.db")
+                .trim_start_matches('/')
+                .to_string(),
+            r2_sync_interval_sec: env_i64("R2_SYNC_INTERVAL_SEC", 15).clamp(5, 300) as u64,
+            r2_max_backup_age_sec: env_i64("R2_MAX_BACKUP_AGE_SEC", 3600).clamp(60, 86400) as u64,
+            r2_require_restore: env_bool("R2_REQUIRE_RESTORE", false),
         }
     }
 }

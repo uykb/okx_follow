@@ -90,6 +90,7 @@ async fn pause_martin(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({ "paused": true }))))
 }
 
@@ -113,6 +114,7 @@ async fn resume_martin(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({ "paused": false }))))
 }
 
@@ -140,6 +142,7 @@ async fn emergency_close_martin(
         "SUCCESS",
     )
     .await;
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(res)))
 }
 

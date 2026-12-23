@@ -169,3 +169,28 @@ cargo zigbuild --manifest-path backend/Cargo.toml --release --target x86_64-unkn
 - **日志轮转与环境隔离**：`/etc/periodic/hourly/okx_sentinel_logrotate` 与 `manage.sh` 均按 **10MB** 上限 copytruncate 轮转 `/var/log/okx_sentinel.log`（保留最近 3 份历史归档 `.1`~`.3`）；生产 `.env` 设置 `APP_ENV=production`（收紧默认 CORS 策略）并保持 `chmod 600 /opt/okx_monitor/.env`。
 - **停服注意事项**：`manage.sh stop` 内部通过 `pkill -f` 匹配二进制路径，通过 SSH 远程停服时请单独执行 `/opt/okx_monitor/manage.sh stop`，避免在同一 SSH 命令行中出现完整二进制路径字符串误伤自身会话。
 - **持仓模式要求**：币安合约账户须设置为 **单向持仓 (One-Way Mode / `BOTH`)**，若检测到双向持仓模式启动时会自动触发 Telegram 风险告警。
+
+---
+
+## Koyeb 免费版 + Cloudflare R2 持久化部署（方案 A1）
+
+适合从到期 VPS 迁移至临时磁盘容器平台，保持 **纯 SQLite 零改写**、**零新增 Rust Crate**：
+
+1. **先验区域连通性**：Koyeb 免费区仅提供 `was`（美东，币安 `fapi` 返 `451`、OKX 全球站返 `403`，不可用）和 `fra`（法兰克福）。正式迁移前务必在 `fra` 节点实测 `https://fapi.binance.com/fapi/v1/time` 与 `https://www.okx.com/api/v5/public/time`；同时注意 Koyeb 为动态出口 IP，若 API Key 绑了单 IP 白名单需提前放宽或改用代理/VPS。
+2. **使用 GHCR 预构建镜像（规避免费构建器 OOM）**：仓库已包含 [.github/workflows/docker-publish.yml](.github/workflows/docker-publish.yml)，推送 `main` 分支后自动构建并发布 `ghcr.io/<owner>/<repo>:latest`。在 Koyeb 中选择从 Container Registry 部署（私有镜像需填入 GitHub PAT）。
+3. **配置 Cloudflare R2 环境变量**（免费 10GB / 100 万次 Class A PUT / 零出口费）：
+   ```dotenv
+   DATABASE_URL=sqlite:////app/data/app.db
+   R2_ENDPOINT=https://<ACCOUNT_ID>.r2.cloudflarestorage.com
+   R2_BUCKET=<BUCKET_NAME>
+   R2_ACCESS_KEY_ID=<ACCESS_KEY_ID>
+   R2_SECRET_ACCESS_KEY=<SECRET_ACCESS_KEY>
+   R2_REGION=auto
+   R2_OBJECT_KEY=okx-sentinel/app.db
+   R2_SYNC_INTERVAL_SEC=15
+   R2_MAX_BACKUP_AGE_SEC=3600
+   R2_REQUIRE_RESTORE=true
+   ```
+   > 后端内置 AWS SigV4 签名，仅在 Tier-1 核心状态变更（交易员增删改、仓位/挂单变化、风控暂停/熔断、`martin_state`、待重试 `outbox_jobs`）时通过 `VACUUM INTO` 上传完整快照，忽略 3s `last_polled_at` 心跳噪音；`SIGTERM` 退出时自动执行 `wal_checkpoint(TRUNCATE)` 并强制刷盘。
+4. **旧 VPS 存量数据迁移**：在旧机停服或执行 `sqlite3 /opt/okx_monitor/data/app.db "VACUUM INTO '/tmp/app.db'"` 后，将 `/tmp/app.db` 上传至 R2 的 `okx-sentinel/app.db` 对象路径（首启动确认拉取成功后再开启 `R2_REQUIRE_RESTORE=true`）。
+5. **保活与健康检查**：Koyeb 免费实例在 1 小时无入站 HTTP 流量后自动休眠（出站 WS 不重置计时）。建议使用外部监控（如 UptimeRobot / Cron）每 `20–30 分钟` 请求 `GET https://<your-app>.koyeb.app/health`，返回 JSON 的 `data.r2_backup` 字段会实时展示最近一次快照上传状态。

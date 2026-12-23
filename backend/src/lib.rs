@@ -28,6 +28,7 @@ use crate::{
         notifier::TelegramNotifier,
         outbox::OutboxWorker,
         pending::PendingOrderService,
+        r2_backup::R2BackupService,
         risk::RiskEngine,
         rules::CopyRuleEngine,
         sync::SyncService,
@@ -48,6 +49,7 @@ pub struct AppState {
     pub rules: Arc<CopyRuleEngine>,
     pub metrics: Arc<MetricsRegistry>,
     pub pending_service: Arc<PendingOrderService>,
+    pub r2_backup: Arc<R2BackupService>,
     pub copytrade: Arc<CopyTradeService>,
     pub martin: Arc<MartinStrategyService>,
     pub sync_service: Arc<SyncService>,
@@ -81,6 +83,7 @@ impl AppState {
             symbol_locks.clone(),
             outbox.clone(),
         ));
+        let r2_backup = Arc::new(R2BackupService::new(pool.clone(), settings.clone()));
         let copytrade = Arc::new(CopyTradeService::new(
             pool.clone(),
             settings.clone(),
@@ -123,6 +126,7 @@ impl AppState {
             rules,
             metrics,
             pending_service,
+            r2_backup,
             copytrade,
             martin,
             sync_service,

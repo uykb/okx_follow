@@ -10,8 +10,11 @@ FROM rust:alpine AS backend-builder
 RUN apk add --no-cache musl-dev gcc
 WORKDIR /app/backend
 COPY backend/Cargo.toml backend/Cargo.lock ./
+RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
+    && cargo build --release \
+    && rm -rf src
 COPY backend/src ./src
-RUN cargo build --release && strip target/release/okx-sentinel-backend
+RUN touch src/main.rs src/lib.rs && cargo build --release && strip target/release/okx-sentinel-backend
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates curl
@@ -26,4 +29,7 @@ ENV DATABASE_URL=sqlite:////app/data/app.db
 ENV STATIC_DIR=/app/frontend/dist
 
 EXPOSE 8000
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT:-${SERVER_PORT:-8000}}/health" || exit 1
 CMD ["/app/okx-sentinel-backend"]

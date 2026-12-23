@@ -1,0 +1,794 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use hmac::{Hmac, Mac};
+use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE},
+    Client, StatusCode, Url,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use crate::{config::Settings, db::normalize_sqlite_path};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const MIN_SQLITE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Disabled,
+    LocalExists,
+    Restored { bytes: usize, sha256: String },
+    NotFound,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct R2BackupStatus {
+    pub enabled: bool,
+    pub restored_on_boot: bool,
+    pub last_sync_at: Option<String>,
+    pub last_sync_bytes: Option<usize>,
+    pub last_sync_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub sync_count: u64,
+}
+
+#[derive(Default)]
+struct SyncState {
+    last_uploaded_fp: Option<String>,
+    last_snapshot_sha256: Option<String>,
+    last_upload_instant: Option<Instant>,
+    status: R2BackupStatus,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn is_aws_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+fn encode_s3_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if is_aws_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let upper = format!("{b:02X}");
+            out.push_str(&upper);
+        }
+    }
+    out
+}
+
+fn encode_s3_path(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if !seg.is_empty() {
+            parts.push(encode_s3_segment(seg));
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+pub fn build_object_url(endpoint: &str, bucket: &str, object_key: &str) -> Result<Url, String> {
+    let base = endpoint.trim_end_matches('/');
+    let bucket_seg = bucket.trim_matches('/');
+    let key_part = object_key.trim_start_matches('/');
+    if base.is_empty() || bucket_seg.is_empty() || key_part.is_empty() {
+        return Err("R2 endpoint, bucket, or object key is empty".to_string());
+    }
+    let encoded_bucket = encode_s3_segment(bucket_seg);
+    let encoded_key = key_part
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(encode_s3_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    let full = format!("{base}/{encoded_bucket}/{encoded_key}");
+    Url::parse(&full).map_err(|e| format!("Invalid R2 object URL '{full}': {e}"))
+}
+
+pub fn build_sigv4_headers(
+    method: &str,
+    url: &Url,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    payload_sha256: &str,
+    extra_headers: &[(&str, &str)],
+    amz_date: &str,
+) -> Result<HeaderMap, String> {
+    if amz_date.len() < 8 {
+        return Err("Invalid amz_date format".to_string());
+    }
+    let date_stamp = &amz_date[..8];
+    let host_name = url
+        .host_str()
+        .ok_or_else(|| "R2 URL missing host".to_string())?;
+    let host_header = match url.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name.to_string(),
+    };
+
+    let mut canonical_map: BTreeMap<String, String> = BTreeMap::new();
+    canonical_map.insert("host".to_string(), host_header);
+    canonical_map.insert("x-amz-content-sha256".to_string(), payload_sha256.to_string());
+    canonical_map.insert("x-amz-date".to_string(), amz_date.to_string());
+    for (k, v) in extra_headers {
+        canonical_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
+
+    let canonical_headers = canonical_map
+        .iter()
+        .map(|(k, v)| format!("{k}:{v}\n"))
+        .collect::<String>();
+    let signed_headers = canonical_map
+        .keys()
+        .map(|k| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let canonical_uri = encode_s3_path(url.path());
+    let canonical_query = url.query().unwrap_or("");
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
+    );
+    let canonical_request_hash = sha256_hex(canonical_request.as_bytes());
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    let mut headers = HeaderMap::new();
+    for (k, v) in &canonical_map {
+        if k == "host" {
+            continue;
+        }
+        let h_name = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|e| format!("Invalid header name '{k}': {e}"))?;
+        let h_val = HeaderValue::from_str(v)
+            .map_err(|e| format!("Invalid header value for '{k}': {e}"))?;
+        headers.insert(h_name, h_val);
+    }
+    let auth_val =
+        HeaderValue::from_str(&authorization).map_err(|e| format!("Invalid auth header: {e}"))?;
+    headers.insert(reqwest::header::AUTHORIZATION, auth_val);
+    Ok(headers)
+}
+
+fn current_amz_date() -> String {
+    Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn build_http_client(timeout_secs: u64) -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+/// Restore SQLite snapshot from Cloudflare R2 when local database file is missing or empty.
+pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOutcome {
+    if !settings.r2_enabled() || db_path == ":memory:" {
+        return RestoreOutcome::Disabled;
+    }
+
+    let target = Path::new(db_path);
+    if target.exists() {
+        if let Ok(meta) = std::fs::metadata(target) {
+            if meta.len() > 0 {
+                return RestoreOutcome::LocalExists;
+            }
+        }
+    }
+
+    let url = match build_object_url(
+        &settings.r2_endpoint,
+        &settings.r2_bucket,
+        &settings.r2_object_key,
+    ) {
+        Ok(u) => u,
+        Err(e) => return RestoreOutcome::Failed(e),
+    };
+
+    let client = build_http_client(20);
+    let empty_hash = sha256_hex(&[]);
+    let mut last_err = String::new();
+
+    for attempt in 0..3u64 {
+        let amz_date = current_amz_date();
+        let headers = match build_sigv4_headers(
+            "GET",
+            &url,
+            &settings.r2_region,
+            &settings.r2_access_key_id,
+            &settings.r2_secret_access_key,
+            &empty_hash,
+            &[],
+            &amz_date,
+        ) {
+            Ok(h) => h,
+            Err(e) => return RestoreOutcome::Failed(e),
+        };
+
+        match client.get(url.clone()).headers(headers).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == StatusCode::NOT_FOUND {
+                    return RestoreOutcome::NotFound;
+                }
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    return RestoreOutcome::Failed(format!(
+                        "R2 restore auth error HTTP {status}: {body_txt}"
+                    ));
+                }
+                if status.is_success() {
+                    let expected_sha = resp
+                        .headers()
+                        .get("x-amz-meta-sha256")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    let body = match resp.bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            last_err = format!("Failed reading R2 restore body: {e}");
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_secs(attempt + 1)).await;
+                                continue;
+                            }
+                            return RestoreOutcome::Failed(last_err);
+                        }
+                    };
+                    if body.len() < MIN_SQLITE_BYTES || &body[..16] != SQLITE_MAGIC {
+                        return RestoreOutcome::Failed(format!(
+                            "Downloaded R2 object is not a valid SQLite file (len={})",
+                            body.len()
+                        ));
+                    }
+                    let actual_sha = sha256_hex(&body);
+                    if let Some(exp) = expected_sha {
+                        if !exp.is_empty() && exp != actual_sha {
+                            return RestoreOutcome::Failed(format!(
+                                "SHA-256 mismatch: expected {exp}, got {actual_sha}"
+                            ));
+                        }
+                    }
+
+                    if let Some(parent) = target.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            if let Err(e) = std::fs::create_dir_all(parent) {
+                                return RestoreOutcome::Failed(format!(
+                                    "Failed to create DB directory: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+                    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+
+                    let tmp_path = format!("{db_path}.restore.tmp");
+                    if let Err(e) = std::fs::write(&tmp_path, &body) {
+                        return RestoreOutcome::Failed(format!(
+                            "Failed writing temporary restore file: {e}"
+                        ));
+                    }
+                    if let Err(e) = std::fs::rename(&tmp_path, target) {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return RestoreOutcome::Failed(format!(
+                            "Failed moving restored DB into place: {e}"
+                        ));
+                    }
+                    return RestoreOutcome::Restored {
+                        bytes: body.len(),
+                        sha256: actual_sha,
+                    };
+                }
+
+                let body_txt = resp.text().await.unwrap_or_default();
+                last_err = format!("R2 restore HTTP {status}: {body_txt}");
+                if !status.is_server_error() {
+                    return RestoreOutcome::Failed(last_err);
+                }
+            }
+            Err(e) => {
+                last_err = format!("R2 restore network error: {e}");
+            }
+        }
+
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_secs(attempt + 1)).await;
+        }
+    }
+
+    RestoreOutcome::Failed(last_err)
+}
+
+/// Deterministic SHA-256 fingerprint over Tier-1 critical state, ignoring 3s polling heartbeats.
+pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx::Error> {
+    let mut hasher = Sha256::new();
+
+    let traders = sqlx::query(
+        r#"
+        SELECT id, exchange, unique_code, nick_name, is_active, poll_interval, consecutive_errors, is_deleted
+        FROM monitored_traders
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"T:");
+    for r in traders {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<i64, _>("id").unwrap_or(0),
+            r.try_get::<String, _>("exchange").unwrap_or_default(),
+            r.try_get::<String, _>("unique_code").unwrap_or_default(),
+            r.try_get::<String, _>("nick_name").unwrap_or_default(),
+            r.try_get::<bool, _>("is_active").unwrap_or(false),
+            r.try_get::<i64, _>("poll_interval").unwrap_or(0),
+            r.try_get::<i64, _>("consecutive_errors").unwrap_or(0),
+            r.try_get::<bool, _>("is_deleted").unwrap_or(false),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    let t_pos = sqlx::query(
+        r#"
+        SELECT id, trader_id, sub_pos_id, inst_id, pos_side, sub_pos_status, open_avg_px, leverage
+        FROM trader_positions
+        WHERE is_deleted = 0
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"TP:");
+    for r in t_pos {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<i64, _>("id").unwrap_or(0),
+            r.try_get::<i64, _>("trader_id").unwrap_or(0),
+            r.try_get::<String, _>("sub_pos_id").unwrap_or_default(),
+            r.try_get::<String, _>("inst_id").unwrap_or_default(),
+            r.try_get::<String, _>("pos_side").unwrap_or_default(),
+            r.try_get::<String, _>("sub_pos_status").unwrap_or_default(),
+            r.try_get::<String, _>("open_avg_px").unwrap_or_default(),
+            r.try_get::<String, _>("leverage").unwrap_or_default(),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    let c_pos = sqlx::query(
+        r#"
+        SELECT id, trader_id, binance_symbol, side, status, binance_qty, open_price, pending_qty, pending_order_id, pending_status
+        FROM copy_trade_positions
+        WHERE is_deleted = 0
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"CP:");
+    for r in c_pos {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<i64, _>("id").unwrap_or(0),
+            r.try_get::<i64, _>("trader_id").unwrap_or(0),
+            r.try_get::<String, _>("binance_symbol").unwrap_or_default(),
+            r.try_get::<String, _>("side").unwrap_or_default(),
+            r.try_get::<String, _>("status").unwrap_or_default(),
+            r.try_get::<String, _>("binance_qty").unwrap_or_default(),
+            r.try_get::<String, _>("open_price").unwrap_or_default(),
+            r.try_get::<Option<String>, _>("pending_qty").ok().flatten().unwrap_or_default(),
+            r.try_get::<Option<String>, _>("pending_order_id").ok().flatten().unwrap_or_default(),
+            r.try_get::<Option<String>, _>("pending_status").ok().flatten().unwrap_or_default(),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    let pendings = sqlx::query(
+        r#"
+        SELECT id, status, binance_order_id, filled_market_qty, filled_limit_qty, total_target_qty, pending_qty
+        FROM copy_trade_pending_orders
+        WHERE is_deleted = 0
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"PO:");
+    for r in pendings {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<i64, _>("id").unwrap_or(0),
+            r.try_get::<String, _>("status").unwrap_or_default(),
+            r.try_get::<Option<String>, _>("binance_order_id").ok().flatten().unwrap_or_default(),
+            r.try_get::<String, _>("filled_market_qty").unwrap_or_default(),
+            r.try_get::<String, _>("filled_limit_qty").unwrap_or_default(),
+            r.try_get::<String, _>("total_target_qty").unwrap_or_default(),
+            r.try_get::<String, _>("pending_qty").unwrap_or_default(),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    hasher.update(b"RK:");
+    if let Some(r) = sqlx::query(
+        r#"
+        SELECT manual_paused, circuit_broken, circuit_reason, consecutive_failures, max_consecutive_failures
+        FROM risk_limits
+        WHERE id = 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        let line = format!(
+            "{}|{}|{}|{}|{}\n",
+            r.try_get::<bool, _>("manual_paused").unwrap_or(false),
+            r.try_get::<bool, _>("circuit_broken").unwrap_or(false),
+            r.try_get::<Option<String>, _>("circuit_reason").ok().flatten().unwrap_or_default(),
+            r.try_get::<i64, _>("consecutive_failures").unwrap_or(0),
+            r.try_get::<i64, _>("max_consecutive_failures").unwrap_or(5),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    hasher.update(b"CR:");
+    if let Some(r) = sqlx::query(
+        "SELECT direction_filter, symbol_whitelist, symbol_blacklist FROM copy_rules WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        let line = format!(
+            "{}|{}|{}\n",
+            r.try_get::<String, _>("direction_filter").unwrap_or_default(),
+            r.try_get::<String, _>("symbol_whitelist").unwrap_or_default(),
+            r.try_get::<String, _>("symbol_blacklist").unwrap_or_default(),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    hasher.update(b"MS:");
+    if let Some(r) = sqlx::query(
+        r#"
+        SELECT paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count
+        FROM martin_state
+        WHERE id = 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?
+    {
+        let line = format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<bool, _>("paused").unwrap_or(false),
+            r.try_get::<String, _>("state").unwrap_or_default(),
+            r.try_get::<i64, _>("cycle_id").unwrap_or(0),
+            r.try_get::<String, _>("initial_entry_price").unwrap_or_default(),
+            r.try_get::<Option<String>, _>("current_tp_order_id").ok().flatten().unwrap_or_default(),
+            r.try_get::<String, _>("last_tp_qty").unwrap_or_default(),
+            r.try_get::<String, _>("last_tp_price").unwrap_or_default(),
+            r.try_get::<bool, _>("grid_placed").unwrap_or(false),
+            r.try_get::<i64, _>("grid_filled_count").unwrap_or(0),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    let outbox = sqlx::query(
+        "SELECT id, job_type, status, attempts FROM outbox_jobs WHERE status != 'DONE' ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"OB:");
+    for r in outbox {
+        let line = format!(
+            "{}|{}|{}|{}\n",
+            r.try_get::<i64, _>("id").unwrap_or(0),
+            r.try_get::<String, _>("job_type").unwrap_or_default(),
+            r.try_get::<String, _>("status").unwrap_or_default(),
+            r.try_get::<i64, _>("attempts").unwrap_or(0),
+        );
+        hasher.update(line.as_bytes());
+    }
+
+    let ev_row = sqlx::query(
+        "SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM position_events WHERE is_deleted = 0",
+    )
+    .fetch_one(pool)
+    .await?;
+    let ev_line = format!(
+        "EV:{}|{}\n",
+        ev_row.try_get::<i64, _>("cnt").unwrap_or(0),
+        ev_row.try_get::<i64, _>("max_id").unwrap_or(0),
+    );
+    hasher.update(ev_line.as_bytes());
+
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub struct R2BackupService {
+    pool: SqlitePool,
+    settings: Settings,
+    db_path: String,
+    client: Client,
+    sync_lock: Mutex<()>,
+    state: RwLock<SyncState>,
+    notify: Notify,
+}
+
+impl R2BackupService {
+    pub fn new(pool: SqlitePool, settings: Settings) -> Self {
+        let db_path = normalize_sqlite_path(&settings.database_url);
+        let enabled = settings.r2_enabled() && db_path != ":memory:";
+        let initial_state = SyncState {
+            status: R2BackupStatus {
+                enabled,
+                ..R2BackupStatus::default()
+            },
+            ..SyncState::default()
+        };
+        Self {
+            pool,
+            settings,
+            db_path,
+            client: build_http_client(15),
+            sync_lock: Mutex::new(()),
+            state: RwLock::new(initial_state),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.settings.r2_enabled() && self.db_path != ":memory:"
+    }
+
+    pub async fn mark_restored_on_boot(&self, restored: bool) {
+        let mut guard = self.state.write().await;
+        guard.status.restored_on_boot = restored;
+    }
+
+    pub async fn status(&self) -> R2BackupStatus {
+        self.state.read().await.status.clone()
+    }
+
+    pub fn trigger_sync(&self) {
+        if self.is_enabled() {
+            self.notify.notify_one();
+        }
+    }
+
+    fn temp_snapshot_path(&self) -> PathBuf {
+        let p = Path::new(&self.db_path);
+        match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(".r2_snapshot.tmp.db"),
+            _ => PathBuf::from(".r2_snapshot.tmp.db"),
+        }
+    }
+
+    pub async fn sync_if_needed(&self, force: bool, reason: &str) -> Result<bool, String> {
+        if !self.is_enabled() {
+            return Ok(false);
+        }
+
+        let _guard = self.sync_lock.lock().await;
+
+        let tier1_fp = compute_tier1_fingerprint(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to compute Tier-1 fingerprint: {e}"))?;
+
+        let (needs_upload, last_sha) = {
+            let st = self.state.read().await;
+            let fp_changed = st.last_uploaded_fp.as_deref() != Some(tier1_fp.as_str());
+            let stale = st
+                .last_upload_instant
+                .map(|t| t.elapsed() >= Duration::from_secs(self.settings.r2_max_backup_age_sec))
+                .unwrap_or(true);
+            (force || fp_changed || stale, st.last_snapshot_sha256.clone())
+        };
+
+        if !needs_upload {
+            return Ok(false);
+        }
+
+        let tmp_path = self.temp_snapshot_path();
+        if let Some(parent) = tmp_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let tmp_str = tmp_path.to_string_lossy().replace('\'', "''");
+        let vacuum_sql = format!("VACUUM INTO '{tmp_str}'");
+        if let Err(e) = sqlx::query(&vacuum_sql).execute(&self.pool).await {
+            let _ = std::fs::remove_file(&tmp_path);
+            let err = format!("VACUUM INTO snapshot failed: {e}");
+            self.record_error(&err).await;
+            return Err(err);
+        }
+
+        let bytes = match std::fs::read(&tmp_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                let err = format!("Failed reading snapshot temp file: {e}");
+                self.record_error(&err).await;
+                return Err(err);
+            }
+        };
+        let _ = std::fs::remove_file(&tmp_path);
+
+        if bytes.len() < MIN_SQLITE_BYTES || &bytes[..16] != SQLITE_MAGIC {
+            let err = format!("Generated SQLite snapshot invalid (len={})", bytes.len());
+            self.record_error(&err).await;
+            return Err(err);
+        }
+
+        let snapshot_sha = sha256_hex(&bytes);
+        if !force && last_sha.as_deref() == Some(snapshot_sha.as_str()) {
+            let mut st = self.state.write().await;
+            st.last_uploaded_fp = Some(tier1_fp);
+            return Ok(false);
+        }
+
+        let url = match build_object_url(
+            &self.settings.r2_endpoint,
+            &self.settings.r2_bucket,
+            &self.settings.r2_object_key,
+        ) {
+            Ok(u) => u,
+            Err(e) => {
+                self.record_error(&e).await;
+                return Err(e);
+            }
+        };
+
+        let mut last_err = String::new();
+        let backoffs_ms = [500u64, 1500u64];
+
+        for attempt in 0..3usize {
+            let amz_date = current_amz_date();
+            let extra = [
+                ("content-type", "application/x-sqlite3"),
+                ("x-amz-meta-sha256", snapshot_sha.as_str()),
+            ];
+            let mut headers = match build_sigv4_headers(
+                "PUT",
+                &url,
+                &self.settings.r2_region,
+                &self.settings.r2_access_key_id,
+                &self.settings.r2_secret_access_key,
+                &snapshot_sha,
+                &extra,
+                &amz_date,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.record_error(&e).await;
+                    return Err(e);
+                }
+            };
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-sqlite3"));
+
+            match self
+                .client
+                .put(url.clone())
+                .headers(headers)
+                .body(bytes.clone())
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let mut st = self.state.write().await;
+                    st.last_uploaded_fp = Some(tier1_fp);
+                    st.last_snapshot_sha256 = Some(snapshot_sha);
+                    st.last_upload_instant = Some(Instant::now());
+                    st.status.last_sync_at = Some(Utc::now().to_rfc3339());
+                    st.status.last_sync_bytes = Some(bytes.len());
+                    st.status.last_sync_reason = Some(reason.to_string());
+                    st.status.last_error = None;
+                    st.status.sync_count += 1;
+                    tracing::info!(
+                        bytes = bytes.len(),
+                        reason = %reason,
+                        sync_count = st.status.sync_count,
+                        "Uploaded SQLite snapshot to R2"
+                    );
+                    return Ok(true);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    last_err = format!("R2 PUT HTTP {status}: {body_txt}");
+                    if !status.is_server_error() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("R2 PUT network error: {e}");
+                }
+            }
+
+            if attempt < backoffs_ms.len() {
+                tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+            }
+        }
+
+        self.record_error(&last_err).await;
+        Err(last_err)
+    }
+
+    async fn record_error(&self, err: &str) {
+        let mut st = self.state.write().await;
+        st.status.last_error = Some(err.to_string());
+        tracing::warn!(error = %err, "R2 backup sync error");
+    }
+
+    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+        if !self.is_enabled() {
+            tracing::info!("R2 backup disabled (missing R2_* env vars or in-memory DB)");
+            return;
+        }
+        let svc = self.clone();
+        let poll_secs = svc.settings.r2_sync_interval_sec;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = svc.notify.notified() => {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                        if let Err(e) = svc.sync_if_needed(false, "event").await {
+                            tracing::warn!(error = %e, "Event-triggered R2 backup failed");
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if let Err(e) = svc.sync_if_needed(false, "poll").await {
+                            tracing::warn!(error = %e, "Periodic R2 backup failed");
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
