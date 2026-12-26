@@ -822,34 +822,63 @@ impl TelegramNotifier {
             .fetch_all(pool)
             .await?
         };
-        let items = rows
-            .into_iter()
-            .map(|row| {
-                let category: String = row.get("category");
-                let route = row
-                    .try_get::<Option<String>, _>("route")
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| route_for_category(&category).to_string());
-                AppNotification {
-                    id: row.get("id"),
-                    category,
-                    severity: row.get("severity"),
-                    title: row.get("title"),
-                    body: row.get("body"),
-                    route,
-                    read_at: row.try_get::<Option<String>, _>("read_at").ok().flatten(),
-                    acked_at: row.try_get::<Option<String>, _>("acked_at").ok().flatten(),
-                    created_at: row.get("created_at"),
-                }
-            })
-            .collect();
+        let items = rows.into_iter().map(Self::row_to_app_notification).collect();
         let (latest_id,): (i64,) =
             sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM app_notifications")
                 .fetch_one(pool)
                 .await?;
         Ok((items, latest_id))
+    }
+
+    pub async fn list_app_alerts_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<(Vec<AppNotification>, i64), AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok((Vec::new(), 0));
+        };
+        let capped = limit.clamp(1, 100);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
+            FROM app_notifications
+            WHERE id < ?1
+            ORDER BY id DESC
+            LIMIT ?2
+            "#,
+        )
+        .bind(before_id)
+        .bind(capped)
+        .fetch_all(pool)
+        .await?;
+        let items = rows.into_iter().map(Self::row_to_app_notification).collect();
+        let (latest_id,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM app_notifications")
+                .fetch_one(pool)
+                .await?;
+        Ok((items, latest_id))
+    }
+
+    fn row_to_app_notification(row: sqlx::sqlite::SqliteRow) -> AppNotification {
+        let category: String = row.get("category");
+        let route = row
+            .try_get::<Option<String>, _>("route")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| route_for_category(&category).to_string());
+        AppNotification {
+            id: row.get("id"),
+            category,
+            severity: row.get("severity"),
+            title: row.get("title"),
+            body: row.get("body"),
+            route,
+            read_at: row.try_get::<Option<String>, _>("read_at").ok().flatten(),
+            acked_at: row.try_get::<Option<String>, _>("acked_at").ok().flatten(),
+            created_at: row.get("created_at"),
+        }
     }
 
     pub async fn unread_app_alerts_count(&self) -> Result<i64, AppError> {

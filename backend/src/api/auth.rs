@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -486,6 +486,7 @@ async fn me(
 pub struct AuditLogsQuery {
     pub action: Option<String>,
     pub actor: Option<String>,
+    pub before_id: Option<i64>,
     #[serde(default = "default_page")]
     pub page: i64,
     #[serde(default = "default_page_size")]
@@ -510,71 +511,33 @@ async fn list_audit_logs(
     let action_f = q.action.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let actor_f = q.actor.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let (total, rows) = match (action_f, actor_f) {
-        (Some(act), Some(user)) => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM audit_logs WHERE action = ?1 AND actor = ?2",
-            )
-            .bind(act)
-            .bind(user)
-            .fetch_one(&state.pool)
-            .await?;
-            let rows = sqlx::query(
-                "SELECT * FROM audit_logs WHERE action = ?1 AND actor = ?2 ORDER BY id DESC LIMIT ?3 OFFSET ?4",
-            )
-            .bind(act)
-            .bind(user)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (Some(act), None) => {
-            let (cnt,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = ?1")
-                    .bind(act)
-                    .fetch_one(&state.pool)
-                    .await?;
-            let rows = sqlx::query(
-                "SELECT * FROM audit_logs WHERE action = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-            )
-            .bind(act)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (None, Some(user)) => {
-            let (cnt,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE actor = ?1")
-                    .bind(user)
-                    .fetch_one(&state.pool)
-                    .await?;
-            let rows = sqlx::query(
-                "SELECT * FROM audit_logs WHERE actor = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-            )
-            .bind(user)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (None, None) => {
-            let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_logs")
-                .fetch_one(&state.pool)
-                .await?;
-            let rows =
-                sqlx::query("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?1 OFFSET ?2")
-                    .bind(page_size)
-                    .bind(offset)
-                    .fetch_all(&state.pool)
-                    .await?;
-            (cnt, rows)
-        }
+    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM audit_logs WHERE 1=1");
+    if let Some(act) = action_f {
+        count_qb.push(" AND action = ").push_bind(act);
+    }
+    if let Some(user) = actor_f {
+        count_qb.push(" AND actor = ").push_bind(user);
+    }
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM audit_logs WHERE 1=1");
+    if let Some(act) = action_f {
+        qb.push(" AND action = ").push_bind(act);
+    }
+    if let Some(user) = actor_f {
+        qb.push(" AND actor = ").push_bind(user);
+    }
+    let eff_offset = if let Some(before_id) = q.before_id {
+        qb.push(" AND id < ").push_bind(before_id);
+        0
+    } else {
+        offset
     };
+    qb.push(" ORDER BY id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind(eff_offset);
+    let rows = qb.build().fetch_all(&state.pool).await?;
 
     let items = rows.iter().map(row_to_audit_log).collect();
     Ok(Json(ResponseEnvelope::ok(PageResult {
