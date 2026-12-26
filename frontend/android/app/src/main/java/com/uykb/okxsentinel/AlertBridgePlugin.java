@@ -466,7 +466,7 @@ public class AlertBridgePlugin extends Plugin {
                 launched = true;
                 usedDirectDialog = true;
             } catch (Exception ex) {
-                NativeLogBuffer.log("W", TAG, "Direct battery dialog failed: " + ex.getMessage());
+                NativeLogBuffer.log(ctx, "AlertBridge", "Direct battery dialog failed: " + ex.getMessage());
             }
         }
 
@@ -480,7 +480,7 @@ public class AlertBridgePlugin extends Plugin {
                 launcher.startActivity(appIntent);
                 launched = true;
             } catch (Exception ex) {
-                NativeLogBuffer.log("W", TAG, "App details intent failed: " + ex.getMessage());
+                NativeLogBuffer.log(ctx, "AlertBridge", "App details intent failed: " + ex.getMessage());
             }
         }
 
@@ -493,7 +493,7 @@ public class AlertBridgePlugin extends Plugin {
                 launcher.startActivity(listIntent);
                 launched = true;
             } catch (Exception ex) {
-                NativeLogBuffer.log("W", TAG, "Battery list intent failed: " + ex.getMessage());
+                NativeLogBuffer.log(ctx, "AlertBridge", "Battery list intent failed: " + ex.getMessage());
             }
         }
 
