@@ -2,8 +2,10 @@ package com.uykb.okxsentinel;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -19,6 +21,7 @@ import androidx.annotation.NonNull;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.fragment.app.FragmentActivity;
@@ -34,6 +37,16 @@ import com.getcapacitor.annotation.PermissionCallback;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(
@@ -48,6 +61,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class AlertBridgePlugin extends Plugin {
     private static final String EVENT_DEEP_LINK = "deepLink";
     private static final Object ROUTE_LOCK = new Object();
+    private static final int MAX_APK_REDIRECTS = 5;
+    private static final String APK_MIME_TYPE = "application/vnd.android.package-archive";
+    private static final AtomicBoolean APK_DOWNLOAD_IN_PROGRESS = new AtomicBoolean(false);
 
     private static volatile AlertBridgePlugin sInstance = null;
     private static String sPendingRoute = null;
@@ -487,6 +503,297 @@ public class AlertBridgePlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("route", route != null ? route : JSONObject.NULL);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getDiagnosticsSummary(PluginCall call) {
+        Context ctx = getContext();
+        NativeLogBuffer.init(ctx);
+        JSObject ret = new JSObject();
+        ret.put("summary", NativeLogBuffer.buildDiagnosticsReport(ctx));
+        ret.put("crashCount", NativeLogBuffer.getCrashCount(ctx));
+        ret.put("logLines", NativeLogBuffer.getLogLineCount());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void exportDiagnostics(PluginCall call) {
+        Context ctx = getContext();
+        NativeLogBuffer.init(ctx);
+        String summary = NativeLogBuffer.buildDiagnosticsReport(ctx);
+        try {
+            File dir = NativeLogBuffer.getDiagnosticsDir(ctx);
+            File reportFile = new File(dir, "okx-sentinel-diagnostics.txt");
+            try (FileOutputStream fos = new FileOutputStream(reportFile, false)) {
+                fos.write(summary.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+
+            Uri uri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".fileprovider",
+                    reportFile
+            );
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("text/plain");
+            sendIntent.putExtra(Intent.EXTRA_STREAM, uri);
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "OKX Sentinel 诊断日志");
+            sendIntent.setClipData(ClipData.newRawUri("diagnostics", uri));
+            sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            Intent chooser = Intent.createChooser(sendIntent, "导出诊断日志");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Activity activity = getActivity();
+            Context launcher = activity != null ? activity : ctx;
+            if (activity == null) {
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            launcher.startActivity(chooser);
+
+            JSObject ret = new JSObject();
+            ret.put("exported", true);
+            ret.put("summary", summary);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            NativeLogBuffer.log(ctx, "AlertBridge", "exportDiagnostics failed: " + ex.getMessage());
+            call.reject("Failed to export diagnostics: " + ex.getMessage(), ex);
+        }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallApk(PluginCall call) {
+        Context ctx = getContext().getApplicationContext();
+        String rawUrl = call.getString("apkUrl", "");
+        String apkUrl = rawUrl != null ? rawUrl.trim() : "";
+        String rawSha256 = call.getString("expectedSha256", "");
+        String expectedSha256 = rawSha256 != null ? rawSha256.trim().toLowerCase(Locale.US) : "";
+
+        if (apkUrl.isEmpty()) {
+            resolveApkResult(call, false, false, "apkUrl is required");
+            return;
+        }
+
+        boolean isDebuggable = (ctx.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (!isAllowedApkUrl(apkUrl, isDebuggable)) {
+            resolveApkResult(
+                    call,
+                    false,
+                    false,
+                    isDebuggable ? "Invalid APK URL" : "HTTPS is required for APK updates"
+            );
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ctx.getPackageName())
+                );
+                Activity activity = getActivity();
+                Context launcher = activity != null ? activity : ctx;
+                if (activity == null) {
+                    permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                launcher.startActivity(permIntent);
+            } catch (Exception ex) {
+                NativeLogBuffer.log(ctx, "AlertBridge", "Failed to open unknown app sources settings: " + ex.getMessage());
+            }
+            resolveApkResult(call, false, true, null);
+            return;
+        }
+
+        if (!APK_DOWNLOAD_IN_PROGRESS.compareAndSet(false, true)) {
+            resolveApkResult(call, false, false, "APK download already in progress");
+            return;
+        }
+
+        Thread worker = new Thread(() -> {
+            File tempFile = null;
+            try {
+                File updatesDir = new File(ctx.getCacheDir(), "updates");
+                if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                    throw new IOException("Failed to create updates cache directory");
+                }
+                tempFile = new File(updatesDir, "update.apk.tmp");
+                File targetFile = new File(updatesDir, "update.apk");
+                if (tempFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tempFile.delete();
+                }
+
+                NativeLogBuffer.log(ctx, "ApkUpdater", "Downloading APK update");
+                String actualSha256 = downloadApkFile(apkUrl, tempFile, isDebuggable);
+                if (!expectedSha256.isEmpty() && !expectedSha256.equals(actualSha256)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tempFile.delete();
+                    NativeLogBuffer.log(ctx, "ApkUpdater", "SHA-256 mismatch for downloaded APK");
+                    resolveApkResult(call, false, false, "APK SHA-256 verification failed");
+                    return;
+                }
+
+                if (targetFile.exists() && !targetFile.delete()) {
+                    throw new IOException("Failed to replace previous APK file");
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    throw new IOException("Failed to finalize downloaded APK file");
+                }
+                tempFile = null;
+
+                Uri apkUri = FileProvider.getUriForFile(
+                        ctx,
+                        ctx.getPackageName() + ".fileprovider",
+                        targetFile
+                );
+                Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                installIntent.setDataAndType(apkUri, APK_MIME_TYPE);
+                installIntent.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK
+                );
+                ctx.startActivity(installIntent);
+                NativeLogBuffer.log(ctx, "ApkUpdater", "Launched system installer");
+                resolveApkResult(call, true, false, null);
+            } catch (Exception ex) {
+                if (tempFile != null && tempFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tempFile.delete();
+                }
+                String msg = ex.getMessage() != null && !ex.getMessage().isEmpty()
+                        ? ex.getMessage()
+                        : ex.getClass().getSimpleName();
+                NativeLogBuffer.log(ctx, "ApkUpdater", "APK update failed: " + msg);
+                resolveApkResult(call, false, false, msg);
+            } finally {
+                APK_DOWNLOAD_IN_PROGRESS.set(false);
+            }
+        }, "okx-apk-updater");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    @PluginMethod
+    public void setScreenOrientation(PluginCall call) {
+        String rawMode = call.getString("mode", "unspecified");
+        String mode = rawMode != null ? rawMode.trim().toLowerCase(Locale.ROOT) : "unspecified";
+        final int orientation;
+        if ("landscape".equals(mode)) {
+            orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        } else if ("portrait".equals(mode)) {
+            orientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        } else {
+            orientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        }
+
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(() -> activity.setRequestedOrientation(orientation));
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("ok", activity != null);
+        call.resolve(ret);
+    }
+
+    private boolean isAllowedApkUrl(String urlText, boolean isDebuggable) {
+        try {
+            Uri uri = Uri.parse(urlText);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isEmpty()) {
+                return false;
+            }
+            if ("https".equalsIgnoreCase(scheme)) {
+                return true;
+            }
+            return isDebuggable && "http".equalsIgnoreCase(scheme);
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private String downloadApkFile(String initialUrl, File outFile, boolean isDebuggable) throws Exception {
+        String currentUrl = initialUrl;
+        for (int redirect = 0; redirect <= MAX_APK_REDIRECTS; redirect++) {
+            if (!isAllowedApkUrl(currentUrl, isDebuggable)) {
+                throw new IOException("Disallowed redirect URL scheme");
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            try {
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(60000);
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                conn.setDoInput(true);
+
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                    String location = conn.getHeaderField("Location");
+                    if (location == null || location.trim().isEmpty()) {
+                        throw new IOException("Redirect missing Location header");
+                    }
+                    currentUrl = new URL(new URL(currentUrl), location.trim()).toString();
+                    continue;
+                }
+                if (code < HttpURLConnection.HTTP_OK || code >= HttpURLConnection.HTTP_MULT_CHOICE) {
+                    throw new IOException("Unexpected HTTP status: " + code);
+                }
+
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                long totalBytes = 0L;
+                byte[] buffer = new byte[16 * 1024];
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream out = new FileOutputStream(outFile, false)) {
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                        digest.update(buffer, 0, read);
+                        totalBytes += read;
+                    }
+                    out.flush();
+                }
+                if (totalBytes <= 0L) {
+                    throw new IOException("Downloaded APK is empty");
+                }
+                return bytesToHex(digest.digest());
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new IOException("Too many redirects while downloading APK");
+    }
+
+    private String bytesToHex(byte[] bytes) {
+        char[] hexChars = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xFF;
+            out[i * 2] = hexChars[v >>> 4];
+            out[i * 2 + 1] = hexChars[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    private void resolveApkResult(
+            PluginCall call,
+            boolean started,
+            boolean needsInstallPermission,
+            String error
+    ) {
+        JSObject ret = new JSObject();
+        ret.put("started", started);
+        if (needsInstallPermission) {
+            ret.put("needsInstallPermission", true);
+        }
+        if (error != null && !error.isEmpty()) {
+            ret.put("error", error);
+        }
         call.resolve(ret);
     }
 
