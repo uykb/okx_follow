@@ -177,7 +177,11 @@ cargo zigbuild --manifest-path backend/Cargo.toml --release --target x86_64-unkn
 适合从到期 VPS 迁移至临时磁盘容器平台，保持 **纯 SQLite 零改写**、**零新增 Rust Crate**：
 
 1. **先验区域连通性**：Koyeb 免费区仅提供 `was`（美东，币安 `fapi` 返 `451`、OKX 全球站返 `403`，不可用）和 `fra`（法兰克福）。正式迁移前务必在 `fra` 节点实测 `https://fapi.binance.com/fapi/v1/time` 与 `https://www.okx.com/api/v5/public/time`；同时注意 Koyeb 为动态出口 IP，若 API Key 绑了单 IP 白名单需提前放宽或改用代理/VPS。
-2. **直接关联 GitHub 仓库自动构建部署**：在 Koyeb 中选择 **GitHub → `uykb/okx_follow` (`main` 分支) → Builder 选择 Dockerfile**，后续推送代码到 `main` 会自动触发重建与滚动部署。[Dockerfile](Dockerfile) 已配置 `CARGO_BUILD_JOBS=2`、`CARGO_INCREMENTAL=0` 与 `NODE_OPTIONS=--max-old-space-size=1024` 降低构建峰值内存，并移除硬编码 `SERVER_PORT` 以便直接兼容 Koyeb 注入的 `PORT` 环境变量。
+2. **直接关联 GitHub 仓库自动构建纯 Rust 后端（Debian Bookworm Slim，无 Node / 无 Alpine）**：在 Koyeb 中选择 **GitHub → `uykb/okx_follow` (`main` 分支) → Builder 选择 Dockerfile**。[Dockerfile](Dockerfile) 采用两阶段 `rust:1-slim-bookworm` + `debian:bookworm-slim` 构建，仅包含无前端的纯 API 服务（支持 `Bearer` Token 与 Cookie 双模鉴权，`ALLOWED_ORIGINS` 默认放行 `https://localhost` 与 `capacitor://localhost`）。
+3. **Android 离线客户端 APK（Capacitor 7）**：
+   - 前端工程已集成 Capacitor Android（[capacitor.config.ts](frontend/capacitor.config.ts)、`frontend/android/`），并通过 [.github/workflows/android-apk.yml](.github/workflows/android-apk.yml) 在 GitHub Actions 云端自动构建 APK（推送 `frontend/**` 或手动 `workflow_dispatch` 即可在 **Actions → Artifacts** 下载安装包）。
+   - 登录页支持通过右上角服务器图标动态填写/切换 Koyeb 或 VPS 后端地址（切换服务器无需重编 APK）。
+   - 默认产出可直接安装的 Debug APK；如需固定签名覆盖升级，在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 后自动产出 Release 签名包。
 3. **配置 Cloudflare R2 环境变量**（免费 10GB / 100 万次 Class A PUT / 零出口费）：
    ```dotenv
    DATABASE_URL=sqlite:////app/data/app.db

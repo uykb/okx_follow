@@ -1,14 +1,8 @@
-# Multi-stage Dockerfile: builds React SPA + Rust Axum single binary with SQLite
-FROM node:22-alpine AS frontend-builder
-WORKDIR /app/frontend
-ENV NODE_OPTIONS="--max-old-space-size=1024"
-COPY frontend/package*.json ./
-RUN npm ci
-COPY frontend/ ./
-RUN npm run build
-
-FROM rust:alpine AS backend-builder
-RUN apk add --no-cache musl-dev gcc
+# Two-stage Dockerfile: pure Rust Axum headless API on Debian Bookworm Slim (no Node, no Alpine)
+FROM rust:1-slim-bookworm AS backend-builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/backend
 ENV CARGO_BUILD_JOBS=2
 ENV CARGO_INCREMENTAL=0
@@ -19,16 +13,16 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
 COPY backend/src ./src
 RUN touch src/main.rs src/lib.rs && cargo build --release && strip target/release/okx-sentinel-backend
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates curl
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=backend-builder /app/backend/target/release/okx-sentinel-backend /app/okx-sentinel-backend
-COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 RUN mkdir -p /app/data
 
 ENV SERVER_HOST=0.0.0.0
 ENV DATABASE_URL=sqlite:////app/data/app.db
-ENV STATIC_DIR=/app/frontend/dist
 
 EXPOSE 8000
 STOPSIGNAL SIGTERM

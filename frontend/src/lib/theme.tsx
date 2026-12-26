@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
+import { syncNativeStatusBar } from "@/lib/native";
 
 export type ThemeMode = "light" | "dark";
 
@@ -31,6 +32,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     if (meta) {
       meta.setAttribute("content", theme === "dark" ? "#0b0e11" : "#f7f8fa");
     }
+    void syncNativeStatusBar(theme);
     try {
       localStorage.setItem("okx_theme", theme);
     } catch {

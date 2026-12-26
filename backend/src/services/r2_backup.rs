@@ -344,7 +344,7 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 
     let traders = sqlx::query(
         r#"
-        SELECT id, exchange, unique_code, nick_name, is_active, poll_interval, consecutive_errors, is_deleted
+        SELECT id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted
         FROM monitored_traders
         ORDER BY id ASC
         "#,
@@ -354,14 +354,13 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     hasher.update(b"T:");
     for r in traders {
         let line = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}|{}|{}\n",
             r.try_get::<i64, _>("id").unwrap_or(0),
             r.try_get::<String, _>("exchange").unwrap_or_default(),
             r.try_get::<String, _>("unique_code").unwrap_or_default(),
             r.try_get::<String, _>("nick_name").unwrap_or_default(),
             r.try_get::<bool, _>("is_active").unwrap_or(false),
             r.try_get::<i64, _>("poll_interval").unwrap_or(0),
-            r.try_get::<i64, _>("consecutive_errors").unwrap_or(0),
             r.try_get::<bool, _>("is_deleted").unwrap_or(false),
         );
         hasher.update(line.as_bytes());

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronsRight } from "lucide-react";
+import { triggerHapticImpact } from "@/lib/native";
 
 interface SlideToConfirmProps {
   label: string;
@@ -84,6 +85,7 @@ export function SlideToConfirm({
     setDragging(false);
     setConfirmed(true);
     setDragX(travel);
+    void triggerHapticImpact("heavy");
     onConfirm();
   };
 

@@ -13,7 +13,7 @@ import {
   init,
   registerOverlay,
 } from "klinecharts";
-import { api } from "@/lib/api";
+import { api, openAuthorizedSseStream } from "@/lib/api";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
@@ -417,45 +417,96 @@ export function MartinPage() {
     }
   }, [klines]);
 
-  // Real-time Binance kline SSE stream -> incremental chart.updateData()
+  // Real-time Binance kline SSE stream (fetch streaming with Bearer auth + visibility pause)
   useEffect(() => {
-    setStreamLive(false);
-    const es = new EventSource(
-      `/api/v1/martin/kline-stream?interval=${encodeURIComponent(interval)}`,
-      { withCredentials: true }
-    );
+    let disposed = false;
+    let activeController: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let retryDelayIdx = 0;
+    const retryDelaysMs = [1000, 2000, 5000, 10000];
 
-    es.onopen = () => {
-      setStreamLive(true);
+    const clearTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
     };
 
-    es.addEventListener("kline", (ev: MessageEvent) => {
-      try {
-        const d = JSON.parse(ev.data);
-        if (typeof d.timestamp === "number" && typeof d.close === "number") {
-          setStreamLive(true);
-          setLivePrice(d.close);
-          chartRef.current?.updateData({
-            timestamp: d.timestamp,
-            open: d.open,
-            high: d.high,
-            low: d.low,
-            close: d.close,
-            volume: d.volume ?? 0,
-          });
-        }
-      } catch {
-        // ignore malformed tick
+    const disconnect = () => {
+      clearTimer();
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
       }
-    });
-
-    es.onerror = () => {
       setStreamLive(false);
     };
+
+    const connect = () => {
+      if (disposed || document.hidden) return;
+      disconnect();
+      const controller = new AbortController();
+      activeController = controller;
+
+      void openAuthorizedSseStream(
+        `/api/v1/martin/kline-stream?interval=${encodeURIComponent(interval)}`,
+        {
+          signal: controller.signal,
+          onOpen: () => {
+            if (!disposed) {
+              retryDelayIdx = 0;
+              setStreamLive(true);
+            }
+          },
+          onEvent: (event, data) => {
+            if (event !== "kline") return;
+            try {
+              const d = JSON.parse(data);
+              if (typeof d.timestamp === "number" && typeof d.close === "number") {
+                setStreamLive(true);
+                setLivePrice(d.close);
+                chartRef.current?.updateData({
+                  timestamp: d.timestamp,
+                  open: d.open,
+                  high: d.high,
+                  low: d.low,
+                  close: d.close,
+                  volume: d.volume ?? 0,
+                });
+              }
+            } catch {
+              // ignore malformed tick
+            }
+          },
+        }
+      )
+        .catch(() => {
+          // reconnect handled in finally unless aborted/disposed
+        })
+        .finally(() => {
+          if (disposed || controller.signal.aborted) return;
+          setStreamLive(false);
+          const delay = retryDelaysMs[Math.min(retryDelayIdx, retryDelaysMs.length - 1)];
+          retryDelayIdx += 1;
+          reconnectTimer = window.setTimeout(connect, delay);
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        disconnect();
+      } else {
+        retryDelayIdx = 0;
+        connect();
+      }
+    };
+
+    connect();
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
-      es.close();
-      setStreamLive(false);
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      disconnect();
     };
   }, [interval]);
 

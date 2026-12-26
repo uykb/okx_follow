@@ -169,8 +169,26 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let cleaned = token.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    extract_bearer_token(headers).or_else(|| extract_cookie(headers, AUTH_COOKIE_NAME))
+}
+
 async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<AuthSession> {
-    let raw_token = extract_cookie(headers, AUTH_COOKIE_NAME)?;
+    let raw_token = extract_session_token(headers)?;
     if raw_token.is_empty() {
         return None;
     }
@@ -336,7 +354,13 @@ async fn login(
         Json(json!({
             "code": 0,
             "msg": "认证成功",
-            "data": { "authenticated": true, "username": username, "role": role }
+            "data": {
+                "authenticated": true,
+                "username": username,
+                "role": role,
+                "token": raw_token,
+                "expires_at": expires_at.to_rfc3339(),
+            }
         })),
     )
         .into_response();
@@ -349,7 +373,7 @@ async fn login(
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let ip = extract_client_ip(&headers);
-    if let Some(raw_token) = extract_cookie(&headers, AUTH_COOKIE_NAME) {
+    if let Some(raw_token) = extract_session_token(&headers) {
         let token_hash = hash_session_token(&raw_token);
         if let Some(session) = lookup_valid_session(&state.pool, &headers).await {
             record_audit_log(
@@ -372,7 +396,13 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
             .await;
     }
 
-    let cookie = format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure_attr = if state.settings.cookie_secure {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie =
+        format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age=0");
     let mut resp = (
         StatusCode::OK,
         Json(ResponseEnvelope::ok(json!({ "authenticated": false }))),

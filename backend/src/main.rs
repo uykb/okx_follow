@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::Path};
+use std::net::SocketAddr;
 
 use okx_sentinel_backend::{
     api::build_router,
@@ -11,7 +11,6 @@ use okx_sentinel_backend::{
     AppState,
 };
 use tokio_util::sync::CancellationToken;
-use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 async fn shutdown_signal() {
@@ -175,14 +174,7 @@ async fn main() {
         });
     }
 
-    let mut app = build_router(state.clone());
-
-    let index_html = Path::new(&settings.static_dir).join("index.html");
-    if index_html.exists() {
-        tracing::info!(dir = %settings.static_dir, "Serving React SPA static assets");
-        let spa = ServeDir::new(&settings.static_dir).not_found_service(ServeFile::new(index_html));
-        app = app.fallback_service(spa);
-    }
+    let app = build_router(state.clone());
 
     let addr: SocketAddr = format!("{}:{}", settings.server_host, settings.server_port)
         .parse()

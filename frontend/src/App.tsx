@@ -1,7 +1,18 @@
-import { lazy, Suspense } from "react";
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { lazy, Suspense, useEffect } from "react";
+import {
+  BrowserRouter,
+  HashRouter,
+  Navigate,
+  Outlet,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router-dom";
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
+import { App as CapApp } from "@capacitor/app";
 import { api } from "@/lib/api";
+import { isNativeApp } from "@/lib/native";
 import { ThemeProvider } from "@/lib/theme";
 import { NavBar } from "@/components/NavBar";
 import { SignalsShell } from "@/components/SignalsShell";
@@ -52,11 +63,58 @@ function AuthGuard() {
   return <Outlet />;
 }
 
+function NativeLifecycleBridge() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      queryClient.clear();
+      if (location.pathname !== "/login") {
+        navigate("/login", { replace: true });
+      }
+    };
+    window.addEventListener("okx:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("okx:unauthorized", onUnauthorized);
+  }, [location.pathname, navigate, queryClient]);
+
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    let disposed = false;
+
+    const backSub = CapApp.addListener("backButton", () => {
+      if (location.pathname === "/" || location.pathname === "/login") {
+        void CapApp.exitApp();
+      } else {
+        navigate(-1);
+      }
+    });
+
+    const stateSub = CapApp.addListener("appStateChange", ({ isActive }) => {
+      if (isActive && !disposed) {
+        void queryClient.invalidateQueries();
+      }
+    });
+
+    return () => {
+      disposed = true;
+      void backSub.then((h) => h.remove());
+      void stateSub.then((h) => h.remove());
+    };
+  }, [location.pathname, navigate, queryClient]);
+
+  return null;
+}
+
 export default function App() {
+  const Router = isNativeApp() ? HashRouter : BrowserRouter;
+
   return (
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
+        <Router>
+          <NativeLifecycleBridge />
           <div className="min-h-screen bg-background text-gray-900 dark:text-gray-100 transition-colors">
             <DynamicIsland />
             <NavBar />
@@ -91,7 +149,7 @@ export default function App() {
               </Routes>
             </main>
           </div>
-        </BrowserRouter>
+        </Router>
       </QueryClientProvider>
     </ThemeProvider>
   );

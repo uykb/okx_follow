@@ -3607,3 +3607,114 @@ async fn test_r2_backup_roundtrip_fingerprint_and_fail_closed() {
     restored_pool.close().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn test_bearer_token_auth_logout_and_capacitor_cors() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.app_env = "production".to_string();
+    settings.allowed_origins = Vec::new();
+    settings.admin_password = "test-admin-password".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let state = AppState::build(pool, settings);
+    let app = build_router(state);
+
+    // 1. Root endpoint exposes headless API status
+    let root_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    let root_bytes = root_resp.into_body().collect().await.unwrap().to_bytes();
+    let root_json: Value = serde_json::from_slice(&root_bytes).unwrap();
+    assert_eq!(root_json["api_version"], "1");
+
+    // 2. Production CORS allows Capacitor WebView origin by default
+    let preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/traders")
+                .header(header::ORIGIN, "https://localhost")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("https://localhost")
+    );
+
+    // 3. Login returns raw Bearer token + expires_at
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_json: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty());
+    assert!(login_json["data"]["expires_at"].as_str().is_some());
+
+    // 4. Protected route works with Authorization: Bearer only (no Cookie)
+    let traders_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traders_resp.status(), StatusCode::OK);
+
+    // 5. Logout via Bearer revokes session immediately
+    let logout_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+
+    let after_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
