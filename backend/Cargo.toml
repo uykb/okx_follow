@@ -2,7 +2,7 @@
 name = "okx-sentinel-backend"
 version = "0.2.0"
 edition = "2021"
-description = "High-performance OKX CopyTrading Monitor, Telegram Notifier, and Binance Copy-Trading Engine in Rust/Axum"
+description = "High-performance OKX CopyTrading Monitor, In-App Alert Hub, and Binance Copy-Trading Engine in Rust/Axum"
 
 [dependencies]
 axum = { version = "0.7", features = ["macros"] }

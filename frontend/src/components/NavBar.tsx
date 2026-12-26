@@ -274,14 +274,14 @@ export function NavBar() {
 
             <button
               onClick={handleToggleTheme}
-              className="hidden md:flex p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors items-center justify-center"
+              className="flex p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors items-center justify-center"
               title={theme === "dark" ? "切换为浅色风格" : "切换为深色风格"}
               aria-label="切换主题风格"
             >
               {theme === "dark" ? (
-                <Sun className="w-3.5 h-3.5 text-amber-400" />
+                <Sun className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
               ) : (
-                <Moon className="w-3.5 h-3.5" />
+                <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               )}
             </button>
 

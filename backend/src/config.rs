@@ -20,9 +20,6 @@ pub struct Settings {
     pub okx_ws_url: String,
     pub okx_ws_auto_subscribe: bool,
 
-    pub telegram_bot_token: String,
-    pub telegram_chat_id: String,
-
     pub binance_api_key: String,
     pub binance_secret_key: String,
     pub binance_futures_base_url: String,
@@ -131,8 +128,6 @@ impl Settings {
             okx_passphrase: env_str("OKX_PASSPHRASE", ""),
             okx_ws_url: env_str("OKX_WS_URL", "wss://ws.okx.com:8443/ws/v5/public"),
             okx_ws_auto_subscribe: env_bool("OKX_WS_AUTO_SUBSCRIBE", true),
-            telegram_bot_token: env_str("TELEGRAM_BOT_TOKEN", ""),
-            telegram_chat_id: env_str("TELEGRAM_CHAT_ID", ""),
             binance_api_key: env_str("BINANCE_API_KEY", ""),
             binance_secret_key: env_str("BINANCE_SECRET_KEY", ""),
             binance_futures_base_url: env_str(

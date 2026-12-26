@@ -40,7 +40,6 @@ async fn health_check(State(state): State<AppState>) -> Json<Value> {
     let release = system::load_effective_app_release(&state.pool, &state.settings).await;
     let server_version = env!("CARGO_PKG_VERSION");
     let capabilities = json!({
-        "telegram_configured": state.notifier.is_configured(),
         "r2_enabled": state.settings.r2_enabled(),
         "copytrade_enabled": state.settings.binance_copy_trade_enabled,
     });

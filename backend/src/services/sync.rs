@@ -416,7 +416,7 @@ impl SyncService {
             return vec![];
         }
 
-        // 3. Dispatch copy-trading + Telegram outside DB transaction
+        // 3. Dispatch copy-trading + in-app alert outside DB transaction
         for ev in &dedup_fallback_closes {
             self.copytrade
                 .process_event(ev, &trader.unique_code, &trader_name)

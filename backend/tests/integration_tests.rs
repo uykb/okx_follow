@@ -31,7 +31,7 @@ use okx_sentinel_backend::{
         locks::SymbolLockRegistry,
         martin::{MartinStrategyService, GRID_PCTS, MARTIN_SYMBOL, SAFETY_ORDER_ALLOCATIONS},
         metrics::MetricsRegistry,
-        notifier::{escape_markdown_v2, format_gmt8, MessageFormatter, NotifierBackend, TelegramNotifier},
+        notifier::{format_gmt8, AppNotifier, NotifierBackend},
         outbox::OutboxWorker,
         pending::PendingOrderService,
         risk::{RiskEngine, RiskVerdict},
@@ -591,8 +591,6 @@ fn test_settings(db_path: &str) -> Settings {
     s.binance_avg_px_drift_warn_pct = 0.01;
     s.binance_symbol_leverage_caps = parse_symbol_caps("ANTUSDT:20,SOXLUSDT:20");
     s.admin_password = "test_password".to_string();
-    s.telegram_bot_token = String::new();
-    s.telegram_chat_id = String::new();
     s.binance_api_key = String::new();
     s.binance_secret_key = String::new();
     s.okx_api_key = String::new();
@@ -656,30 +654,6 @@ fn test_calculate_order_quantity_exact_ceil_padding() {
     );
     assert_eq!(qty, Decimal::from_str("0.500").unwrap());
     assert!(qty * Decimal::from(10) >= Decimal::from(5));
-}
-
-#[test]
-fn test_markdown_escaping_and_formatter() {
-    let raw = "BTC-USDT-SWAP [10x] +12.5%!";
-    let escaped = escape_markdown_v2(raw);
-    assert!(escaped.contains("\\-"));
-    assert!(escaped.contains("\\["));
-    assert!(escaped.contains("\\+"));
-    assert!(escaped.contains("\\."));
-    assert!(escaped.contains("\\!"));
-
-    let ev = make_event(
-        "OPEN",
-        "BTC-USDT-SWAP",
-        "long",
-        Decimal::from(69000),
-        "SUB_1",
-        Some(Decimal::from(10)),
-        None,
-    );
-    let md = MessageFormatter::format_event_markdown(&ev, "TestTrader", "okx");
-    assert!(md.contains("新开多单"));
-    assert!(md.contains("BTC\\-USDT 永续"));
 }
 
 #[test]
@@ -1242,7 +1216,7 @@ async fn test_copytrade_favorable_unfavorable_split_and_pending_lifecycle() {
     assert_eq!(pos_after_partial.binance_qty, Decimal::from_str("0.017").unwrap());
     assert_eq!(pos_after_partial.pending_status.as_deref(), Some("PARTIAL"));
 
-    // 4. Simulate complete fill (0.013) -> poll_once completes position & notifies Telegram
+    // 4. Simulate complete fill (0.013) -> poll_once completes position & publishes alert
     {
         let mut states = binance.order_states.lock().await;
         let st = states.get_mut(&oid).unwrap().as_object_mut().unwrap();
@@ -2752,10 +2726,7 @@ async fn test_notifier_gmt8_format_and_alert_cooldown() {
         .with_timezone(&Utc);
     assert_eq!(format_gmt8(dt), "01-02 00:30:05");
 
-    let mut settings = Settings::from_env();
-    settings.telegram_bot_token = "".to_string();
-    settings.telegram_chat_id = "".to_string();
-    let notifier = TelegramNotifier::new(&settings);
+    let notifier = AppNotifier::new();
 
     assert!(notifier.send_alert_with_cooldown("ws_disconnect", 300, "alert 1").await);
     assert!(!notifier.send_alert_with_cooldown("ws_disconnect", 300, "alert 2 suppressed").await);
@@ -3741,14 +3712,11 @@ async fn test_app_notifications_persistence_and_endpoints() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
-    settings.telegram_bot_token.clear();
-    settings.telegram_chat_id.clear();
     settings.admin_password = "test-admin-password".to_string();
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool, settings);
-    // Publish HTML alert with Telegram completely unconfigured
     let sent = state
         .notifier
         .send_html_message("🚨 <b>【风控熔断告警】</b>\n自动跟单已触发异常保护 &amp; 暂停开仓")
@@ -3841,8 +3809,6 @@ async fn test_p0_health_capabilities_and_cors_headers() {
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
     settings.app_env = "production".to_string();
-    settings.telegram_bot_token = "bot-token".to_string();
-    settings.telegram_chat_id = "12345".to_string();
     settings.binance_copy_trade_enabled = true;
     settings.r2_endpoint.clear();
     let pool = create_pool(&db_path).await.unwrap();
@@ -3864,7 +3830,6 @@ async fn test_p0_health_capabilities_and_cors_headers() {
     let json_val: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json_val["server_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(json_val["data"]["server_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json_val["data"]["capabilities"]["telegram_configured"], true);
     assert_eq!(json_val["data"]["capabilities"]["r2_enabled"], false);
     assert_eq!(json_val["data"]["capabilities"]["copytrade_enabled"], true);
 
@@ -4785,7 +4750,6 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
     let def_json: Value =
         serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(def_json["data"]["alerts"]["min_severity"], "info");
-    assert_eq!(def_json["data"]["alerts"]["telegram_enabled"], true);
     assert_eq!(def_json["data"]["polling"]["default_poll_interval"], 3);
 
     // Viewer RBAC
@@ -4830,7 +4794,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
     }
 
-    // Valid update applies immediately to TelegramNotifier & /health
+    // Valid update applies immediately to AppNotifier & /health
     let upd_resp = app
         .clone()
         .oneshot(
@@ -4847,8 +4811,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
                             "quiet_hours_enabled": false,
                             "quiet_start_hour": 22,
                             "quiet_end_hour": 6,
-                            "quiet_allow_critical": true,
-                            "telegram_enabled": false
+                            "quiet_allow_critical": true
                         },
                         "app_release": {
                             "min_app_version": "0.2.5",
@@ -4894,7 +4857,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
     assert_eq!(suppressed_sev.id, 0);
     assert!(!state.notifier.send_html_message("普通系统消息").await);
 
-    // Allowed: warning & not muted; telegram_enabled=false still delivers in-app & returns true
+    // Allowed: warning & not muted delivers in-app & returns true
     assert!(state.notifier.send_html_message("⚠️ 暂停警告").await);
 
     // Test alert BYPASSES mute and min_severity!
@@ -4922,14 +4885,14 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     assert_eq!(notif_cnt, 2);
 
-    // Cooldowns & alert_prefs survive reload on a fresh TelegramNotifier instance
+    // Cooldowns & alert_prefs survive reload on a fresh AppNotifier instance
     assert!(
         state
             .notifier
             .send_alert_with_cooldown("persist_key", 300, "🚨 严重异常")
             .await
     );
-    let reloaded = TelegramNotifier::with_pool(&settings, pool.clone());
+    let reloaded = AppNotifier::with_pool(pool.clone());
     reloaded.load_persisted_state().await;
     assert_eq!(reloaded.get_alert_prefs().await.min_severity, "warning");
     assert!(!reloaded.allow_alert_key("persist_key", 300));

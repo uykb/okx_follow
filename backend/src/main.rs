@@ -5,7 +5,7 @@ use okx_sentinel_backend::{
     config::Settings,
     db::{create_pool, force_fail_closed_pause, normalize_sqlite_path},
     services::{
-        notifier::{NotifierBackend, TelegramNotifier},
+        notifier::{AppNotifier, NotifierBackend},
         r2_backup::{restore_if_missing, RestoreOutcome},
     },
     AppState,
@@ -70,7 +70,7 @@ async fn main() {
     let db_path = normalize_sqlite_path(&settings.database_url);
     let mut restored_on_boot = false;
     let mut force_safe_pause_on_boot = false;
-    let boot_notifier = TelegramNotifier::new(&settings);
+    let boot_notifier = AppNotifier::new();
 
     match restore_if_missing(&settings, &db_path).await {
         RestoreOutcome::Restored { bytes, sha256 } => {

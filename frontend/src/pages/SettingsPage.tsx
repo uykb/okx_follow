@@ -6,6 +6,7 @@ import {
   BatteryWarning,
   Bell,
   CheckCircle2,
+  ChevronDown,
   CloudUpload,
   Database,
   Download,
@@ -14,14 +15,11 @@ import {
   Fingerprint,
   Info,
   LogOut,
-  Moon,
   RefreshCw,
-  Send,
   Server,
   Shield,
   Sliders,
   Smartphone,
-  Sun,
   Trash2,
   Wifi,
   XCircle,
@@ -55,7 +53,6 @@ import {
   stopNativeAlertService,
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
-import { useTheme } from "@/lib/theme";
 import { AlertPreferences } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -103,12 +100,59 @@ function formatBytes(bytes: number | null | undefined): string {
   return `${bytes} B`;
 }
 
+function SettingsSection({
+  icon,
+  title,
+  badge,
+  open,
+  onToggle,
+  children,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  badge?: React.ReactNode;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-2.5 text-left hover:bg-surface-hover/50 active:bg-surface-hover transition-colors"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="text-gray-700 dark:text-gray-300 shrink-0">{icon}</span>
+          <h2 className="text-sm font-bold text-gray-900 dark:text-white truncate">{title}</h2>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {badge}
+          <ChevronDown
+            className={`w-4 h-4 text-gray-400 transition-transform duration-200 ${
+              open ? "rotate-180" : ""
+            }`}
+          />
+        </div>
+      </button>
+      {open && (
+        <div className="px-4 pb-4 pt-3.5 border-t border-surface-border space-y-3.5">
+          {children}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function SettingsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { theme, toggleTheme } = useTheme();
   const native = isNativeApp();
   const appActive = useAppActive();
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  const toggleSection = (key: string) =>
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
 
   // Server URL editor & latency test
   const [serverUrl, setServerUrl] = useState(() => getStoredApiBase());
@@ -153,7 +197,6 @@ export function SettingsPage() {
     quiet_start_hour: 23,
     quiet_end_hour: 7,
     quiet_allow_critical: true,
-    telegram_enabled: true,
   });
 
   const loadNativeState = useCallback(async () => {
@@ -173,8 +216,10 @@ export function SettingsPage() {
   }, [native]);
 
   useEffect(() => {
-    void loadNativeState();
-  }, [loadNativeState]);
+    if (appActive) {
+      void loadNativeState();
+    }
+  }, [appActive, loadNativeState]);
 
   const { data: health } = useQuery({
     queryKey: ["health"],
@@ -228,7 +273,6 @@ export function SettingsPage() {
       quiet_start_hour: Number(runtimeSettings.alerts.quiet_start_hour ?? 23),
       quiet_end_hour: Number(runtimeSettings.alerts.quiet_end_hour ?? 7),
       quiet_allow_critical: runtimeSettings.alerts.quiet_allow_critical !== false,
-      telegram_enabled: runtimeSettings.alerts.telegram_enabled !== false,
     });
   }, [runtimeSettings]);
 
@@ -296,16 +340,6 @@ export function SettingsPage() {
     },
     onError: (err: Error) => {
       emitIsland({ message: `本机提醒测试失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const testTgMutation = useMutation({
-    mutationFn: api.testTelegram,
-    onSuccess: (res) => {
-      emitIsland({ message: res.message || "已发送 Telegram 测试消息", tone: "success" });
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `TG 测试失败: ${err.message}`, tone: "error", durationMs: 3200 });
     },
   });
 
@@ -424,11 +458,16 @@ export function SettingsPage() {
     });
   };
 
-  const handleOpenBatterySettings = async () => {
-    const res = await openBatterySettings();
+  const handleOpenBatterySettings = async (mode: "request" | "app_details" = "request") => {
+    const res = await openBatterySettings(mode);
     if (!res.ok) {
       emitIsland({ message: "无法打开系统电池设置", tone: "warning" });
+      return;
     }
+    if (res.ignoringBatteryOptimizations) {
+      emitIsland({ message: "已处于电池优化白名单", tone: "success" });
+    }
+    void loadNativeState();
   };
 
   const handleSaveRiskLimits = (e: React.FormEvent) => {
@@ -563,19 +602,24 @@ export function SettingsPage() {
       </div>
 
       {/* 1. Server Connection */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Server className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">服务器连接</h2>
-          </div>
-          {health?.status && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[11px] font-mono font-semibold">
+      <SettingsSection
+        icon={<Server className="w-4 h-4" />}
+        title="服务器连接"
+        open={Boolean(openSections.server)}
+        onToggle={() => toggleSection("server")}
+        badge={
+          health?.status ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-mono font-semibold">
               <Wifi className="w-3 h-3" />
               <span>在线</span>
             </span>
-          )}
-        </div>
+          ) : (
+            <span className="text-[10px] font-mono text-gray-400">
+              {serverUrl ? "待连接" : "未配置"}
+            </span>
+          )
+        }
+      >
 
         <div className="space-y-2">
           <label className="block text-xs text-gray-500 dark:text-gray-400">
@@ -640,7 +684,6 @@ export function SettingsPage() {
         {capabilities && (
           <div className="pt-2 border-t border-surface-border flex flex-wrap gap-2 text-[11px]">
             {[
-              { label: "Telegram 推送", ok: capabilities.telegram_configured },
               { label: "R2 备份", ok: capabilities.r2_enabled },
               { label: "自动跟单", ok: capabilities.copytrade_enabled },
             ].map((cap) => (
@@ -657,15 +700,40 @@ export function SettingsPage() {
             ))}
           </div>
         )}
-      </section>
+      </SettingsSection>
 
       {/* 2. Native Alert Service & Test Actions */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
+      <SettingsSection
+        icon={<Bell className="w-4 h-4" />}
+        title="本机提醒服务"
+        open={Boolean(openSections.alertService)}
+        onToggle={() => toggleSection("alertService")}
+        badge={
+          native ? (
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                alertStatus?.running
+                  ? alertStatus.ignoringBatteryOptimizations
+                    ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
+                    : "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
+                  : "bg-surface-subtle text-gray-500 dark:text-gray-400"
+              }`}
+            >
+              {alertStatus?.running
+                ? alertStatus.ignoringBatteryOptimizations
+                  ? "运行中"
+                  : "待加白名单"
+                : "已停止"}
+            </span>
+          ) : (
+            <span className="text-[10px] text-gray-400">仅 App</span>
+          )
+        }
+      >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Bell className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">本机提醒服务</h2>
-          </div>
+          <span className="text-xs font-semibold text-gray-700 dark:text-gray-200">
+            后台实时提醒守护
+          </span>
           {native ? (
             <MachinedToggle
               size="sm"
@@ -717,9 +785,9 @@ export function SettingsPage() {
                 {alertStatus.lastHttpCode || "-"}
               </span>
             </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5 col-span-2 sm:col-span-2">
-              <span className="text-[11px] text-gray-400 block">电池优化白名单</span>
-              <div className="flex items-center justify-between gap-2 mt-0.5">
+            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5 col-span-2 sm:col-span-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-gray-400">电池优化白名单</span>
                 <span
                   className={`font-semibold ${
                     alertStatus.ignoringBatteryOptimizations
@@ -729,15 +797,29 @@ export function SettingsPage() {
                 >
                   {alertStatus.ignoringBatteryOptimizations ? "已加入白名单" : "未忽略电池优化"}
                 </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {!alertStatus.ignoringBatteryOptimizations && (
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenBatterySettings("request")}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-black text-white dark:bg-white dark:text-black text-[11px] font-semibold"
+                  >
+                    <BatteryWarning className="w-3 h-3" />
+                    <span>一键加入白名单</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void handleOpenBatterySettings()}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-gray-700 dark:text-gray-200 underline underline-offset-2"
+                  onClick={() => void handleOpenBatterySettings("app_details")}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-gray-700 dark:text-gray-200 text-[11px] font-semibold"
                 >
-                  <BatteryWarning className="w-3 h-3" />
-                  <span>设置</span>
+                  <span>应用详情</span>
                 </button>
               </div>
+              <p className="text-[10px] leading-relaxed text-gray-400">
+                点击“一键加入白名单”在弹窗点允许；如机型未弹窗，点“应用详情”→ 耗电管理/省电策略 → 设为无限制。
+              </p>
             </div>
           </div>
         )}
@@ -753,35 +835,26 @@ export function SettingsPage() {
             type="button"
             disabled={testAppAlertMutation.isPending}
             onClick={() => testAppAlertMutation.mutate()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
           >
             <Bell className={`w-3.5 h-3.5 ${testAppAlertMutation.isPending ? "animate-pulse" : ""}`} />
             <span>{testAppAlertMutation.isPending ? "发送中..." : "测试本机提醒"}</span>
           </button>
-
-          <button
-            type="button"
-            disabled={testTgMutation.isPending}
-            onClick={() => testTgMutation.mutate()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
-          >
-            <Send className={`w-3.5 h-3.5 ${testTgMutation.isPending ? "animate-pulse" : ""}`} />
-            <span>{testTgMutation.isPending ? "发送中..." : "测试 TG"}</span>
-          </button>
         </div>
-      </section>
+      </SettingsSection>
 
       {/* 2.5 Risk Thresholds */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">风控阈值参数</h2>
-          </div>
-          <span className="text-[11px] font-mono text-gray-400">
-            连续失败 {riskData?.consecutive_failures ?? 0}/{riskData?.max_consecutive_failures ?? "-"}
+      <SettingsSection
+        icon={<Sliders className="w-4 h-4" />}
+        title="风控阈值参数"
+        open={Boolean(openSections.risk)}
+        onToggle={() => toggleSection("risk")}
+        badge={
+          <span className="text-[10px] font-mono text-gray-400">
+            连败 {riskData?.consecutive_failures ?? 0}/{riskData?.max_consecutive_failures ?? "-"}
           </span>
-        </div>
+        }
+      >
 
         <form onSubmit={handleSaveRiskLimits} className="space-y-3 text-xs">
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -870,25 +943,26 @@ export function SettingsPage() {
             </button>
           </div>
         </form>
-      </section>
+      </SettingsSection>
 
       {/* 2.6 Alert Rules & Quiet Hours */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Bell className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">提醒规则与免打扰</h2>
-          </div>
-          <MachinedToggle
-            size="sm"
-            checked={alertPrefsForm.telegram_enabled}
-            onChange={() =>
-              setAlertPrefsForm((p) => ({ ...p, telegram_enabled: !p.telegram_enabled }))
-            }
-            ariaLabel="切换 Telegram 推送总开关"
-            title={alertPrefsForm.telegram_enabled ? "Telegram 推送开启" : "Telegram 推送已关闭"}
-          />
-        </div>
+      <SettingsSection
+        icon={<Bell className="w-4 h-4" />}
+        title="提醒规则与免打扰"
+        open={Boolean(openSections.alertRules)}
+        onToggle={() => toggleSection("alertRules")}
+        badge={
+          <span className="text-[10px] font-semibold text-gray-400">
+            {alertPrefsForm.quiet_hours_enabled
+              ? "免打扰已开"
+              : alertPrefsForm.min_severity === "critical"
+              ? "仅紧急"
+              : alertPrefsForm.min_severity === "warning"
+              ? "仅告警+"
+              : "全部提示"}
+          </span>
+        }
+      >
 
         <div className="space-y-3 text-xs">
           <div className="space-y-1.5">
@@ -1018,10 +1092,7 @@ export function SettingsPage() {
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-gray-400">
-              Telegram 总开关：{alertPrefsForm.telegram_enabled ? "开启" : "已关闭"}
-            </span>
+          <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               disabled={updateSettingsMutation.isPending}
@@ -1032,15 +1103,24 @@ export function SettingsPage() {
             </button>
           </div>
         </div>
-      </section>
+      </SettingsSection>
 
       {/* 2.7 System Diagnostics & R2 Backup */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
+      <SettingsSection
+        icon={<Database className="w-4 h-4" />}
+        title="系统诊断与 R2 备份"
+        open={Boolean(openSections.diagnostics)}
+        onToggle={() => toggleSection("diagnostics")}
+        badge={
+          <span className="text-[10px] font-mono text-gray-400">
+            {diagnostics?.r2_backup?.enabled
+              ? `R2 · ${diagnostics.r2_backup.sync_count}`
+              : "R2 未启"}
+          </span>
+        }
+      >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Database className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">系统诊断与 R2 备份</h2>
-          </div>
+          <span className="text-xs text-gray-500 dark:text-gray-400">服务运行状态与存储快照</span>
           <button
             type="button"
             disabled={fetchingDiagnostics}
@@ -1148,14 +1228,24 @@ export function SettingsPage() {
             </button>
           )}
         </div>
-      </section>
+      </SettingsSection>
 
       {/* 3. Security & Privacy */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
-        <div className="flex items-center gap-2">
-          <Shield className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-          <h2 className="text-sm font-bold text-gray-900 dark:text-white">安全与隐私</h2>
-        </div>
+      <SettingsSection
+        icon={<Shield className="w-4 h-4" />}
+        title="安全与隐私"
+        open={Boolean(openSections.security)}
+        onToggle={() => toggleSection("security")}
+        badge={
+          <span className="text-[10px] font-semibold text-gray-400">
+            {securityPrefs.biometricEnabled || securityPrefs.privacyScreenEnabled
+              ? "已保护"
+              : native
+              ? "未开启"
+              : "仅 App"}
+          </span>
+        }
+      >
 
         <div className="divide-y divide-surface-border">
           <div className="py-2.5 flex items-center justify-between gap-3">
@@ -1206,18 +1296,20 @@ export function SettingsPage() {
             />
           </div>
         </div>
-      </section>
+      </SettingsSection>
 
       {/* 4. Logged-in Devices */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Smartphone className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">
-              已登录设备 ({sessions.length})
-            </h2>
-          </div>
-          {otherSessionsCount > 0 && (
+      <SettingsSection
+        icon={<Smartphone className="w-4 h-4" />}
+        title="已登录设备"
+        open={Boolean(openSections.sessions)}
+        onToggle={() => toggleSection("sessions")}
+        badge={
+          <span className="text-[10px] font-mono text-gray-400">{sessions.length} 台</span>
+        }
+      >
+        {otherSessionsCount > 0 && (
+          <div className="flex justify-end">
             <button
               type="button"
               onClick={() => setConfirmLogoutOthers(true)}
@@ -1225,8 +1317,8 @@ export function SettingsPage() {
             >
               下线其他设备
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {loadingSessions ? (
           <div className="text-xs text-gray-400 py-3">加载设备列表中...</div>
@@ -1273,41 +1365,19 @@ export function SettingsPage() {
             ))}
           </div>
         )}
-      </section>
+      </SettingsSection>
 
-      {/* 5. Appearance & Version Info */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
-        <div className="flex items-center gap-2">
-          <Info className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-          <h2 className="text-sm font-bold text-gray-900 dark:text-white">外观与版本</h2>
-        </div>
-
-        <div className="flex items-center justify-between py-2 border-b border-surface-border">
-          <div className="flex items-center gap-2 text-xs font-semibold text-gray-900 dark:text-white">
-            {theme === "dark" ? (
-              <Moon className="w-4 h-4 text-indigo-400" />
-            ) : (
-              <Sun className="w-4 h-4 text-amber-500" />
-            )}
-            <span>{theme === "dark" ? "深色主题" : "浅色主题"}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              toggleTheme();
-              emitIsland({
-                message: theme === "dark" ? "已切换浅色主题" : "已切换深色主题",
-                tone: "info",
-                durationMs: 1500,
-              });
-            }}
-            className="px-3 py-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 transition-colors"
-          >
-            切换为{theme === "dark" ? "浅色" : "深色"}
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2.5 text-xs pt-1">
+      {/* 5. Version Info */}
+      <SettingsSection
+        icon={<Info className="w-4 h-4" />}
+        title="版本"
+        open={Boolean(openSections.version)}
+        onToggle={() => toggleSection("version")}
+        badge={
+          <span className="text-[10px] font-mono text-gray-400">v{localVersion}</span>
+        }
+      >
+        <div className="grid grid-cols-2 gap-2.5 text-xs">
           <div>
             <span className="text-[11px] text-gray-400 block">客户端版本</span>
             <span className="font-mono font-semibold text-gray-900 dark:text-white">
@@ -1336,16 +1406,16 @@ export function SettingsPage() {
             </span>
           </div>
         </div>
-      </section>
+      </SettingsSection>
 
       {/* 5.5 App Update Check */}
-      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Download className="w-4 h-4 text-gray-700 dark:text-gray-300" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">应用更新检查</h2>
-          </div>
-          {forceUpdate ? (
+      <SettingsSection
+        icon={<Download className="w-4 h-4" />}
+        title="应用更新检查"
+        open={Boolean(openSections.update)}
+        onToggle={() => toggleSection("update")}
+        badge={
+          forceUpdate ? (
             <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold">
               需要更新
             </span>
@@ -1357,8 +1427,9 @@ export function SettingsPage() {
             <span className="px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-bold">
               已是最新
             </span>
-          )}
-        </div>
+          )
+        }
+      >
 
         <div className="grid grid-cols-3 gap-2 text-xs font-mono">
           <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
@@ -1390,7 +1461,7 @@ export function SettingsPage() {
             <span>{updatingApk ? "正在启动下载..." : "前往 Release / 下载更新"}</span>
           </button>
         )}
-      </section>
+      </SettingsSection>
 
       {/* 6. Logout */}
       <button

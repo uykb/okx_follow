@@ -444,12 +444,16 @@ public class AlertBridgePlugin extends Plugin {
 
     @PluginMethod
     public void openBatterySettings(PluginCall call) {
+        String mode = call.getString("mode", "request");
         Context ctx = getContext();
         Activity activity = getActivity();
         Context launcher = activity != null ? activity : ctx;
         boolean launched = false;
+        boolean usedDirectDialog = false;
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+        if (!"app_details".equals(mode)
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && !isIgnoringBatteryOptimizations()
                 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
                 == PackageManager.PERMISSION_GRANTED) {
             try {
@@ -460,19 +464,9 @@ public class AlertBridgePlugin extends Plugin {
                 }
                 launcher.startActivity(directIntent);
                 launched = true;
-            } catch (Exception ignored) {
-            }
-        }
-
-        if (!launched) {
-            try {
-                Intent listIntent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                if (activity == null) {
-                    listIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                }
-                launcher.startActivity(listIntent);
-                launched = true;
-            } catch (Exception ignored) {
+                usedDirectDialog = true;
+            } catch (Exception ex) {
+                NativeLogBuffer.log("W", TAG, "Direct battery dialog failed: " + ex.getMessage());
             }
         }
 
@@ -485,12 +479,28 @@ public class AlertBridgePlugin extends Plugin {
                 }
                 launcher.startActivity(appIntent);
                 launched = true;
-            } catch (Exception ignored) {
+            } catch (Exception ex) {
+                NativeLogBuffer.log("W", TAG, "App details intent failed: " + ex.getMessage());
+            }
+        }
+
+        if (!launched) {
+            try {
+                Intent listIntent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                if (activity == null) {
+                    listIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                }
+                launcher.startActivity(listIntent);
+                launched = true;
+            } catch (Exception ex) {
+                NativeLogBuffer.log("W", TAG, "Battery list intent failed: " + ex.getMessage());
             }
         }
 
         JSObject ret = new JSObject();
         ret.put("ok", launched);
+        ret.put("usedDirectDialog", usedDirectDialog);
+        ret.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations());
         call.resolve(ret);
     }
 

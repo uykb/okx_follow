@@ -69,7 +69,13 @@ interface AlertBridgePlugin {
     subtitle?: string;
   }): Promise<BiometricAuthResult>;
   getAppInfo(): Promise<AppInfo>;
-  openBatterySettings(): Promise<{ ok: boolean }>;
+  openBatterySettings(options?: {
+    mode?: "request" | "app_details";
+  }): Promise<{
+    ok: boolean;
+    usedDirectDialog?: boolean;
+    ignoringBatteryOptimizations?: boolean;
+  }>;
   consumePendingRoute(): Promise<{ route: string | null }>;
   getDiagnosticsSummary(): Promise<DiagnosticsSummaryResult>;
   exportDiagnostics(): Promise<ExportDiagnosticsResult>;
@@ -481,10 +487,16 @@ export async function confirmBiometricIfEnabled(
   return authenticateBiometric({ title, subtitle });
 }
 
-export async function openBatterySettings(): Promise<{ ok: boolean }> {
+export async function openBatterySettings(
+  mode: "request" | "app_details" = "request"
+): Promise<{
+  ok: boolean;
+  usedDirectDialog?: boolean;
+  ignoringBatteryOptimizations?: boolean;
+}> {
   if (!isNativeApp()) return { ok: false };
   try {
-    return await AlertBridge.openBatterySettings();
+    return await AlertBridge.openBatterySettings({ mode });
   } catch {
     return { ok: false };
   }

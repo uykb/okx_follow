@@ -18,7 +18,7 @@ use crate::{
     db::row_to_event,
     error::AppError,
     models::{PageResult, PositionEvent, ResponseEnvelope},
-    services::notifier::{AppNotification, TelegramNotifier},
+    services::notifier::{AppNotification, AppNotifier},
     AppState,
 };
 
@@ -134,7 +134,7 @@ async fn list_alerts(
 struct AlertStreamState {
     backlog: VecDeque<AppNotification>,
     rx: tokio::sync::broadcast::Receiver<AppNotification>,
-    notifier: Arc<TelegramNotifier>,
+    notifier: Arc<AppNotifier>,
     last_sent_id: i64,
 }
 
@@ -281,18 +281,9 @@ async fn test_app_alert(
     }))))
 }
 
-async fn test_telegram(State(state): State<AppState>) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    state.notifier.test_connection().await?;
-    Ok(Json(ResponseEnvelope::ok(json!({
-        "status": "ok",
-        "message": "Telegram connection test passed successfully",
-    }))))
-}
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/notifications", get(list_notifications))
-        .route("/notifications/test-tg", post(test_telegram))
         .route("/alerts", get(list_alerts))
         .route("/alerts/stream", get(stream_alerts))
         .route("/alerts/read", post(mark_alerts_read))

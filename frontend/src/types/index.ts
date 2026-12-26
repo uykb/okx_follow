@@ -398,7 +398,6 @@ export interface AlertPreferences {
   quiet_start_hour: number;
   quiet_end_hour: number;
   quiet_allow_critical: boolean;
-  telegram_enabled: boolean;
 }
 
 export interface PollingSettings {
@@ -430,7 +429,6 @@ export interface SystemDiagnostics {
 }
 
 export interface HealthCapabilities {
-  telegram_configured: boolean;
   r2_enabled: boolean;
   copytrade_enabled: boolean;
 }

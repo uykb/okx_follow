@@ -28,7 +28,7 @@ use crate::{
         locks::SymbolLockRegistry,
         martin::MartinStrategyService,
         metrics::MetricsRegistry,
-        notifier::TelegramNotifier,
+        notifier::AppNotifier,
         outbox::OutboxWorker,
         pending::PendingOrderService,
         r2_backup::R2BackupService,
@@ -45,7 +45,7 @@ pub struct AppState {
     pub okx: Arc<OKXExchangeAdapter>,
     pub okx_ws: Arc<OkxWsClient>,
     pub binance: Arc<dyn BinanceApi>,
-    pub notifier: Arc<TelegramNotifier>,
+    pub notifier: Arc<AppNotifier>,
     pub symbol_locks: Arc<SymbolLockRegistry>,
     pub risk: Arc<RiskEngine>,
     pub outbox: Arc<OutboxWorker>,
@@ -69,7 +69,7 @@ impl AppState {
         let okx = Arc::new(OKXExchangeAdapter::new(&settings));
         let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), settings.okx_ws_auto_subscribe);
         let binance: Arc<dyn BinanceApi> = Arc::new(BinanceFuturesClient::new(&settings));
-        let notifier = Arc::new(TelegramNotifier::with_pool(&settings, pool.clone()));
+        let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
         let risk = Arc::new(RiskEngine::new(pool.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
