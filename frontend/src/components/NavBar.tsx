@@ -1,6 +1,7 @@
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import { clearQueryCache } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -27,11 +28,12 @@ export function NavBar() {
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const isLogin = location.pathname === "/login";
+  const appActive = useAppActive();
 
   const { isSuccess } = useQuery({
     queryKey: ["health"],
     queryFn: api.checkHealth,
-    refetchInterval: 5000,
+    refetchInterval: appActive ? 5000 : false,
     retry: false,
   });
 
@@ -54,7 +56,7 @@ export function NavBar() {
   const { data: alertsData } = useQuery({
     queryKey: ["appAlerts"],
     queryFn: () => api.getAppAlerts({ since_id: 0, limit: 50 }),
-    refetchInterval: 10000,
+    refetchInterval: appActive && !isLogin ? 10000 : false,
     staleTime: 5000,
     retry: false,
     enabled: !isLogin,

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -74,11 +75,12 @@ function renderEventBadge(eventType: string, posSide: string) {
 
 export function LogsPage() {
   const [statusFilter, setStatusFilter] = useState<"ALL" | "SENT" | "FAILED">("ALL");
+  const appActive = useAppActive();
 
   const { data: logsData, isLoading } = useQuery({
     queryKey: ["notifications"],
     queryFn: () => api.getNotifications({ page: 1, page_size: 50 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive ? 3000 : false,
   });
 
   const allEvents = logsData?.items || [];

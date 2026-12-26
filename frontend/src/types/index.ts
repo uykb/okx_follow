@@ -206,8 +206,33 @@ export interface RiskStatus {
   circuit_broken_at: string | null;
   max_consecutive_failures: number;
   consecutive_failures: number;
+  max_single_order_usd?: number;
+  max_symbol_notional_usd?: number;
+  max_total_notional_usd?: number;
+  max_daily_loss_usd?: number;
+  max_hard_slippage_pct?: number;
   total_exposure_usd: string;
   today_realized_loss_usd: string;
+}
+
+export interface RiskLimitsUpdatePayload {
+  max_consecutive_failures?: number;
+  max_single_order_usd?: number;
+  max_symbol_notional_usd?: number;
+  max_total_notional_usd?: number;
+  max_daily_loss_usd?: number;
+  max_hard_slippage_pct?: number;
+}
+
+export interface DeadOutboxJob {
+  id: number;
+  job_key: string;
+  job_type: string;
+  payload: string;
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  updated_at: string;
 }
 
 export interface CopyRuleConfig {
@@ -312,6 +337,98 @@ export interface MartinKlineBar {
   volume: number;
 }
 
+export interface R2BackupStatus {
+  enabled: boolean;
+  restored_on_boot: boolean;
+  last_sync_at: string | null;
+  last_sync_bytes: number | null;
+  last_sync_reason: string | null;
+  last_error: string | null;
+  sync_count: number;
+}
+
+export interface AppReleaseInfo {
+  min_app_version: string;
+  latest_app_version: string;
+  release_url: string;
+}
+
+export interface AppSnapshot {
+  server_time: string;
+  server_version: string;
+  unread_alerts: number;
+  traders: {
+    total: number;
+    active: number;
+    open_positions: number;
+  };
+  copytrade: {
+    enabled: boolean;
+    manual_paused: boolean;
+    circuit_broken: boolean;
+    open_count: number;
+    pending_count: number;
+    wallet_balance: string | null;
+    unrealized_pnl: string | null;
+    realized_pnl: string | null;
+  };
+  martin: {
+    running: boolean;
+    paused: boolean;
+    cycle_count: number;
+    symbol: string;
+    filled_levels: number;
+    max_levels: number;
+    unrealized_pnl: number;
+  };
+  metrics: {
+    order_success_rate_pct: number | null;
+    ws_connected: boolean;
+    pending_outbox_count: number;
+    dead_outbox_count: number;
+    okx_poll_errors: number;
+  };
+  r2_backup?: R2BackupStatus | null;
+}
+
+export interface AlertPreferences {
+  muted_categories: string[];
+  min_severity: "info" | "warning" | "critical";
+  quiet_hours_enabled: boolean;
+  quiet_start_hour: number;
+  quiet_end_hour: number;
+  quiet_allow_critical: boolean;
+  telegram_enabled: boolean;
+}
+
+export interface PollingSettings {
+  default_poll_interval: number;
+  r2_sync_interval_sec: number;
+}
+
+export interface RuntimeSettings {
+  alerts: AlertPreferences;
+  app_release: AppReleaseInfo;
+  polling: PollingSettings;
+}
+
+export interface SystemDiagnostics {
+  server_version: string;
+  app_env: string;
+  uptime_sec: number;
+  r2_backup: R2BackupStatus | null;
+  okx_ws: OkxWsStatus | null;
+  app_release: AppReleaseInfo | null;
+  db_counts: {
+    app_notifications: number;
+    position_events: number;
+    copy_trade_positions: number;
+    outbox_pending: number;
+    outbox_dead: number;
+    active_sessions: number;
+  };
+}
+
 export interface HealthCapabilities {
   telegram_configured: boolean;
   r2_enabled: boolean;
@@ -322,8 +439,15 @@ export interface HealthResponse {
   status: string;
   api_version?: string;
   server_version?: string;
+  min_app_version?: string;
+  latest_app_version?: string;
+  release_url?: string;
   data?: {
     capabilities?: HealthCapabilities;
+    r2_backup?: R2BackupStatus;
+    min_app_version?: string;
+    latest_app_version?: string;
+    release_url?: string;
   };
 }
 

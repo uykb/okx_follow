@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import {
   AlertTriangle,
   Bot,
   Check,
   Clock,
   Copy,
+  Plus,
   PowerOff,
   RotateCcw,
   ShieldAlert,
   Sliders,
+  Trash2,
   Wifi,
   X,
 } from "lucide-react";
@@ -60,18 +63,26 @@ type ConfirmActionType = "pause" | "resume" | "reset_circuit" | "emergency_close
 
 export function CopyTradePage() {
   const queryClient = useQueryClient();
+  const appActive = useAppActive();
   const [tab, setTab] = useState<"positions" | "pending" | "orders">("positions");
   const [posStatus, setPosStatus] = useState<string>("all");
   const [copiedWhitelist, setCopiedWhitelist] = useState(false);
   const [showRuleEditor, setShowRuleEditor] = useState(false);
+  const [showDeadJobsSheet, setShowDeadJobsSheet] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmActionType | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [riskFeedback, setRiskFeedback] = useState<string | null>(null);
-  const [ruleForm, setRuleForm] = useState({
+  const [ruleForm, setRuleForm] = useState<{
+    direction_filter: string;
+    symbol_whitelist: string[];
+    symbol_blacklist: string[];
+  }>({
     direction_filter: "BOTH",
-    symbol_whitelist: "",
-    symbol_blacklist: "",
+    symbol_whitelist: [],
+    symbol_blacklist: [],
   });
+  const [blacklistInput, setBlacklistInput] = useState("");
+  const [whitelistInput, setWhitelistInput] = useState("");
   const tabSpring = useSpringIndicator<HTMLDivElement>(tab);
 
   const invalidateCopytradeAll = async () => {
@@ -81,28 +92,84 @@ export function CopyTradePage() {
     await queryClient.invalidateQueries({ queryKey: ["copytradePositions"] });
     await queryClient.invalidateQueries({ queryKey: ["copytradePendingOrders"] });
     await queryClient.invalidateQueries({ queryKey: ["copytradeOrders"] });
+    await queryClient.invalidateQueries({ queryKey: ["deadOutboxJobs"] });
   };
 
   const { data: riskStatus } = useQuery({
     queryKey: ["copytradeRisk"],
     queryFn: api.getRiskStatus,
-    refetchInterval: 5000,
+    refetchInterval: appActive ? 5000 : false,
   });
 
   const { data: copyRules } = useQuery({
     queryKey: ["copytradeRules"],
     queryFn: api.getCopyTradeRules,
-    refetchInterval: 10000,
+    refetchInterval: appActive ? 10000 : false,
   });
 
   useEffect(() => {
     if (!copyRules || showRuleEditor) return;
     setRuleForm({
       direction_filter: copyRules.direction_filter || "BOTH",
-      symbol_whitelist: (copyRules.symbol_whitelist || []).join(", "),
-      symbol_blacklist: (copyRules.symbol_blacklist || []).join(", "),
+      symbol_whitelist: copyRules.symbol_whitelist || [],
+      symbol_blacklist: copyRules.symbol_blacklist || [],
     });
   }, [copyRules, showRuleEditor]);
+
+  const addSymbolChip = (kind: "symbol_blacklist" | "symbol_whitelist", raw: string) => {
+    const tokens = raw
+      .split(/[\s,，]+/)
+      .map((t) => t.trim().toUpperCase())
+      .filter(Boolean);
+    if (tokens.length === 0) return;
+    setRuleForm((prev) => {
+      const next = Array.from(new Set([...prev[kind], ...tokens]));
+      return { ...prev, [kind]: next };
+    });
+    if (kind === "symbol_blacklist") setBlacklistInput("");
+    else setWhitelistInput("");
+  };
+
+  const removeSymbolChip = (kind: "symbol_blacklist" | "symbol_whitelist", sym: string) => {
+    setRuleForm((prev) => ({
+      ...prev,
+      [kind]: prev[kind].filter((item) => item !== sym),
+    }));
+  };
+
+  const { data: deadJobs, isLoading: loadingDeadJobs, refetch: refetchDeadJobs } = useQuery({
+    queryKey: ["deadOutboxJobs"],
+    queryFn: api.getDeadOutboxJobs,
+    enabled: showDeadJobsSheet,
+  });
+
+  const retryJobMutation = useMutation({
+    mutationFn: (id: number) => api.retryOutboxJob(id),
+    onSuccess: async () => {
+      emitIsland({ message: "已重新投递死信任务", tone: "success" });
+      await Promise.all([
+        refetchDeadJobs(),
+        queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] }),
+      ]);
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `重试失败: ${err.message}`, tone: "error" });
+    },
+  });
+
+  const dismissJobMutation = useMutation({
+    mutationFn: (id: number) => api.dismissOutboxJob(id),
+    onSuccess: async () => {
+      emitIsland({ message: "已忽略该死信任务", tone: "warning" });
+      await Promise.all([
+        refetchDeadJobs(),
+        queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] }),
+      ]);
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `忽略失败: ${err.message}`, tone: "error" });
+    },
+  });
 
   const pauseMutation = useMutation({
     mutationFn: (paused: boolean) => (paused ? api.pauseCopyTrade() : api.resumeCopyTrade()),
@@ -239,7 +306,7 @@ export function CopyTradePage() {
   const { data: status } = useQuery({
     queryKey: ["copytradeStatus"],
     queryFn: api.getCopyTradeStatus,
-    refetchInterval: 3000,
+    refetchInterval: appActive ? 3000 : false,
   });
 
   const { data: tradersData } = useQuery({
@@ -251,19 +318,19 @@ export function CopyTradePage() {
   const { data: positionsData, isLoading: loadingPos } = useQuery({
     queryKey: ["copytradePositions"],
     queryFn: () => api.getCopyTradePositions({ status: "all", page: 1, page_size: 100 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive && tab === "positions" ? 3000 : false,
   });
 
   const { data: pendingData, isLoading: loadingPending } = useQuery({
     queryKey: ["copytradePendingOrders"],
     queryFn: () => api.getCopyTradePendingOrders({ page: 1, page_size: 50 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive && tab === "pending" ? 3000 : false,
   });
 
   const { data: ordersData, isLoading: loadingOrders } = useQuery({
     queryKey: ["copytradeOrders"],
     queryFn: () => api.getCopyTradeOrders({ page: 1, page_size: 50 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive && tab === "orders" ? 3000 : false,
   });
 
   const allPositions = positionsData?.items || [];
@@ -391,7 +458,7 @@ export function CopyTradePage() {
               trigger={
                 <span
                   title={riskBadgeTitle}
-                  className={`inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg border cursor-pointer transition-transform active:scale-95 ${
+                  className={`inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border cursor-pointer transition-transform active:scale-95 ${
                     isCircuitBroken
                       ? "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:border-[#f6465d]/30"
                       : isManualPaused
@@ -399,7 +466,7 @@ export function CopyTradePage() {
                       : "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
                   }`}
                 >
-                  <ShieldAlert className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  <ShieldAlert className="w-4 h-4" />
                 </span>
               }
               content={
@@ -419,8 +486,7 @@ export function CopyTradePage() {
             />
 
             <span
-              title={`OKX WS ${wsConnected ? "实时在线" : "重连/待命"} (${wsSubCount})`}
-              className={`inline-flex items-center gap-1 px-1.5 sm:px-2 h-7 sm:h-8 rounded-lg border font-mono ${
+              className={`hidden sm:inline-flex items-center gap-1 px-2 h-8 rounded-lg border font-mono ${
                 wsConnected
                   ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
                   : "bg-surface-subtle text-gray-600 dark:text-gray-400 border-surface-border"
@@ -447,9 +513,9 @@ export function CopyTradePage() {
                 onClick={() => openConfirmModal("reset_circuit")}
                 title="解除熔断"
                 aria-label="解除熔断"
-                className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 transition-colors"
+                className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 transition-colors"
               >
-                <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <RotateCcw className="w-4 h-4" />
               </button>
             )}
 
@@ -458,18 +524,15 @@ export function CopyTradePage() {
               onClick={() => setShowRuleEditor((v) => !v)}
               title="跟单规则"
               aria-label="跟单规则"
-              className={`relative inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg border transition-colors ${
+              className={`relative inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border transition-colors ${
                 showRuleEditor
                   ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
                   : "border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-700 dark:text-gray-200"
               }`}
             >
-              <Sliders className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              <Sliders className="w-4 h-4" />
               {hasCustomRules && (
-                <span
-                  className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-[#00c076]"
-                  title="已启用自定义跟单过滤规则"
-                />
+                <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[#00c076]" />
               )}
             </button>
 
@@ -479,10 +542,10 @@ export function CopyTradePage() {
               onClick={() => openConfirmModal("emergency_close")}
               title={emergencyCloseMutation.isPending ? "一键全平执行中..." : "一键全平"}
               aria-label="一键全平"
-              className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#f6465d] hover:bg-[#e11d48] text-white shadow-sm transition-colors disabled:opacity-50"
+              className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-[#f6465d] hover:bg-[#e11d48] text-white shadow-sm transition-colors disabled:opacity-50"
             >
               <PowerOff
-                className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${
+                className={`w-4 h-4 ${
                   emergencyCloseMutation.isPending ? "animate-pulse" : ""
                 }`}
               />
@@ -490,22 +553,61 @@ export function CopyTradePage() {
           </div>
         </div>
 
-        {((status?.dead_jobs_count ?? 0) > 0 ||
-          riskStatus?.circuit_reason ||
-          status?.circuit_reason) && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            {(status?.dead_jobs_count ?? 0) > 0 && (
-              <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] font-mono text-[11px] font-bold">
-                死信 {status?.dead_jobs_count}
+        {/* Inline status pills (replaces hover-only tooltips on mobile) */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-semibold ${
+              isCircuitBroken
+                ? "bg-[#fef1f2] text-[#e11d48] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30"
+                : isManualPaused
+                ? "bg-[#fef9e8] text-[#b45309] border-[#fde68a] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30"
+                : status?.enabled
+                ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
+                : "bg-surface-subtle text-gray-500 dark:text-gray-400 border-surface-border"
+            }`}
+          >
+            {engineStatusTitle}
+          </span>
+          <span
+            className={`sm:hidden inline-flex items-center gap-1 px-2 py-0.5 rounded-full border ${
+              wsConnected
+                ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
+                : "bg-surface-subtle text-gray-500 dark:text-gray-400 border-surface-border"
+            }`}
+          >
+            <Wifi className="w-3 h-3" />
+            <span>WS {wsSubCount}</span>
+          </span>
+          {riskStatus && (
+            <>
+              <span className="px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border text-gray-600 dark:text-gray-300">
+                敞口 {parseFloat(riskStatus.total_exposure_usd || "0").toFixed(1)}U
               </span>
-            )}
-            {(riskStatus?.circuit_reason || status?.circuit_reason) && (
-              <span className="text-[#f6465d] font-medium">
-                ({riskStatus?.circuit_reason || status?.circuit_reason})
+              <span className="px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border text-gray-600 dark:text-gray-300">
+                日亏 {parseFloat(riskStatus.today_realized_loss_usd || "0").toFixed(2)}U
               </span>
-            )}
-          </div>
-        )}
+            </>
+          )}
+          {hasCustomRules && (
+            <span className="px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
+              自定义规则
+            </span>
+          )}
+          {(status?.dead_jobs_count ?? 0) > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowDeadJobsSheet(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30 font-bold active:scale-95 transition-transform"
+            >
+              <span>死信 {status?.dead_jobs_count} · 点击处理</span>
+            </button>
+          )}
+          {(riskStatus?.circuit_reason || status?.circuit_reason) && (
+            <span className="text-[#f6465d] font-medium">
+              ({riskStatus?.circuit_reason || status?.circuit_reason})
+            </span>
+          )}
+        </div>
 
         {riskFeedback && (
           <div className="animate-fade-in text-xs text-gray-700 dark:text-gray-200 bg-surface-subtle border border-surface-border rounded-xl px-3.5 py-2 flex items-center justify-between">
@@ -525,86 +627,169 @@ export function CopyTradePage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              const parseList = (s: string) =>
-                s
-                  .split(",")
-                  .map((v) => v.trim().toUpperCase())
-                  .filter(Boolean);
               updateRulesMutation.mutate({
                 direction_filter: ruleForm.direction_filter,
-                symbol_whitelist: parseList(ruleForm.symbol_whitelist),
-                symbol_blacklist: parseList(ruleForm.symbol_blacklist),
+                symbol_whitelist: ruleForm.symbol_whitelist,
+                symbol_blacklist: ruleForm.symbol_blacklist,
               });
             }}
-            className="animate-fade-in rounded-xl bg-surface-subtle/80 border border-surface-border p-3 space-y-2.5 text-xs"
+            className="animate-fade-in rounded-xl bg-surface-subtle/80 border border-surface-border p-3.5 space-y-3 text-xs"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <label className="space-y-1">
+            {/* Segmented direction chips */}
+            <div className="space-y-1.5">
+              <span className="text-gray-500 dark:text-gray-400 block font-medium">
+                方向过滤 (仅作用于开/加仓)
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { value: "BOTH", label: "双向跟随" },
+                  { value: "LONG_ONLY", label: "只跟多单" },
+                  { value: "SHORT_ONLY", label: "只跟空单" },
+                ].map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setRuleForm((prev) => ({ ...prev, direction_filter: opt.value }))}
+                    className={`py-2 px-2.5 rounded-xl font-semibold border transition-colors ${
+                      ruleForm.direction_filter === opt.value
+                        ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white shadow-xs"
+                        : "bg-surface text-gray-600 dark:text-gray-300 border-surface-border hover:bg-surface-hover"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Blacklist chips */}
+              <div className="space-y-1.5">
                 <span className="text-gray-500 dark:text-gray-400 block font-medium">
-                  方向过滤 (仅开/加仓)
+                  黑名单标的
                 </span>
-                <select
-                  value={ruleForm.direction_filter}
-                  onChange={(e) => setRuleForm({ ...ruleForm, direction_filter: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-                >
-                  <option value="BOTH">双向跟随</option>
-                  <option value="LONG_ONLY">只跟多单</option>
-                  <option value="SHORT_ONLY">只跟空单</option>
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-500 dark:text-gray-400 block font-medium">
-                  黑名单标的 (逗号分隔)
-                </span>
-                <input
-                  type="text"
-                  placeholder="如 DOGEUSDT, PEPEUSDT"
-                  value={ruleForm.symbol_blacklist}
-                  onChange={(e) => setRuleForm({ ...ruleForm, symbol_blacklist: e.target.value })}
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface font-mono focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-gray-500 dark:text-gray-400 block font-medium">
-                  白名单标的 (留空不限)
-                </span>
+                <div className="flex flex-wrap gap-1.5 min-h-[26px]">
+                  {ruleForm.symbol_blacklist.map((sym) => (
+                    <span
+                      key={sym}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30 font-mono text-[11px] font-semibold"
+                    >
+                      <span>{sym}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeSymbolChip("symbol_blacklist", sym)}
+                        aria-label={`移除黑名单 ${sym}`}
+                        className="hover:opacity-70"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {ruleForm.symbol_blacklist.length === 0 && (
+                    <span className="text-[11px] text-gray-400 self-center">未添加</span>
+                  )}
+                </div>
                 <div className="flex gap-1.5">
                   <input
                     type="text"
-                    placeholder="如 BTCUSDT, ETHUSDT"
-                    value={ruleForm.symbol_whitelist}
-                    onChange={(e) => setRuleForm({ ...ruleForm, symbol_whitelist: e.target.value })}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface font-mono focus:outline-none focus:border-black dark:focus:border-white transition-colors"
+                    placeholder="输入如 DOGEUSDT"
+                    value={blacklistInput}
+                    onChange={(e) => setBlacklistInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addSymbolChip("symbol_blacklist", blacklistInput);
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-surface-border bg-surface font-mono focus:outline-none focus:border-black dark:focus:border-white transition-colors"
                   />
                   <button
-                    type="submit"
-                    disabled={updateRulesMutation.isPending}
-                    className="px-3.5 py-1.5 rounded-lg bg-black hover:bg-neutral-800 text-white dark:bg-white dark:text-black dark:hover:bg-gray-200 font-bold shrink-0 transition-colors disabled:opacity-50"
+                    type="button"
+                    onClick={() => addSymbolChip("symbol_blacklist", blacklistInput)}
+                    aria-label="添加黑名单标的"
+                    className="min-w-9 px-2.5 py-2 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 inline-flex items-center justify-center"
                   >
-                    {updateRulesMutation.isPending ? "保存中..." : "保存"}
+                    <Plus className="w-4 h-4" />
                   </button>
                 </div>
-              </label>
+              </div>
+
+              {/* Whitelist chips */}
+              <div className="space-y-1.5">
+                <span className="text-gray-500 dark:text-gray-400 block font-medium">
+                  白名单标的 (留空不限)
+                </span>
+                <div className="flex flex-wrap gap-1.5 min-h-[26px]">
+                  {ruleForm.symbol_whitelist.map((sym) => (
+                    <span
+                      key={sym}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30 font-mono text-[11px] font-semibold"
+                    >
+                      <span>{sym}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeSymbolChip("symbol_whitelist", sym)}
+                        aria-label={`移除白名单 ${sym}`}
+                        className="hover:opacity-70"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {ruleForm.symbol_whitelist.length === 0 && (
+                    <span className="text-[11px] text-gray-400 self-center">不限标的</span>
+                  )}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="输入如 BTCUSDT"
+                    value={whitelistInput}
+                    onChange={(e) => setWhitelistInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addSymbolChip("symbol_whitelist", whitelistInput);
+                      }
+                    }}
+                    className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-surface-border bg-surface font-mono focus:outline-none focus:border-black dark:focus:border-white transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => addSymbolChip("symbol_whitelist", whitelistInput)}
+                    aria-label="添加白名单标的"
+                    className="min-w-9 px-2.5 py-2 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 inline-flex items-center justify-center"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
             </div>
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-surface-border/70 text-[11px] text-gray-400">
-              <span>规则仅作用于 OPEN/ADD；减仓及平仓始终自动放行。</span>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-surface-border/70">
               <button
                 type="button"
                 onClick={handleCopyWhitelist}
                 title={
                   targetCodes.length > 0 ? `点击复制完整白名单: ${whitelistFullText}` : "未配置白名单"
                 }
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-surface border border-surface-border text-gray-600 dark:text-gray-300 hover:bg-surface-hover transition-colors font-mono self-start sm:self-auto max-w-full"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border text-[11px] text-gray-600 dark:text-gray-300 hover:bg-surface-hover transition-colors font-mono self-start sm:self-auto max-w-full"
               >
                 <span className="text-gray-400 shrink-0">跟单目标:</span>
-                <span className="truncate max-w-[220px]">{whitelistDisplayDesktop}</span>
+                <span className="truncate max-w-[200px]">{whitelistDisplayDesktop}</span>
                 {targetCodes.length > 0 &&
                   (copiedWhitelist ? (
                     <Check className="w-3 h-3 text-[#008a52] dark:text-[#00c076] shrink-0" />
                   ) : (
                     <Copy className="w-3 h-3 text-gray-400 shrink-0" />
                   ))}
+              </button>
+              <button
+                type="submit"
+                disabled={updateRulesMutation.isPending}
+                className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 text-white dark:bg-white dark:text-black dark:hover:bg-gray-200 font-bold shrink-0 transition-colors disabled:opacity-50"
+              >
+                {updateRulesMutation.isPending ? "保存中..." : "保存规则"}
               </button>
             </div>
           </form>
@@ -1337,6 +1522,71 @@ export function CopyTradePage() {
           </div>
         </>
       )}
+
+      <BottomSheet
+        open={showDeadJobsSheet}
+        onClose={() => setShowDeadJobsSheet(false)}
+        title={`死信队列 (${deadJobs?.length ?? status?.dead_jobs_count ?? 0})`}
+        subtitle="失败超过重试上限的任务可在此重试或忽略。"
+        maxWidthClass="sm:max-w-lg"
+      >
+        {loadingDeadJobs ? (
+          <div className="py-6 text-center text-xs text-gray-400">加载死信任务中...</div>
+        ) : !deadJobs || deadJobs.length === 0 ? (
+          <div className="py-6 text-center text-xs text-gray-400">当前没有待处理的死信任务。</div>
+        ) : (
+          <div className="space-y-3">
+            {deadJobs.map((job) => (
+              <div
+                key={job.id}
+                className="rounded-xl border border-surface-border bg-surface-subtle p-3 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono font-bold text-gray-500 dark:text-gray-400">
+                      #{job.id}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-surface border border-surface-border font-mono font-semibold text-gray-800 dark:text-gray-200">
+                      {job.job_type}
+                    </span>
+                    <span className="font-mono text-[11px] text-gray-400">
+                      {job.attempts}/{job.max_attempts} 次
+                    </span>
+                  </div>
+                  <span className="font-mono text-[10px] text-gray-400">
+                    {formatGMT8ShortDate(job.updated_at)}
+                  </span>
+                </div>
+                {job.last_error && (
+                  <p className="font-mono text-[11px] text-[#e11d48] dark:text-[#f6465d] break-all leading-relaxed bg-[#fef1f2] dark:bg-[#f6465d]/10 border border-[#fed4d8] dark:border-[#f6465d]/25 rounded-lg p-2">
+                    {job.last_error}
+                  </p>
+                )}
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={dismissJobMutation.isPending || retryJobMutation.isPending}
+                    onClick={() => dismissJobMutation.mutate(job.id)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 font-semibold disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>忽略</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={retryJobMutation.isPending || dismissJobMutation.isPending}
+                    onClick={() => retryJobMutation.mutate(job.id)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>重试</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </BottomSheet>
 
       <BottomSheet
         open={Boolean(pendingConfirm)}

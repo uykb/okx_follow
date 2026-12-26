@@ -14,6 +14,9 @@ import {
   registerOverlay,
 } from "klinecharts";
 import { api, openAuthorizedSseStream } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
+import { registerBackHandler } from "@/lib/backStack";
+import { setScreenOrientation } from "@/lib/native";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
@@ -24,6 +27,8 @@ import {
   AlertTriangle,
   CandlestickChart,
   Grid3x3,
+  Maximize2,
+  Minimize2,
   PauseCircle,
   PlayCircle,
   PowerOff,
@@ -277,12 +282,21 @@ function buildChartStyles(theme: string): DeepPartial<Styles> {
 export function MartinPage() {
   const queryClient = useQueryClient();
   const { theme } = useTheme();
+  const appActive = useAppActive();
   const [interval, setInterval] = useState("1h");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
   const [livePrice, setLivePrice] = useState<number | null>(null);
+  const [ohlcBar, setOhlcBar] = useState<{
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+  } | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamLive, setStreamLive] = useState(false);
   const tabSpring = useSpringIndicator<HTMLDivElement>(activityTab);
   const intervalSpring = useSpringIndicator<HTMLDivElement>(interval);
@@ -293,7 +307,7 @@ export function MartinPage() {
   const { data: state } = useQuery({
     queryKey: ["martinState"],
     queryFn: api.getMartinState,
-    refetchInterval: 2000,
+    refetchInterval: appActive ? 2000 : false,
   });
 
   const {
@@ -399,6 +413,37 @@ export function MartinPage() {
     chartRef.current?.setStyles(buildChartStyles(theme));
   }, [theme]);
 
+  // Fullscreen landscape orientation + Android back handler
+  useEffect(() => {
+    if (!isFullscreen) return;
+    void setScreenOrientation("landscape");
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    const unregisterBack = registerBackHandler(() => {
+      setIsFullscreen(false);
+      return true;
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    const resizeTimer = window.setTimeout(() => chartRef.current?.resize(), 180);
+
+    return () => {
+      window.clearTimeout(resizeTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      unregisterBack();
+      document.body.style.overflow = prevOverflow;
+      void setScreenOrientation("unspecified");
+      window.setTimeout(() => chartRef.current?.resize(), 180);
+    };
+  }, [isFullscreen]);
+
   // Load 200 historical bars when interval changes or user manually refreshes
   useEffect(() => {
     if (!chartRef.current || !klines?.length) return;
@@ -414,11 +459,22 @@ export function MartinPage() {
     const last = bars[bars.length - 1];
     if (last && Number.isFinite(last.close)) {
       setLivePrice(last.close);
+      setOhlcBar({
+        open: last.open,
+        high: last.high,
+        low: last.low,
+        close: last.close,
+        volume: last.volume ?? 0,
+      });
     }
   }, [klines]);
 
-  // Real-time Binance kline SSE stream (fetch streaming with Bearer auth + visibility pause)
+  // Real-time Binance kline SSE stream (fetch streaming with Bearer auth + appActive pause)
   useEffect(() => {
+    if (!appActive) {
+      setStreamLive(false);
+      return;
+    }
     let disposed = false;
     let activeController: AbortController | null = null;
     let reconnectTimer: number | null = null;
@@ -464,6 +520,13 @@ export function MartinPage() {
               if (typeof d.timestamp === "number" && typeof d.close === "number") {
                 setStreamLive(true);
                 setLivePrice(d.close);
+                setOhlcBar({
+                  open: Number(d.open ?? d.close),
+                  high: Number(d.high ?? d.close),
+                  low: Number(d.low ?? d.close),
+                  close: Number(d.close),
+                  volume: Number(d.volume ?? 0),
+                });
                 chartRef.current?.updateData({
                   timestamp: d.timestamp,
                   open: d.open,
@@ -491,24 +554,13 @@ export function MartinPage() {
         });
     };
 
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        disconnect();
-      } else {
-        retryDelayIdx = 0;
-        connect();
-      }
-    };
-
     connect();
-    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       disposed = true;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       disconnect();
     };
-  }, [interval]);
+  }, [interval, appActive]);
 
   // Strategy Overlays (Entry Avg, TP Target, Safety Grid Orders)
   useEffect(() => {
@@ -667,9 +719,9 @@ export function MartinPage() {
               trigger={
                 <span
                   title="HYPEUSDT 跟单隔离中（互不干扰）"
-                  className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#eafaf3] dark:bg-[#00c076]/15 border border-[#a3e9cb] dark:border-[#00c076]/30 text-[#008a52] dark:text-[#00c076] cursor-pointer transition-transform active:scale-95"
+                  className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-[#eafaf3] dark:bg-[#00c076]/15 border border-[#a3e9cb] dark:border-[#00c076]/30 text-[#008a52] dark:text-[#00c076] cursor-pointer transition-transform active:scale-95"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                  <ShieldCheck className="w-4 h-4" />
                 </span>
               }
               content={
@@ -691,16 +743,16 @@ export function MartinPage() {
               onClick={() => openConfirmModal(state?.paused ? "resume" : "pause")}
               title={state?.paused ? "恢复运行" : "暂停开仓"}
               aria-label={state?.paused ? "恢复运行" : "暂停开仓"}
-              className={`inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg border transition-colors ${
+              className={`inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border transition-colors ${
                 state?.paused
                   ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] hover:bg-[#d7f5e8] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
                   : "bg-[#fef9e8] text-[#b45309] border-[#fde68a] hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30"
               }`}
             >
               {state?.paused ? (
-                <PlayCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <PlayCircle className="w-4 h-4" />
               ) : (
-                <PauseCircle className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                <PauseCircle className="w-4 h-4" />
               )}
             </button>
 
@@ -710,10 +762,10 @@ export function MartinPage() {
               onClick={() => openConfirmModal("emergency_close")}
               title={emergencyCloseMutation.isPending ? "一键全平执行中..." : "一键全平"}
               aria-label="一键全平"
-              className="inline-flex items-center justify-center w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-[#f6465d] hover:bg-[#e11d48] text-white shadow-sm transition-colors disabled:opacity-50"
+              className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-[#f6465d] hover:bg-[#e11d48] text-white shadow-sm transition-colors disabled:opacity-50"
             >
               <PowerOff
-                className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${
+                className={`w-4 h-4 ${
                   emergencyCloseMutation.isPending ? "animate-pulse" : ""
                 }`}
               />
@@ -907,10 +959,20 @@ export function MartinPage() {
 
       {/* Minimal High-Tech Burning Grid Progress Bar */}
       <div
-        title={`安全网格进度 ${filledLevels}/${maxLevels}`}
         aria-label={`安全网格进度 ${filledLevels}/${maxLevels}`}
-        className="bg-surface rounded-2xl border border-surface-border shadow-sm px-4 py-3"
+        className="bg-surface rounded-2xl border border-surface-border shadow-sm px-4 py-3 space-y-1.5"
       >
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-gray-700 dark:text-gray-200">安全网格进度</span>
+            <span className="px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border font-mono font-bold text-[11px] text-gray-800 dark:text-gray-100">
+              {filledLevels}/{maxLevels} 层已成交
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-gray-500 dark:text-gray-400">
+            挂单 {placedLevels}/{maxLevels}
+          </span>
+        </div>
         <div className="relative py-2">
           {/* Track */}
           <div className="relative h-3.5 rounded-full bg-gray-100 dark:bg-[#0b0f17] border border-surface-border dark:border-white/10 overflow-hidden shadow-inner">
@@ -975,8 +1037,15 @@ export function MartinPage() {
       </div>
 
       {/* Candlestick Chart */}
-      <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-surface-border bg-surface-subtle flex items-center justify-between gap-2 flex-nowrap">
+      <div
+        data-no-ptr="true"
+        className={
+          isFullscreen
+            ? "fixed inset-0 z-[70] bg-surface flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+            : "bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden"
+        }
+      >
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-surface-border bg-surface-subtle flex items-center justify-between gap-2 flex-nowrap shrink-0">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
             <CandlestickChart
               className="w-4 h-4 shrink-0 text-gray-700 dark:text-gray-200"
@@ -1037,13 +1106,72 @@ export function MartinPage() {
               disabled={fetchingKlines}
               title="刷新 K 线"
               aria-label="刷新 K 线"
-              className="inline-flex items-center justify-center p-1 sm:p-1.5 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+              className="inline-flex items-center justify-center min-w-8 min-h-8 p-1.5 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
             </button>
+            <button
+              type="button"
+              onClick={() => setIsFullscreen((v) => !v)}
+              title={isFullscreen ? "退出横屏全屏" : "横屏全屏 K 线"}
+              aria-label={isFullscreen ? "退出横屏全屏" : "横屏全屏 K 线"}
+              className="inline-flex items-center justify-center min-w-8 min-h-8 p-1.5 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
         </div>
-        <div className="relative w-full h-[380px]">
+        {ohlcBar && (
+          <div className="px-3 sm:px-4 py-1.5 border-b border-surface-border/70 bg-surface/95 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] sm:text-[11px] font-mono text-gray-500 dark:text-gray-400 shrink-0">
+            <span>
+              O <strong className="text-gray-800 dark:text-gray-100">{fmtPrice(ohlcBar.open)}</strong>
+            </span>
+            <span>
+              H <strong className="text-[#008a52] dark:text-[#00c076]">{fmtPrice(ohlcBar.high)}</strong>
+            </span>
+            <span>
+              L <strong className="text-[#f6465d]">{fmtPrice(ohlcBar.low)}</strong>
+            </span>
+            <span>
+              C{" "}
+              <strong
+                className={
+                  ohlcBar.close >= ohlcBar.open
+                    ? "text-[#008a52] dark:text-[#00c076]"
+                    : "text-[#f6465d]"
+                }
+              >
+                {fmtPrice(ohlcBar.close)}
+              </strong>
+            </span>
+            {ohlcBar.open > 0 && (
+              <span
+                className={
+                  ohlcBar.close >= ohlcBar.open
+                    ? "text-[#008a52] dark:text-[#00c076]"
+                    : "text-[#f6465d]"
+                }
+              >
+                {ohlcBar.close >= ohlcBar.open ? "+" : ""}
+                {(((ohlcBar.close - ohlcBar.open) / ohlcBar.open) * 100).toFixed(2)}%
+              </span>
+            )}
+            <span>
+              V <strong className="text-gray-700 dark:text-gray-200">{fmtSize(ohlcBar.volume)}</strong>
+            </span>
+          </div>
+        )}
+        <div
+          data-no-ptr="true"
+          className={`relative w-full overscroll-contain ${
+            isFullscreen ? "flex-1 min-h-0" : "h-[380px]"
+          }`}
+          style={{ touchAction: "none" }}
+        >
           <div ref={chartContainerRef} className="w-full h-full" />
           {fetchingKlines && (!klines || klines.length === 0) && (
             <div className="absolute inset-0 flex items-center justify-center bg-surface/65 backdrop-blur-xs pointer-events-none">
@@ -1105,27 +1233,16 @@ export function MartinPage() {
               暂无成交记录
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="border-b border-surface-border text-gray-400 text-left">
-                    <th className="py-2 px-3">时间 (GMT+8)</th>
-                    <th className="py-2 px-3">方向</th>
-                    <th className="py-2 px-3">类型</th>
-                    <th className="py-2 px-3 text-right">成交价</th>
-                    <th className="py-2 px-3 text-right">数量</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-surface-border font-mono">
-                  {state.fills
-                    .slice()
-                    .reverse()
-                    .map((f, idx) => (
-                      <tr key={idx} className="hover:bg-surface-hover/50">
-                        <td className="py-2 px-3 text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                          {f.time}
-                        </td>
-                        <td className="py-2 px-3">
+            <>
+              {/* Mobile stacked cards */}
+              <div className="md:hidden divide-y divide-surface-border">
+                {state.fills
+                  .slice()
+                  .reverse()
+                  .map((f, idx) => (
+                    <div key={idx} className="p-3.5 space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
                               f.side === "BUY"
@@ -1135,17 +1252,62 @@ export function MartinPage() {
                           >
                             {f.side}
                           </span>
-                        </td>
-                        <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
-                          {f.type}
-                        </td>
-                        <td className="py-2 px-3 text-right">${fmtPrice(f.price)}</td>
-                        <td className="py-2 px-3 text-right">{fmtSize(f.quantity)}</td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
+                          <span className="font-semibold text-gray-800 dark:text-gray-200">
+                            {f.type}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-gray-400">{f.time}</span>
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-gray-700 dark:text-gray-300">
+                        <span>成交价 ${fmtPrice(f.price)}</span>
+                        <span>数量 {fmtSize(f.quantity)}</span>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+              {/* Desktop table */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-surface-border text-gray-400 text-left">
+                      <th className="py-2 px-3">时间 (GMT+8)</th>
+                      <th className="py-2 px-3">方向</th>
+                      <th className="py-2 px-3">类型</th>
+                      <th className="py-2 px-3 text-right">成交价</th>
+                      <th className="py-2 px-3 text-right">数量</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-surface-border font-mono">
+                    {state.fills
+                      .slice()
+                      .reverse()
+                      .map((f, idx) => (
+                        <tr key={idx} className="hover:bg-surface-hover/50">
+                          <td className="py-2 px-3 text-gray-500 dark:text-gray-400 whitespace-nowrap">
+                            {f.time}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                f.side === "BUY"
+                                  ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
+                                  : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
+                              }`}
+                            >
+                              {f.side}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
+                            {f.type}
+                          </td>
+                          <td className="py-2 px-3 text-right">${fmtPrice(f.price)}</td>
+                          <td className="py-2 px-3 text-right">{fmtSize(f.quantity)}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )
         ) : (
           <div className="max-h-[260px] overflow-y-auto divide-y divide-surface-border px-4 text-xs">

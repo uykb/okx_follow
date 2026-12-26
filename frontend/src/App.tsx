@@ -31,6 +31,7 @@ import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { queryClient } from "@/lib/queryClient";
 import { ThemeProvider } from "@/lib/theme";
 import { NavBar } from "@/components/NavBar";
+import { PullToRefresh } from "@/components/PullToRefresh";
 import { SignalsShell } from "@/components/SignalsShell";
 import { DynamicIsland, emitIsland } from "@/components/motion/DynamicIsland";
 import { LoginPage } from "@/pages/LoginPage";
@@ -400,36 +401,40 @@ export default function App() {
             <DynamicIsland />
             <NavBar />
             <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-28 md:pb-12">
-              <Routes>
-                <Route path="/login" element={<LoginPage />} />
-                <Route element={<AuthGuard />}>
-                  <Route path="/" element={<DashboardPage />} />
-                  <Route path="/signals" element={<Navigate to="/positions" replace />} />
-                  <Route element={<SignalsShell />}>
-                    <Route path="/traders" element={<TradersPage />} />
-                    <Route path="/positions" element={<PositionsPage />} />
-                    <Route path="/logs" element={<LogsPage />} />
+              <PullToRefresh
+                onRefresh={() => queryClient.invalidateQueries({ refetchType: "active" })}
+              >
+                <Routes>
+                  <Route path="/login" element={<LoginPage />} />
+                  <Route element={<AuthGuard />}>
+                    <Route path="/" element={<DashboardPage />} />
+                    <Route path="/signals" element={<Navigate to="/positions" replace />} />
+                    <Route element={<SignalsShell />}>
+                      <Route path="/traders" element={<TradersPage />} />
+                      <Route path="/positions" element={<PositionsPage />} />
+                      <Route path="/logs" element={<LogsPage />} />
+                    </Route>
+                    <Route path="/copytrade" element={<CopyTradePage />} />
+                    <Route path="/alerts" element={<AlertsPage />} />
+                    <Route path="/settings" element={<SettingsPage />} />
+                    <Route
+                      path="/martin"
+                      element={
+                        <Suspense
+                          fallback={
+                            <div className="min-h-[40vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
+                              加载马丁策略中...
+                            </div>
+                          }
+                        >
+                          <MartinPage />
+                        </Suspense>
+                      }
+                    />
                   </Route>
-                  <Route path="/copytrade" element={<CopyTradePage />} />
-                  <Route path="/alerts" element={<AlertsPage />} />
-                  <Route path="/settings" element={<SettingsPage />} />
-                  <Route
-                    path="/martin"
-                    element={
-                      <Suspense
-                        fallback={
-                          <div className="min-h-[40vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
-                            加载马丁策略中...
-                          </div>
-                        }
-                      >
-                        <MartinPage />
-                      </Suspense>
-                    }
-                  />
-                </Route>
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Routes>
+              </PullToRefresh>
             </main>
           </div>
         </Router>

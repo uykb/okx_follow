@@ -12,6 +12,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -78,12 +79,13 @@ function getSeverityMeta(severity: string) {
 export function AlertsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const appActive = useAppActive();
   const [category, setCategory] = useState<CategoryKey>("all");
 
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["appAlerts"],
     queryFn: () => api.getAppAlerts({ since_id: 0, limit: 100 }),
-    refetchInterval: 5000,
+    refetchInterval: appActive ? 5000 : false,
   });
 
   const markAllReadMutation = useMutation({

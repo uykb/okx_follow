@@ -1,5 +1,6 @@
 import {
   AppAlertsResponse,
+  AppSnapshot,
   AuditLog,
   AuthSessionItem,
   CopyRuleConfig,
@@ -8,13 +9,18 @@ import {
   CopyTradePendingOrder,
   CopyTradePosition,
   CopyTradeStatus,
+  DeadOutboxJob,
   HealthResponse,
   MartinDashboardState,
   MartinKlineBar,
   MetricsSummary,
   NotificationEvent,
   PageResult,
+  R2BackupStatus,
+  RiskLimitsUpdatePayload,
   RiskStatus,
+  RuntimeSettings,
+  SystemDiagnostics,
   Trader,
   TraderCreatePayload,
   TraderPositionsData,
@@ -453,6 +459,41 @@ export const api = {
   },
 
   getRiskStatus: () => request<RiskStatus>("/api/v1/copytrade/risk"),
+
+  updateRiskLimits: (payload: RiskLimitsUpdatePayload) =>
+    request<RiskStatus>("/api/v1/copytrade/risk", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getAppSnapshot: () => request<AppSnapshot>("/api/v1/app/snapshot"),
+
+  getRuntimeSettings: () => request<RuntimeSettings>("/api/v1/settings"),
+
+  updateRuntimeSettings: (payload: Partial<RuntimeSettings>) =>
+    request<RuntimeSettings>("/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getSystemDiagnostics: () => request<SystemDiagnostics>("/api/v1/system/diagnostics"),
+
+  triggerManualBackup: () =>
+    request<{ synced: boolean; r2_backup: R2BackupStatus | null }>("/api/v1/system/backup", {
+      method: "POST",
+    }),
+
+  getDeadOutboxJobs: () => request<DeadOutboxJob[]>("/api/v1/copytrade/jobs/dead"),
+
+  retryOutboxJob: (id: number) =>
+    request<{ retried: boolean; id: number }>(`/api/v1/copytrade/jobs/${id}/retry`, {
+      method: "POST",
+    }),
+
+  dismissOutboxJob: (id: number) =>
+    request<{ dismissed: boolean; id: number }>(`/api/v1/copytrade/jobs/${id}`, {
+      method: "DELETE",
+    }),
 
   pauseCopyTrade: () =>
     request<{ manual_paused: boolean }>("/api/v1/copytrade/risk/pause", {
