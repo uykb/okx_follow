@@ -3718,3 +3718,102 @@ async fn test_bearer_token_auth_logout_and_capacitor_cors() {
         .unwrap();
     assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn test_app_notifications_persistence_and_endpoints() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.telegram_bot_token.clear();
+    settings.telegram_chat_id.clear();
+    settings.admin_password = "test-admin-password".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let state = AppState::build(pool, settings);
+    // Publish HTML alert with Telegram completely unconfigured
+    let sent = state
+        .notifier
+        .send_html_message("🚨 <b>【风控熔断告警】</b>\n自动跟单已触发异常保护 &amp; 暂停开仓")
+        .await;
+    assert!(sent);
+
+    let app = build_router(state);
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let login_json: Value = serde_json::from_slice(&login_bytes).unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+
+    // 1. Persisted alert strips HTML and classifies severity/category
+    let alerts_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alerts_resp.status(), StatusCode::OK);
+    let alerts_bytes = alerts_resp.into_body().collect().await.unwrap().to_bytes();
+    let alerts_json: Value = serde_json::from_slice(&alerts_bytes).unwrap();
+    let first = &alerts_json["data"]["items"][0];
+    let first_id = first["id"].as_i64().unwrap();
+    assert!(first_id > 0);
+    assert_eq!(first["severity"], "critical");
+    assert_eq!(first["category"], "risk");
+    assert!(!first["title"].as_str().unwrap().contains("<b>"));
+    assert!(first["body"].as_str().unwrap().contains("& 暂停开仓"));
+
+    // 2. Test endpoint persists a new alert with incrementing id
+    let test_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/test")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_bytes = test_resp.into_body().collect().await.unwrap().to_bytes();
+    let test_json: Value = serde_json::from_slice(&test_bytes).unwrap();
+    let second_id = test_json["data"]["alert"]["id"].as_i64().unwrap();
+    assert!(second_id > first_id);
+
+    // 3. since_id filtering returns only newer items
+    let since_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/alerts?since_id={first_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(since_resp.status(), StatusCode::OK);
+    let since_bytes = since_resp.into_body().collect().await.unwrap().to_bytes();
+    let since_json: Value = serde_json::from_slice(&since_bytes).unwrap();
+    let items = since_json["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"].as_i64().unwrap(), second_id);
+}

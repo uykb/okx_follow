@@ -12,7 +12,14 @@ import {
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App as CapApp } from "@capacitor/app";
 import { api } from "@/lib/api";
-import { isNativeApp } from "@/lib/native";
+import {
+  getNativeAlertsEnabled,
+  getStoredApiBase,
+  getStoredAuthToken,
+  isNativeApp,
+  startNativeAlertService,
+  stopNativeAlertService,
+} from "@/lib/native";
 import { ThemeProvider } from "@/lib/theme";
 import { NavBar } from "@/components/NavBar";
 import { SignalsShell } from "@/components/SignalsShell";
@@ -70,6 +77,7 @@ function NativeLifecycleBridge() {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      void stopNativeAlertService();
       queryClient.clear();
       if (location.pathname !== "/login") {
         navigate("/login", { replace: true });
@@ -78,6 +86,23 @@ function NativeLifecycleBridge() {
     window.addEventListener("okx:unauthorized", onUnauthorized);
     return () => window.removeEventListener("okx:unauthorized", onUnauthorized);
   }, [location.pathname, navigate, queryClient]);
+
+  useEffect(() => {
+    if (!isNativeApp() || location.pathname === "/login") return;
+    let cancelled = false;
+    (async () => {
+      const apiBase = getStoredApiBase();
+      const token = getStoredAuthToken();
+      if (!apiBase || !token) return;
+      const enabled = await getNativeAlertsEnabled();
+      if (enabled && !cancelled) {
+        await startNativeAlertService();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [location.pathname]);
 
   useEffect(() => {
     if (!isNativeApp()) return;

@@ -542,6 +542,21 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS app_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category VARCHAR(32) NOT NULL DEFAULT 'system',
+            severity VARCHAR(16) NOT NULL DEFAULT 'info',
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     prune_historical_tables(pool).await;
 
     Ok(())
@@ -705,6 +720,19 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         DELETE FROM martin_alerts
         WHERE id NOT IN (
             SELECT id FROM martin_alerts
+            ORDER BY id DESC
+            LIMIT 100
+        )
+        "#,
+    )
+    .execute(pool)
+    .await;
+
+    let _ = sqlx::query(
+        r#"
+        DELETE FROM app_notifications
+        WHERE id NOT IN (
+            SELECT id FROM app_notifications
             ORDER BY id DESC
             LIMIT 100
         )

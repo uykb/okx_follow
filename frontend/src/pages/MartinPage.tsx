@@ -976,15 +976,17 @@ export function MartinPage() {
 
       {/* Candlestick Chart */}
       <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="px-4 py-3 border-b border-surface-border bg-surface-subtle flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <CandlestickChart className="w-4 h-4 text-gray-700 dark:text-gray-200" />
-            <h2 className="text-sm font-bold text-gray-900 dark:text-white">实时 K 线</h2>
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-surface-border bg-surface-subtle flex items-center justify-between gap-2 flex-nowrap">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+            <CandlestickChart
+              className="w-4 h-4 shrink-0 text-gray-700 dark:text-gray-200"
+              aria-label="实时 K 线"
+            />
             {livePrice !== null && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-mono font-semibold text-gray-700 dark:text-gray-200">
+              <span className="inline-flex items-center gap-1 text-[11px] sm:text-xs font-mono font-semibold text-gray-700 dark:text-gray-200 whitespace-nowrap">
                 <span
                   title={streamLive ? "实时行情流已连接" : "重连中"}
-                  className={`w-1.5 h-1.5 rounded-full ${
+                  className={`w-1.5 h-1.5 shrink-0 rounded-full ${
                     streamLive
                       ? "bg-crypto-long animate-pulse shadow-[0_0_5px_#00c076]"
                       : "bg-amber-400"
@@ -998,7 +1000,7 @@ export function MartinPage() {
               </span>
             )}
           </div>
-          <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs">
+          <div className="flex items-center justify-end gap-1 sm:gap-1.5 text-xs shrink-0">
             <div
               ref={intervalSpring.containerRef}
               className="relative inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-surface border border-surface-border"
@@ -1016,7 +1018,7 @@ export function MartinPage() {
                   ref={intervalSpring.registerItem(iv)}
                   type="button"
                   onClick={() => setInterval(iv)}
-                  className={`relative z-10 px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold transition-colors ${
+                  className={`relative z-10 px-1.5 sm:px-2 py-0.5 rounded-md font-mono text-[10px] sm:text-[11px] font-semibold transition-colors whitespace-nowrap ${
                     interval === iv
                       ? "text-white dark:text-black"
                       : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
@@ -1035,7 +1037,7 @@ export function MartinPage() {
               disabled={fetchingKlines}
               title="刷新 K 线"
               aria-label="刷新 K 线"
-              className="inline-flex items-center justify-center p-1.5 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+              className="inline-flex items-center justify-center p-1 sm:p-1.5 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
             </button>

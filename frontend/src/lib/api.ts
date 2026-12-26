@@ -23,6 +23,7 @@ import {
   getStoredAuthToken,
   isNativeApp,
   setStoredAuthToken,
+  stopNativeAlertService,
 } from "@/lib/native";
 
 export function buildApiUrl(path: string): string {
@@ -178,6 +179,7 @@ export const api = {
       });
     } finally {
       await setStoredAuthToken(null);
+      void stopNativeAlertService();
     }
   },
 
@@ -233,6 +235,11 @@ export const api = {
 
   testTelegram: () =>
     request<{ status: string; message: string }>("/api/v1/notifications/test-tg", {
+      method: "POST",
+    }),
+
+  testAppAlert: () =>
+    request<{ status: string; message: string; alert?: unknown }>("/api/v1/alerts/test", {
       method: "POST",
     }),
 

@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Bell,
   Clock,
   Flag,
   RefreshCw,
@@ -90,6 +91,16 @@ export function LogsPage() {
     },
   });
 
+  const testAppAlertMutation = useMutation({
+    mutationFn: api.testAppAlert,
+    onSuccess: (res) => {
+      emitIsland({ message: res.message || "已发送本机测试提醒", tone: "success", durationMs: 2600 });
+    },
+    onError: (err: any) => {
+      emitIsland({ message: `本机提醒失败: ${err.message}`, tone: "error", durationMs: 3200 });
+    },
+  });
+
   const allEvents = logsData?.items || [];
   const sentCount = useMemo(
     () => allEvents.filter((ev) => ev.notify_status === "SENT").length,
@@ -138,14 +149,25 @@ export function LogsPage() {
           ))}
         </div>
 
-        <button
-          onClick={() => testMutation.mutate()}
-          disabled={testMutation.isPending}
-          className="inline-flex items-center justify-center space-x-1.5 px-3.5 py-2 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 disabled:opacity-50"
-        >
-          <Send className={`w-3.5 h-3.5 ${testMutation.isPending ? "animate-pulse" : ""}`} />
-          <span>{testMutation.isPending ? "发送中..." : "测试推送"}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => testAppAlertMutation.mutate()}
+            disabled={testAppAlertMutation.isPending}
+            className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-surface hover:bg-surface-hover text-gray-800 dark:text-gray-100 border border-surface-border rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 disabled:opacity-50"
+          >
+            <Bell className={`w-3.5 h-3.5 ${testAppAlertMutation.isPending ? "animate-pulse" : ""}`} />
+            <span>{testAppAlertMutation.isPending ? "发送中..." : "测试本机提醒"}</span>
+          </button>
+
+          <button
+            onClick={() => testMutation.mutate()}
+            disabled={testMutation.isPending}
+            className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 disabled:opacity-50"
+          >
+            <Send className={`w-3.5 h-3.5 ${testMutation.isPending ? "animate-pulse" : ""}`} />
+            <span>{testMutation.isPending ? "发送中..." : "测试 TG"}</span>
+          </button>
+        </div>
       </div>
 
       {/* Mobile Cards */}

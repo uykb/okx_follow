@@ -3,10 +3,181 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 use chrono::{DateTime, FixedOffset, Utc};
 use futures::future::BoxFuture;
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::sleep;
+use sqlx::{Row, SqlitePool};
+use tokio::{sync::broadcast, time::sleep};
 
 use crate::{config::Settings, error::AppError, models::PositionEvent};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppNotification {
+    pub id: i64,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+pub fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    decoded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn infer_severity_and_category(plain_text: &str) -> (&'static str, &'static str) {
+    let severity = if [
+        "熔断",
+        "失败",
+        "紧急",
+        "🚨",
+        "告警",
+        "断线",
+        "异常",
+    ]
+    .iter()
+    .any(|kw| plain_text.contains(kw))
+    {
+        "critical"
+    } else if ["⚠️", "暂停", "偏移"]
+        .iter()
+        .any(|kw| plain_text.contains(kw))
+    {
+        "warning"
+    } else {
+        "info"
+    };
+
+    let lower = plain_text.to_lowercase();
+    let category = if plain_text.contains("马丁")
+        || lower.contains("hypeusdt")
+        || lower.contains("martin")
+    {
+        "martin"
+    } else if ["熔断", "风控", "急停", "风险"]
+        .iter()
+        .any(|kw| plain_text.contains(kw))
+    {
+        "risk"
+    } else if plain_text.contains("跟单")
+        || plain_text.contains("币安")
+        || lower.contains("binance")
+    {
+        "copytrade"
+    } else if [
+        "开多",
+        "开空",
+        "加仓",
+        "减仓",
+        "平多",
+        "平空",
+        "仓位",
+        "交易员",
+    ]
+    .iter()
+    .any(|kw| plain_text.contains(kw))
+    {
+        "signal"
+    } else {
+        "system"
+    };
+
+    (severity, category)
+}
+
+fn split_title_and_body(plain: &str) -> (String, String) {
+    let mut lines = plain.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("系统通知");
+    let title: String = first.chars().take(80).collect();
+    let rest: Vec<&str> = lines.filter(|l| !l.chars().all(|c| c == '━' || c == '-')).collect();
+    let body = if rest.is_empty() {
+        plain.to_string()
+    } else {
+        rest.join("\n")
+    };
+    (title, body)
+}
+
+fn format_position_event_plain(
+    event: &PositionEvent,
+    trader_name: &str,
+    exchange: &str,
+) -> (String, String, String) {
+    let raw = event
+        .raw_data
+        .as_ref()
+        .and_then(|v| v.as_object());
+    let raw_side = event.pos_side.to_lowercase();
+    let is_long = if raw_side == "net" || raw_side == "both" {
+        raw.and_then(|m| m.get("subPos").or_else(|| m.get("pos")))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            })
+            .unwrap_or(0.0)
+            >= 0.0
+    } else {
+        raw_side == "long"
+    };
+
+    let (action, severity) = match event.event_type.as_str() {
+        "OPEN" => (if is_long { "新开多单" } else { "新开空单" }, "info"),
+        "ADD" => (if is_long { "多单加仓" } else { "空单加仓" }, "info"),
+        "REDUCE" => (if is_long { "多单减仓" } else { "空单减仓" }, "warning"),
+        "CLOSE" => (if is_long { "平多仓" } else { "平空仓" }, "info"),
+        _ => ("仓位变动", "info"),
+    };
+    let inst = event
+        .inst_id
+        .strip_suffix("-SWAP")
+        .unwrap_or(&event.inst_id);
+    let emoji = match (event.event_type.as_str(), is_long) {
+        ("OPEN", true) => "🟢",
+        ("OPEN", false) => "🔴",
+        ("ADD", _) => "⚡️",
+        ("REDUCE", _) => "⚠️",
+        ("CLOSE", _) => "🏁",
+        _ => "🔄",
+    };
+    let title = format!("{emoji} {action} · {inst}");
+    let trader_display = if trader_name.trim().is_empty() {
+        "匿名交易员"
+    } else {
+        trader_name
+    };
+    let price_str = event.trigger_price.normalize().to_string();
+    let time_str = format_gmt8(event.created_at);
+    let size_part = event
+        .pos_size
+        .map(|d| format!(" · 数量 {}", d.normalize()))
+        .unwrap_or_default();
+    let body = format!(
+        "{trader_display} ({}){size_part}\n参考价 {price_str} · {time_str} (GMT+8)",
+        exchange.to_uppercase()
+    );
+    (severity.to_string(), title, body)
+}
 
 pub fn gmt8_offset() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).unwrap()
@@ -255,6 +426,8 @@ pub struct TelegramNotifier {
     chat_id: String,
     client: Client,
     alert_cooldowns: Mutex<HashMap<String, DateTime<Utc>>>,
+    pool: Option<SqlitePool>,
+    app_tx: broadcast::Sender<AppNotification>,
 }
 
 impl TelegramNotifier {
@@ -263,12 +436,132 @@ impl TelegramNotifier {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
+        let (app_tx, _) = broadcast::channel(128);
         Self {
             bot_token: settings.telegram_bot_token.clone(),
             chat_id: settings.telegram_chat_id.clone(),
             client,
             alert_cooldowns: Mutex::new(HashMap::new()),
+            pool: None,
+            app_tx,
         }
+    }
+
+    pub fn with_pool(settings: &Settings, pool: SqlitePool) -> Self {
+        let mut notifier = Self::new(settings);
+        notifier.pool = Some(pool);
+        notifier
+    }
+
+    pub fn subscribe_app_alerts(&self) -> broadcast::Receiver<AppNotification> {
+        self.app_tx.subscribe()
+    }
+
+    pub async fn publish_app_alert(
+        &self,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> AppNotification {
+        let created_at = Utc::now().to_rfc3339();
+        let mut id = 0i64;
+        if let Some(ref pool) = self.pool {
+            match sqlx::query(
+                r#"
+                INSERT INTO app_notifications (category, severity, title, body, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5)
+                "#,
+            )
+            .bind(category)
+            .bind(severity)
+            .bind(title)
+            .bind(body)
+            .bind(&created_at)
+            .execute(pool)
+            .await
+            {
+                Ok(res) => {
+                    id = res.last_insert_rowid();
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to persist app notification");
+                }
+            }
+        }
+        let alert = AppNotification {
+            id,
+            category: category.to_string(),
+            severity: severity.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            created_at,
+        };
+        let _ = self.app_tx.send(alert.clone());
+        alert
+    }
+
+    pub async fn list_app_alerts_since(
+        &self,
+        since_id: i64,
+        limit: i64,
+    ) -> Result<(Vec<AppNotification>, i64), AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok((Vec::new(), 0));
+        };
+        let capped = limit.clamp(1, 100);
+        let rows = if since_id > 0 {
+            sqlx::query(
+                r#"
+                SELECT id, category, severity, title, body, created_at
+                FROM app_notifications
+                WHERE id > ?1
+                ORDER BY id ASC
+                LIMIT ?2
+                "#,
+            )
+            .bind(since_id)
+            .bind(capped)
+            .fetch_all(pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, category, severity, title, body, created_at
+                FROM app_notifications
+                ORDER BY id DESC
+                LIMIT ?1
+                "#,
+            )
+            .bind(capped)
+            .fetch_all(pool)
+            .await?
+        };
+        let items = rows
+            .into_iter()
+            .map(|row| AppNotification {
+                id: row.get("id"),
+                category: row.get("category"),
+                severity: row.get("severity"),
+                title: row.get("title"),
+                body: row.get("body"),
+                created_at: row.get("created_at"),
+            })
+            .collect();
+        let (latest_id,): (i64,) =
+            sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM app_notifications")
+                .fetch_one(pool)
+                .await?;
+        Ok((items, latest_id))
+    }
+
+    pub async fn send_app_test_alert(&self) -> AppNotification {
+        let body = format!(
+            "本机提醒通道已就绪，无需 Telegram 也可实时接收交易与告警通知。\n时间: {} (GMT+8)",
+            format_gmt8_now()
+        );
+        self.publish_app_alert("system", "info", "OKX Sentinel 测试提醒", &body)
+            .await
     }
 
     pub fn is_configured(&self) -> bool {
@@ -370,10 +663,14 @@ impl NotifierBackend for TelegramNotifier {
         exchange: &str,
     ) -> BoxFuture<'_, bool> {
         let msg = MessageFormatter::format_event_markdown(event, trader_name, exchange);
+        let (app_severity, app_title, app_body) =
+            format_position_event_plain(event, trader_name, exchange);
         let dedup_id = event.dedup_id.clone();
         let event_id = event.id;
         let tname = trader_name.to_string();
         Box::pin(async move {
+            self.publish_app_alert("signal", &app_severity, &app_title, &app_body)
+                .await;
             if !self.is_configured() {
                 tracing::info!(
                     trader = %tname,
@@ -398,7 +695,12 @@ impl NotifierBackend for TelegramNotifier {
 
     fn send_html_message(&self, html_text: &str) -> BoxFuture<'_, bool> {
         let text = html_text.to_string();
+        let plain = strip_html_tags(html_text);
+        let (severity, category) = infer_severity_and_category(&plain);
+        let (title, body) = split_title_and_body(&plain);
         Box::pin(async move {
+            self.publish_app_alert(category, severity, &title, &body)
+                .await;
             if !self.is_configured() {
                 tracing::info!("[Telegram Dry-run] HTML preview:\n{}", text);
                 return true;

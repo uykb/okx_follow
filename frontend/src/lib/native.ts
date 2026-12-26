@@ -1,10 +1,28 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { Preferences } from "@capacitor/preferences";
 import { StatusBar, Style } from "@capacitor/status-bar";
 
+interface AlertBridgePlugin {
+  setSystemBarTheme(options: { dark: boolean }): Promise<{ ok: boolean }>;
+  startAlertService(options: {
+    apiBase: string;
+    token: string;
+  }): Promise<{ running: boolean; permissionGranted?: boolean }>;
+  stopAlertService(): Promise<{ running: boolean }>;
+  getAlertStatus(): Promise<{
+    enabled: boolean;
+    running: boolean;
+    permissionGranted: boolean;
+    lastAlertId: number;
+  }>;
+}
+
+const AlertBridge = registerPlugin<AlertBridgePlugin>("AlertBridge");
+
 const API_BASE_KEY = "okx_api_base";
 const AUTH_TOKEN_KEY = "okx_auth_token";
+const ALERTS_ENABLED_KEY = "okx_native_alerts_enabled";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
@@ -97,11 +115,60 @@ export async function setStoredAuthToken(token: string | null): Promise<void> {
 export async function syncNativeStatusBar(theme: "light" | "dark"): Promise<void> {
   if (!isNativeApp()) return;
   try {
+    await AlertBridge.setSystemBarTheme({ dark: theme === "dark" });
+  } catch {
+    // ignore if native bridge is unavailable
+  }
+  try {
     await StatusBar.setOverlaysWebView({ overlay: false });
     await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light });
     await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#0b0e11" : "#f7f8fa" });
   } catch {
     // ignore on unsupported WebViews
+  }
+}
+
+export async function getNativeAlertsEnabled(): Promise<boolean> {
+  if (!isNativeApp()) return false;
+  try {
+    const res = await Preferences.get({ key: ALERTS_ENABLED_KEY });
+    if (res.value === null || res.value === undefined) return true;
+    return res.value !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export async function setNativeAlertsEnabled(enabled: boolean): Promise<void> {
+  if (!isNativeApp()) return;
+  try {
+    await Preferences.set({ key: ALERTS_ENABLED_KEY, value: enabled ? "true" : "false" });
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function startNativeAlertService(): Promise<{
+  running: boolean;
+  permissionGranted?: boolean;
+}> {
+  if (!isNativeApp()) return { running: false };
+  const apiBase = getStoredApiBase();
+  const token = getStoredAuthToken();
+  if (!apiBase || !token) return { running: false };
+  try {
+    return await AlertBridge.startAlertService({ apiBase, token });
+  } catch {
+    return { running: false };
+  }
+}
+
+export async function stopNativeAlertService(): Promise<void> {
+  if (!isNativeApp()) return;
+  try {
+    await AlertBridge.stopAlertService();
+  } catch {
+    // ignore bridge errors
   }
 }
 

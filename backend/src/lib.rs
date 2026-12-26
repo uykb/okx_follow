@@ -64,7 +64,7 @@ impl AppState {
         let okx = Arc::new(OKXExchangeAdapter::new(&settings));
         let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), settings.okx_ws_auto_subscribe);
         let binance: Arc<dyn BinanceApi> = Arc::new(BinanceFuturesClient::new(&settings));
-        let notifier = Arc::new(TelegramNotifier::new(&settings));
+        let notifier = Arc::new(TelegramNotifier::with_pool(&settings, pool.clone()));
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
         let risk = Arc::new(RiskEngine::new(pool.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));

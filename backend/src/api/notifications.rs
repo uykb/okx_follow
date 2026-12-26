@@ -1,15 +1,21 @@
+use std::{collections::VecDeque, convert::Infallible, time::Duration};
+
 use axum::{
     extract::{Query, State},
+    response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
     Json, Router,
 };
+use futures::{stream, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
     db::row_to_event,
     error::AppError,
     models::{PageResult, PositionEvent, ResponseEnvelope},
+    services::notifier::AppNotification,
     AppState,
 };
 
@@ -160,6 +166,116 @@ async fn list_notifications(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct AlertsQuery {
+    #[serde(default)]
+    pub since_id: i64,
+    #[serde(default = "default_alerts_limit")]
+    pub limit: i64,
+}
+
+fn default_alerts_limit() -> i64 {
+    50
+}
+
+async fn list_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<AlertsQuery>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let (items, latest_id) = state
+        .notifier
+        .list_app_alerts_since(q.since_id, q.limit)
+        .await?;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "items": items,
+        "latest_id": latest_id,
+    }))))
+}
+
+struct AlertStreamState {
+    backlog: VecDeque<AppNotification>,
+    rx: tokio::sync::broadcast::Receiver<AppNotification>,
+    last_sent_id: i64,
+}
+
+async fn stream_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<AlertsQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // Subscribe BEFORE querying backlog so no alert slips between replay and live stream.
+    let rx = state.notifier.subscribe_app_alerts();
+    let since_id = q.since_id.max(0);
+    let backlog_limit = q.limit.clamp(1, 20);
+    let backlog: VecDeque<AppNotification> = if since_id > 0 {
+        state
+            .notifier
+            .list_app_alerts_since(since_id, backlog_limit)
+            .await
+            .map(|(items, _)| items.into_iter().collect())
+            .unwrap_or_default()
+    } else {
+        VecDeque::new()
+    };
+
+    let init = AlertStreamState {
+        backlog,
+        rx,
+        last_sent_id: since_id,
+    };
+
+    let stream = stream::unfold(init, |mut st| async move {
+        if let Some(alert) = st.backlog.pop_front() {
+            if alert.id > st.last_sent_id {
+                st.last_sent_id = alert.id;
+            }
+            let data = serde_json::to_string(&alert).unwrap_or_else(|_| "{}".to_string());
+            let ev = Event::default()
+                .event("alert")
+                .id(alert.id.to_string())
+                .data(data);
+            return Some((Ok(ev), st));
+        }
+
+        loop {
+            match st.rx.recv().await {
+                Ok(alert) => {
+                    if alert.id > 0 && alert.id <= st.last_sent_id {
+                        continue;
+                    }
+                    if alert.id > st.last_sent_id {
+                        st.last_sent_id = alert.id;
+                    }
+                    let data = serde_json::to_string(&alert).unwrap_or_else(|_| "{}".to_string());
+                    let ev = Event::default()
+                        .event("alert")
+                        .id(alert.id.to_string())
+                        .data(data);
+                    return Some((Ok(ev), st));
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+async fn test_app_alert(
+    State(state): State<AppState>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let alert = state.notifier.send_app_test_alert().await;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "status": "ok",
+        "message": "已发送本机测试提醒",
+        "alert": alert,
+    }))))
+}
+
 async fn test_telegram(State(state): State<AppState>) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     state.notifier.test_connection().await?;
     Ok(Json(ResponseEnvelope::ok(json!({
@@ -172,4 +288,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/notifications", get(list_notifications))
         .route("/notifications/test-tg", post(test_telegram))
+        .route("/alerts", get(list_alerts))
+        .route("/alerts/stream", get(stream_alerts))
+        .route("/alerts/test", post(test_app_alert))
 }

@@ -1,12 +1,21 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import {
+  getNativeAlertsEnabled,
+  isNativeApp,
+  setNativeAlertsEnabled,
+  startNativeAlertService,
+  stopNativeAlertService,
+} from "@/lib/native";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 import {
   Activity,
+  Bell,
+  BellOff,
   Bot,
   Grid3x3,
   LayoutDashboard,
@@ -22,6 +31,19 @@ export function NavBar() {
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [alertsEnabled, setAlertsEnabled] = useState(true);
+  const native = isNativeApp();
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    getNativeAlertsEnabled().then((val) => {
+      if (active) setAlertsEnabled(val);
+    });
+    return () => {
+      active = false;
+    };
+  }, [native]);
 
   const { isSuccess } = useQuery({
     queryKey: ["health"],
@@ -129,6 +151,26 @@ export function NavBar() {
     setTimeout(() => setIsRefreshing(false), 500);
   };
 
+  const handleToggleAlerts = async () => {
+    const next = !alertsEnabled;
+    await setNativeAlertsEnabled(next);
+    if (next) {
+      const res = await startNativeAlertService();
+      if (res.permissionGranted === false) {
+        setAlertsEnabled(false);
+        await setNativeAlertsEnabled(false);
+        emitIsland({ message: "请在系统设置中允许通知权限", tone: "warning", durationMs: 2600 });
+        return;
+      }
+      setAlertsEnabled(true);
+      emitIsland({ message: "已开启本机实时提醒", tone: "success", durationMs: 1800 });
+    } else {
+      await stopNativeAlertService();
+      setAlertsEnabled(false);
+      emitIsland({ message: "已关闭本机实时提醒", tone: "info", durationMs: 1800 });
+    }
+  };
+
   const handleToggleTheme = () => {
     const nextLabel = theme === "dark" ? "已切换浅色主题" : "已切换深色主题";
     toggleTheme();
@@ -208,6 +250,25 @@ export function NavBar() {
           </div>
 
           <div className="flex items-center space-x-2 text-xs">
+            {native && (
+              <button
+                onClick={handleToggleAlerts}
+                className={`p-1.5 rounded-lg border transition-colors flex items-center justify-center ${
+                  alertsEnabled
+                    ? "border-[#a3e9cb] bg-[#eafaf3] text-[#008a52] dark:border-[#00c076]/35 dark:bg-[#00c076]/15 dark:text-[#00c076]"
+                    : "border-surface-border hover:bg-surface-hover text-gray-400 dark:text-gray-500"
+                }`}
+                title={alertsEnabled ? "本机实时提醒已开启（点击关闭）" : "本机实时提醒已关闭（点击开启）"}
+                aria-label="切换本机提醒"
+              >
+                {alertsEnabled ? (
+                  <Bell className="w-3.5 h-3.5" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+
             <button
               onClick={handleToggleTheme}
               className="p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors flex items-center justify-center"
