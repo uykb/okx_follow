@@ -3817,3 +3817,570 @@ async fn test_app_notifications_persistence_and_endpoints() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"].as_i64().unwrap(), second_id);
 }
+
+#[tokio::test]
+async fn test_p0_health_capabilities_and_cors_headers() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.app_env = "production".to_string();
+    settings.telegram_bot_token = "bot-token".to_string();
+    settings.telegram_chat_id = "12345".to_string();
+    settings.binance_copy_trade_enabled = true;
+    settings.r2_endpoint.clear();
+    let pool = create_pool(&db_path).await.unwrap();
+    let state = AppState::build(pool, settings);
+    let app = build_router(state);
+
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let body = health_resp.into_body().collect().await.unwrap().to_bytes();
+    let json_val: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json_val["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json_val["data"]["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json_val["data"]["capabilities"]["telegram_configured"], true);
+    assert_eq!(json_val["data"]["capabilities"]["r2_enabled"], false);
+    assert_eq!(json_val["data"]["capabilities"]["copytrade_enabled"], true);
+
+    let preflight = app
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/alerts/stream")
+                .header(header::ORIGIN, "https://localhost")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(
+                    header::ACCESS_CONTROL_REQUEST_HEADERS,
+                    "authorization,last-event-id,if-none-match,x-app-version,x-device-id,x-device-name,x-app-platform",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::OK);
+    let allow_hdrs = preflight
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for h in [
+        "last-event-id",
+        "if-none-match",
+        "x-app-version",
+        "x-device-id",
+        "x-device-name",
+        "x-app-platform",
+    ] {
+        assert!(allow_hdrs.contains(h), "missing CORS allow header: {h} in {allow_hdrs}");
+    }
+}
+
+#[tokio::test]
+async fn test_p0_alerts_route_unread_read_ack_and_sse_last_event_id() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "test-admin-password".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    let state = AppState::build(pool, settings);
+
+    let a_martin = state
+        .notifier
+        .publish_app_alert("martin", "info", "M", "martin body")
+        .await;
+    let a_copy = state
+        .notifier
+        .publish_app_alert("copytrade", "warning", "C", "copy body")
+        .await;
+    let a_risk = state
+        .notifier
+        .publish_app_alert("risk", "critical", "R", "risk body")
+        .await;
+    let a_sig = state
+        .notifier
+        .publish_app_alert("signal", "info", "S", "signal body")
+        .await;
+    let a_sys = state
+        .notifier
+        .publish_app_alert("system", "info", "Sys", "sys body")
+        .await;
+
+    assert_eq!(a_martin.route, "/martin");
+    assert_eq!(a_copy.route, "/copytrade");
+    assert_eq!(a_risk.route, "/copytrade");
+    assert_eq!(a_sig.route, "/positions");
+    assert_eq!(a_sys.route, "/alerts");
+    assert!(a_martin.read_at.is_none());
+    assert!(a_martin.acked_at.is_none());
+
+    let app = build_router(state);
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
+    let token = serde_json::from_slice::<Value>(&login_bytes).unwrap()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unread count initially 5
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json["data"]["unread_count"], 5);
+
+    // Mark read up_to_id = a_copy.id (2 rows: a_martin, a_copy)
+    let read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/read")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "up_to_id": a_copy.id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_resp.status(), StatusCode::OK);
+    let read_json: Value =
+        serde_json::from_slice(&read_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(read_json["data"]["updated"], 2);
+
+    // Ack a_risk (also marks it read via COALESCE)
+    let ack_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/alerts/{}/ack", a_risk.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack_resp.status(), StatusCode::OK);
+    let ack_json: Value =
+        serde_json::from_slice(&ack_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ack_json["data"]["acked"], true);
+    assert_eq!(ack_json["data"]["id"], a_risk.id);
+
+    // Acking unknown id returns 404
+    let ack_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/999999/ack")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack_missing.status(), StatusCode::NOT_FOUND);
+
+    // Remaining unread should be 2 (a_sig, a_sys) and a_risk has both read_at & acked_at
+    let list_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json2: Value =
+        serde_json::from_slice(&list_resp2.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(list_json2["data"]["unread_count"], 2);
+    let risk_row = list_json2["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == a_risk.id)
+        .unwrap();
+    assert!(risk_row["read_at"].as_str().is_some());
+    assert!(risk_row["acked_at"].as_str().is_some());
+    assert_eq!(risk_row["route"], "/copytrade");
+
+    // Mark all read with empty body (no Content-Type)
+    let read_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/read")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_all.status(), StatusCode::OK);
+    let read_all_json: Value =
+        serde_json::from_slice(&read_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(read_all_json["data"]["updated"], 2);
+
+    // SSE stream honors Last-Event-ID header and replays strictly after max(Last-Event-ID, since_id)
+    let sse_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts/stream?since_id=0&limit=10")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("Last-Event-ID", a_sig.id.to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut body_stream = sse_resp.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body_stream.frame())
+        .await
+        .expect("SSE frame timeout")
+        .expect("SSE stream ended")
+        .expect("SSE frame error");
+    let text = String::from_utf8_lossy(frame.data_ref().unwrap()).to_string();
+    assert!(
+        text.contains(&format!("id: {}", a_sys.id)),
+        "expected SSE replay starting after Last-Event-ID={}, got: {text}",
+        a_sig.id
+    );
+    assert!(text.contains("\"/alerts\""));
+}
+
+#[tokio::test]
+async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "test-admin-password".to_string();
+    settings.viewer_password = "test-viewer-password".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    // Login #1 via JSON body metadata
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "password": "test-admin-password",
+                        "device_name": "MacBook Pro",
+                        "device_id": "dev-mac-1",
+                        "platform": "web",
+                        "app_version": "1.2.3",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok1 = serde_json::from_slice::<Value>(
+        &r1.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Login #2 via X-* header fallback
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Device-Name", "Pixel 9")
+                .header("X-Device-Id", "dev-and-2")
+                .header("X-App-Platform", "android")
+                .header("X-App-Version", "1.2.4")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok2 = serde_json::from_slice::<Value>(
+        &r2.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Login #3 as admin (to test logout-all keeping current)
+    let r3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok3 = serde_json::from_slice::<Value>(
+        &r3.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Login #4 as viewer
+    let rv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-viewer-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tok_viewer = serde_json::from_slice::<Value>(
+        &rv.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap()["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Viewer can only see viewer sessions, and cannot revoke or logout-all
+    let vs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_viewer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vs_resp.status(), StatusCode::OK);
+    let vs_json: Value =
+        serde_json::from_slice(&vs_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let vs_items = vs_json["data"]["items"].as_array().unwrap();
+    assert_eq!(vs_items.len(), 1);
+    assert_eq!(vs_items[0]["username"], "viewer");
+    assert_eq!(vs_items[0]["is_current"], true);
+
+    let v_logout_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/logout-all")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_viewer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_logout_all.status(), StatusCode::FORBIDDEN);
+
+    // Admin lists all 4 sessions and verifies metadata + is_current
+    let ls_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ls_resp.status(), StatusCode::OK);
+    let ls_json: Value =
+        serde_json::from_slice(&ls_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let items = ls_json["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+
+    let s1 = items.iter().find(|i| i["device_id"] == "dev-mac-1").unwrap();
+    assert_eq!(s1["device_name"], "MacBook Pro");
+    assert_eq!(s1["platform"], "web");
+    assert_eq!(s1["app_version"], "1.2.3");
+    assert_eq!(s1["is_current"], true);
+    assert!(s1["last_seen_at"].as_str().is_some());
+
+    let s2 = items.iter().find(|i| i["device_id"] == "dev-and-2").unwrap();
+    let s2_id = s2["id"].as_i64().unwrap();
+    assert_eq!(s2["device_name"], "Pixel 9");
+    assert_eq!(s2["platform"], "android");
+    assert_eq!(s2["app_version"], "1.2.4");
+    assert_eq!(s2["is_current"], false);
+
+    // Admin revokes session #2
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/auth/sessions/{s2_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_json: Value =
+        serde_json::from_slice(&del_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(del_json["data"]["revoked"], true);
+    assert_eq!(del_json["data"]["id"], s2_id);
+
+    // tok2 is now invalid
+    let tok2_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok2_check.status(), StatusCode::UNAUTHORIZED);
+
+    // Logout-all keeping current (tok1) revokes tok3 and viewer (2 sessions)
+    let la_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/logout-all")
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"include_current":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(la_resp.status(), StatusCode::OK);
+    let la_json: Value =
+        serde_json::from_slice(&la_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(la_json["data"]["revoked_count"], 2);
+
+    // tok3 invalid, tok1 still valid
+    let tok3_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok3}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok3_check.status(), StatusCode::UNAUTHORIZED);
+
+    let tok1_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok1_check.status(), StatusCode::OK);
+
+    // Logout-all including current revokes tok1
+    let la_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/logout-all")
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"include_current":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(la_all.status(), StatusCode::OK);
+    let la_all_json: Value =
+        serde_json::from_slice(&la_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(la_all_json["data"]["revoked_count"], 1);
+
+    // tok1 now invalid
+    let tok1_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok1_after.status(), StatusCode::UNAUTHORIZED);
+
+    // Audit logs recorded REVOKE_SESSION and LOGOUT_ALL
+    let (revoke_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'REVOKE_SESSION'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (logout_all_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'LOGOUT_ALL'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revoke_cnt, 1);
+    assert_eq!(logout_all_cnt, 2);
+}

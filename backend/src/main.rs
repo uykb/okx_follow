@@ -58,6 +58,15 @@ async fn main() {
         "Starting OKX Sentinel Axum backend"
     );
 
+    if settings.app_env.eq_ignore_ascii_case("production")
+        && settings.admin_password == "okx2026admin"
+    {
+        tracing::error!(
+            "Refusing to boot in production with default ADMIN_PASSWORD; set a strong ADMIN_PASSWORD env var"
+        );
+        std::process::exit(1);
+    }
+
     let db_path = normalize_sqlite_path(&settings.database_url);
     let mut restored_on_boot = false;
     let mut force_safe_pause_on_boot = false;
