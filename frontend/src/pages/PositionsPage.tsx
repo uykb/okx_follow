@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
@@ -437,14 +437,14 @@ export function PositionsPage() {
         </div>
       </div>
 
-      {/* Mobile View */}
-      <div className="md:hidden space-y-3">
+      {/* Unified Responsive Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {isLoading ? (
-          <div className="bg-surface p-8 rounded-2xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-8 rounded-2xl border border-surface-border text-center text-gray-400 text-sm">
             持仓状态加载中...
           </div>
         ) : positions.length === 0 ? (
-          <div className="bg-surface p-10 rounded-2xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-10 rounded-2xl border border-surface-border text-center text-gray-400 text-sm">
             当前交易员暂无活动持仓。
           </div>
         ) : displayMode === "summary" && filterStatus === "open" ? (
@@ -457,7 +457,7 @@ export function PositionsPage() {
               >
                 <div className="flex items-start justify-between">
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <h2 className="font-extrabold text-base text-gray-900 dark:text-white tracking-tight">
                         {g.instDisplayName}
                       </h2>
@@ -467,6 +467,7 @@ export function PositionsPage() {
                         </span>
                       )}
                     </div>
+                    <div className="text-[11px] font-mono text-gray-400 mt-0.5">{g.inst_id}</div>
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold ${
@@ -488,12 +489,15 @@ export function PositionsPage() {
                       <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-surface-hover text-gray-700 dark:text-gray-200 border border-surface-border font-bold">
                         {g.leverText}
                       </span>
-                      <span className="text-gray-400 font-mono text-[11px] ml-1">
+                      <span
+                        className="text-gray-400 font-mono text-[11px] ml-1"
+                        title={formatGMT8DateTime(g.latestOpenTime)}
+                      >
                         {formatGMT8ShortDate(g.latestOpenTime)}
                       </span>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30 shrink-0">
                     汇总
                   </span>
                 </div>
@@ -576,34 +580,46 @@ export function PositionsPage() {
                         return (
                           <div
                             key={sub.id}
-                            className="flex items-center justify-between text-xs py-1.5 border-b border-surface-border last:border-0"
+                            className="space-y-1 text-xs py-2 border-b border-surface-border last:border-0"
                           >
-                            <div>
-                              <span className="font-mono text-gray-400 text-[10px] mr-1.5">
-                                #{idx + 1}
-                              </span>
-                              <span className="font-mono font-bold text-gray-900 dark:text-white">
-                                @{sd.openAvgPxText}
-                              </span>
-                              <span className="text-gray-400 text-[10px] ml-1">
-                                ({sd.posSize} 张)
-                              </span>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <span className="font-mono text-gray-400 text-[10px] mr-1.5">
+                                  #{idx + 1}
+                                </span>
+                                <span className="font-mono font-bold text-gray-900 dark:text-white">
+                                  @{sd.openAvgPxText}
+                                </span>
+                                <span className="text-gray-400 text-[10px] ml-1.5 font-mono">
+                                  {sd.posSize} {sd.posCcy}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span
+                                  className={`font-mono font-bold ${
+                                    sd.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
+                                  }`}
+                                >
+                                  {sd.uplText} U ({sd.uplRatioText})
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setInspectingRaw(sub.raw_data)}
+                                  title="查看 OKX 原始报文"
+                                  aria-label="查看 OKX 原始报文"
+                                  className="text-gray-400 hover:text-black dark:hover:text-white p-0.5"
+                                >
+                                  <FileJson className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </div>
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`font-mono font-bold ${
-                                  sd.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                                }`}
-                              >
-                                {sd.uplText} U
+                            <div className="flex items-center justify-between text-[10px] font-mono text-gray-400">
+                              <span>
+                                保证金 {sd.marginText} · 标记 {sd.markPxText}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => setInspectingRaw(sub.raw_data)}
-                                className="text-gray-400 hover:text-black dark:hover:text-white"
-                              >
-                                <FileJson className="w-3.5 h-3.5" />
-                              </button>
+                              <span title={formatGMT8DateTime(sub.open_time)}>
+                                {formatGMT8ShortDate(sub.open_time)}
+                              </span>
                             </div>
                           </div>
                         );
@@ -622,11 +638,12 @@ export function PositionsPage() {
                 key={pos.id}
                 className="bg-surface rounded-2xl border border-surface-border p-4 shadow-sm space-y-3"
               >
-                <div className="flex items-start justify-between">
+                <div className="flex items-start justify-between gap-2">
                   <div>
                     <h2 className="font-extrabold text-base text-gray-900 dark:text-white">
                       {d.instDisplayName}
                     </h2>
+                    <div className="text-[11px] font-mono text-gray-400 mt-0.5">{pos.inst_id}</div>
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold ${
@@ -643,30 +660,70 @@ export function PositionsPage() {
                       <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-surface-hover text-gray-700 dark:text-gray-200 border border-surface-border font-bold">
                         {d.leverText}
                       </span>
+                      <span
+                        className="text-gray-400 font-mono text-[11px] ml-1"
+                        title={formatGMT8DateTime(pos.open_time)}
+                      >
+                        {formatGMT8ShortDate(pos.open_time)}
+                      </span>
                     </div>
                   </div>
                   <button
+                    type="button"
                     onClick={() => setInspectingRaw(pos.raw_data)}
-                    className="p-1.5 rounded-lg bg-surface-hover text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white"
+                    title="查看 OKX 原始报文"
+                    aria-label="查看 OKX 原始报文"
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-surface-hover text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white border border-surface-border text-[11px] font-medium shrink-0"
                   >
-                    <FileJson className="w-4 h-4" />
+                    <FileJson className="w-3.5 h-3.5" />
+                    <span>JSON</span>
                   </button>
                 </div>
-                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border text-xs">
+                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border">
+                  <div>
+                    <span className="text-[11px] text-gray-400 block">收益 (USDT)</span>
+                    <span
+                      className={`text-lg font-extrabold font-mono ${
+                        d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
+                      }`}
+                    >
+                      {d.uplText}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[11px] text-gray-400 block">收益率</span>
+                    <span
+                      className={`text-lg font-extrabold font-mono ${
+                        d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
+                      }`}
+                    >
+                      {d.uplRatioText}
+                    </span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-surface-border text-xs">
+                  <div>
+                    <span className="text-[11px] text-gray-400 block">持仓量 ({d.posCcy})</span>
+                    <span className="font-mono font-bold text-gray-900 dark:text-white">
+                      {d.posSize}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-gray-400 block">保证金 (USDT)</span>
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                      {d.marginText}
+                    </span>
+                  </div>
                   <div>
                     <span className="text-[11px] text-gray-400 block">开仓均价</span>
                     <span className="font-mono font-bold text-gray-900 dark:text-white">
                       {d.openAvgPxText}
                     </span>
                   </div>
-                  <div className="text-right">
-                    <span className="text-[11px] text-gray-400 block">收益 (USDT)</span>
-                    <span
-                      className={`font-mono font-bold ${
-                        d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                      }`}
-                    >
-                      {d.uplText}
+                  <div>
+                    <span className="text-[11px] text-gray-400 block">标记价格</span>
+                    <span className="font-mono font-bold text-gray-900 dark:text-white">
+                      {d.markPxText}
                     </span>
                   </div>
                 </div>
@@ -674,286 +731,6 @@ export function PositionsPage() {
             );
           })
         )}
-      </div>
-
-      {/* Desktop Table */}
-      <div className="hidden md:block bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface-subtle text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider border-b border-surface-border">
-              <tr>
-                <th className="p-4">标的代码</th>
-                <th className="p-4">持仓方向</th>
-                <th className="p-4">收益 (USDT)</th>
-                <th className="p-4">收益率</th>
-                <th className="p-4">持仓量</th>
-                <th className="p-4">保证金 (USDT)</th>
-                <th className="p-4">开仓均价</th>
-                <th className="p-4">标记价格</th>
-                <th className="p-4">开仓时间</th>
-                <th className="p-4 text-right">OKX 原文</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-surface-border">
-              {isLoading ? (
-                <tr>
-                  <td colSpan={10} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    持仓状态加载中...
-                  </td>
-                </tr>
-              ) : positions.length === 0 ? (
-                <tr>
-                  <td colSpan={10} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    当前交易员暂无活动持仓。
-                  </td>
-                </tr>
-              ) : displayMode === "summary" && filterStatus === "open" ? (
-                mergedPositions.map((g) => {
-                  const isExpanded = !!expandedKeys[g.key];
-                  return (
-                    <Fragment key={g.key}>
-                      <tr
-                        className="hover:bg-surface-hover/70 transition-colors bg-surface font-medium cursor-pointer"
-                        onClick={() => g.subPositionsCount > 1 && toggleExpand(g.key)}
-                      >
-                        <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                          <div className="flex items-center gap-2">
-                            {g.subPositionsCount > 1 ? (
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleExpand(g.key);
-                                }}
-                                className="p-1 rounded hover:bg-surface-hover text-gray-500 dark:text-gray-400"
-                              >
-                                {isExpanded ? (
-                                  <ChevronDown className="w-4 h-4 text-black dark:text-white" />
-                                ) : (
-                                  <ChevronRight className="w-4 h-4" />
-                                )}
-                              </button>
-                            ) : (
-                              <div className="w-4" />
-                            )}
-                            <div>
-                              <span>{g.instDisplayName}</span>
-                              {g.subPositionsCount > 1 && (
-                                <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
-                                  {g.subPositionsCount} 笔合并
-                                </span>
-                              )}
-                              <span className="block text-[11px] text-gray-400 font-normal">
-                                {g.inst_id}
-                              </span>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="p-4">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-xs font-bold border ${
-                                g.isLong
-                                  ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
-                                  : "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:border-[#f6465d]/30"
-                              }`}
-                            >
-                              {g.sideText}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold bg-surface-hover text-gray-700 dark:text-gray-200 border border-surface-border">
-                              {g.leverText}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-surface-subtle text-gray-500 dark:text-gray-400 border border-surface-border">
-                              {g.marginModeText}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="p-4 font-mono font-bold">
-                          <span
-                            className={
-                              g.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                            }
-                          >
-                            {g.uplText}
-                          </span>
-                        </td>
-                        <td className="p-4 font-mono font-bold">
-                          <span
-                            className={
-                              g.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                            }
-                          >
-                            {g.uplRatioText}
-                          </span>
-                        </td>
-                        <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                          {g.totalPosSizeText}{" "}
-                          <span className="text-xs text-gray-400 font-normal">{g.posCcy}</span>
-                        </td>
-                        <td className="p-4 font-mono font-semibold text-gray-800 dark:text-gray-200">
-                          {g.marginText}
-                        </td>
-                        <td className="p-4 font-mono font-extrabold text-gray-900 dark:text-white text-base">
-                          {g.openAvgPxText}
-                        </td>
-                        <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                          {g.markPxText}
-                        </td>
-                        <td
-                          className="p-4 text-xs font-mono text-gray-500 dark:text-gray-400"
-                          title={formatGMT8DateTime(g.latestOpenTime)}
-                        >
-                          {formatGMT8ShortDate(g.latestOpenTime)}
-                        </td>
-                        <td className="p-4 text-right">
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
-                            汇总
-                          </span>
-                        </td>
-                      </tr>
-                      {isExpanded &&
-                        g.subPositions.map((sub, idx) => {
-                          const sd = getPositionDetails(sub);
-                          return (
-                            <tr
-                              key={sub.id}
-                              className="bg-surface-subtle text-xs text-gray-600 dark:text-gray-300 border-l-4 border-l-black/70 dark:border-l-white/60"
-                            >
-                              <td className="py-2.5 px-4 pl-10 font-mono text-gray-500 dark:text-gray-400">
-                                ↳ 分笔 #{idx + 1}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-gray-500 dark:text-gray-400">
-                                {sd.sideText} ({sd.leverText})
-                              </td>
-                              <td
-                                className={`py-2.5 px-4 font-mono font-semibold ${
-                                  sd.isProfit
-                                    ? "text-[#008a52] dark:text-[#00c076]"
-                                    : "text-[#f6465d]"
-                                }`}
-                              >
-                                {sd.uplText}
-                              </td>
-                              <td
-                                className={`py-2.5 px-4 font-mono font-semibold ${
-                                  sd.isProfit
-                                    ? "text-[#008a52] dark:text-[#00c076]"
-                                    : "text-[#f6465d]"
-                                }`}
-                              >
-                                {sd.uplRatioText}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-gray-800 dark:text-gray-200">
-                                {sd.posSize} {sd.posCcy}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-gray-700 dark:text-gray-300">
-                                {sd.marginText}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono font-bold text-gray-900 dark:text-white">
-                                {sd.openAvgPxText}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-gray-700 dark:text-gray-300">
-                                {sd.markPxText}
-                              </td>
-                              <td className="py-2.5 px-4 font-mono text-gray-400">
-                                {formatGMT8ShortDate(sub.open_time)}
-                              </td>
-                              <td className="py-2.5 px-4 text-right">
-                                <button
-                                  onClick={() => setInspectingRaw(sub.raw_data)}
-                                  className="text-gray-400 hover:text-black dark:hover:text-white p-1"
-                                >
-                                  <FileJson className="w-3.5 h-3.5" />
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                    </Fragment>
-                  );
-                })
-              ) : (
-                positions.map((pos) => {
-                  const d = getPositionDetails(pos);
-                  return (
-                    <tr key={pos.id} className="hover:bg-surface-hover/70 transition-colors">
-                      <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                        {d.instDisplayName}
-                        <span className="block text-[11px] text-gray-400 font-normal">
-                          {pos.inst_id}
-                        </span>
-                      </td>
-                      <td className="p-4">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded text-xs font-bold border ${
-                              d.isLong
-                                ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
-                                : "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:border-[#f6465d]/30"
-                            }`}
-                          >
-                            {d.sideText}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold bg-surface-hover text-gray-700 dark:text-gray-200 border border-surface-border">
-                            {d.leverText}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-surface-subtle text-gray-500 dark:text-gray-400 border border-surface-border">
-                            {d.marginModeText}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="p-4 font-mono font-bold">
-                        <span
-                          className={
-                            d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                          }
-                        >
-                          {d.uplText}
-                        </span>
-                      </td>
-                      <td className="p-4 font-mono font-bold">
-                        <span
-                          className={
-                            d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
-                          }
-                        >
-                          {d.uplRatioText}
-                        </span>
-                      </td>
-                      <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                        {d.posSize}{" "}
-                        <span className="text-xs text-gray-400 font-normal">{d.posCcy}</span>
-                      </td>
-                      <td className="p-4 font-mono font-semibold text-gray-800 dark:text-gray-200">
-                        {d.marginText}
-                      </td>
-                      <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                        {d.openAvgPxText}
-                      </td>
-                      <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                        {d.markPxText}
-                      </td>
-                      <td
-                        className="p-4 text-xs font-mono text-gray-500 dark:text-gray-400"
-                        title={formatGMT8DateTime(pos.open_time)}
-                      >
-                        {formatGMT8ShortDate(pos.open_time)}
-                      </td>
-                      <td className="p-4 text-right">
-                        <button
-                          onClick={() => setInspectingRaw(pos.raw_data)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-xs font-medium text-gray-700 dark:text-gray-200 border border-surface-border"
-                        >
-                          <FileJson className="w-3.5 h-3.5" />
-                          <span>JSON</span>
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
       </div>
 
       {inspectingRaw && (

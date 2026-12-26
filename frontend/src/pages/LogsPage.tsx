@@ -141,14 +141,14 @@ export function LogsPage() {
         </Link>
       </div>
 
-      {/* Mobile Cards */}
-      <div className="md:hidden space-y-3">
+      {/* Unified Responsive Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {isLoading ? (
-          <div className="bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
             加载日志中...
           </div>
         ) : events.length === 0 ? (
-          <div className="bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
             暂无变动推送记录。当检测到持仓变动时将自动记录并推送。
           </div>
         ) : (
@@ -190,12 +190,16 @@ export function LogsPage() {
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-surface-border flex items-center justify-between text-[11px]">
+              <div className="pt-2 border-t border-surface-border flex items-center justify-between text-[11px] gap-2">
                 <div className="flex items-center gap-1 font-mono text-gray-500 dark:text-gray-400">
                   <Clock className="w-3 h-3 text-gray-400 shrink-0" />
                   <span>{formatGMT8DateTime(ev.created_at)}</span>
                 </div>
-                {ev.notify_error && (
+                {ev.sent_at ? (
+                  <span className="text-[#008a52] dark:text-[#00c076] font-medium shrink-0">
+                    已确认投递
+                  </span>
+                ) : ev.notify_error ? (
                   <GlassPopover
                     align="end"
                     side="top"
@@ -203,7 +207,7 @@ export function LogsPage() {
                     trigger={
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#fef1f2] dark:bg-[#f6465d]/15 text-[#e11d48] dark:text-[#f6465d] font-medium">
                         <AlertTriangle className="w-3 h-3" />
-                        <span>查看原因</span>
+                        <span>投递失败</span>
                       </span>
                     }
                     content={
@@ -215,106 +219,13 @@ export function LogsPage() {
                       </div>
                     }
                   />
+                ) : (
+                  <span className="text-gray-400 shrink-0">处理中</span>
                 )}
               </div>
             </div>
           ))
         )}
-      </div>
-
-      {/* Desktop Table */}
-      <div className="hidden md:block bg-surface rounded-xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface-subtle text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider border-b border-surface-border">
-              <tr>
-                <th className="p-4">ID</th>
-                <th className="p-4">动作 / 方向</th>
-                <th className="p-4">标的代码</th>
-                <th className="p-4">触发价位</th>
-                <th className="p-4">推送状态</th>
-                <th className="p-4">触发时间 (GMT+8)</th>
-                <th className="p-4 text-right">投递详情</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-surface-border">
-              {isLoading ? (
-                <tr>
-                  <td colSpan={7} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    加载日志中...
-                  </td>
-                </tr>
-              ) : events.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    暂无变动推送记录。当检测到持仓变动时将自动记录并推送。
-                  </td>
-                </tr>
-              ) : (
-                events.map((ev) => (
-                  <tr key={ev.id} className="hover:bg-surface-hover/70 transition-colors">
-                    <td className="p-4 font-mono text-gray-500 dark:text-gray-400 font-semibold">
-                      #{ev.id}
-                    </td>
-                    <td className="p-4">{renderEventBadge(ev.event_type, ev.pos_side)}</td>
-                    <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                      {ev.inst_id}
-                    </td>
-                    <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                      {parseFloat(ev.trigger_price).toLocaleString()}
-                    </td>
-                    <td className="p-4">
-                      <span
-                        className={`px-2 py-0.5 rounded text-xs font-semibold ${
-                          ev.notify_status === "SENT"
-                            ? "bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
-                            : ev.notify_status === "PENDING"
-                            ? "bg-[#fef9e8] text-[#b45309] border border-[#fde68a] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30"
-                            : "bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30"
-                        }`}
-                      >
-                        {ev.notify_status}
-                      </span>
-                    </td>
-                    <td className="p-4 text-xs font-mono text-gray-500 dark:text-gray-400">
-                      {formatGMT8DateTime(ev.created_at)}
-                    </td>
-                    <td className="p-4 text-right text-xs text-gray-500 dark:text-gray-400">
-                      {ev.sent_at ? (
-                        <span className="text-[#008a52] dark:text-[#00c076] font-medium">
-                          已确认投递
-                        </span>
-                      ) : ev.notify_error ? (
-                        <GlassPopover
-                          align="end"
-                          ariaLabel="查看投递失败原因"
-                          trigger={
-                            <span className="inline-flex items-center gap-1 text-[#e11d48] dark:text-[#f6465d] font-medium underline decoration-dotted underline-offset-2 cursor-pointer">
-                              <AlertTriangle className="w-3.5 h-3.5" />
-                              <span>投递失败</span>
-                            </span>
-                          }
-                          content={
-                            <div className="space-y-1">
-                              <div className="font-bold text-[#e11d48] dark:text-[#f6465d]">
-                                投递失败详情
-                              </div>
-                              <p className="font-mono text-[11px] break-all leading-relaxed text-gray-700 dark:text-gray-200">
-                                {ev.notify_error}
-                              </p>
-                            </div>
-                          }
-                        />
-                      ) : (
-                        <span className="text-gray-400">处理中</span>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
       </div>
     </div>
   );

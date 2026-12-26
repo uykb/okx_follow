@@ -2,7 +2,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
-import { hydrateNativeStorage, isNativeApp } from "@/lib/native";
+import { hydrateNativeStorage } from "@/lib/native";
 import { hydrateQueryCache } from "@/lib/queryCache";
 import { queryClient } from "@/lib/queryClient";
 import "./index.css";
@@ -18,11 +18,3 @@ async function bootstrap() {
 }
 
 void bootstrap();
-
-if (import.meta.env.PROD && !isNativeApp() && "serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {
-      // Ignore SW registration error on non-HTTPS origins
-    });
-  });
-}

@@ -34,7 +34,6 @@ import {
   PowerOff,
   RefreshCw,
   ShieldCheck,
-  X,
 } from "lucide-react";
 
 type MartinConfirmAction = "pause" | "resume" | "emergency_close";
@@ -284,7 +283,6 @@ export function MartinPage() {
   const { theme } = useTheme();
   const appActive = useAppActive();
   const [interval, setInterval] = useState("1h");
-  const [feedback, setFeedback] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
@@ -327,16 +325,15 @@ export function MartinPage() {
   const pauseMutation = useMutation({
     mutationFn: (pause: boolean) => (pause ? api.pauseMartin() : api.resumeMartin()),
     onSuccess: async (_, pause) => {
-      const msg = pause ? "马丁策略已暂停（保留已有持仓与挂单）" : "马丁策略已恢复自动运行";
-      setFeedback(msg);
-      emitIsland({ message: pause ? "马丁策略已暂停" : "马丁策略已恢复", tone: pause ? "warning" : "success" });
+      emitIsland({
+        message: pause ? "马丁策略已暂停（保留已有持仓与挂单）" : "马丁策略已恢复自动运行",
+        tone: pause ? "warning" : "success",
+      });
       setPendingConfirm(null);
       await invalidateAll();
     },
     onError: (err: Error) => {
-      const msg = `操作失败: ${err.message}`;
-      setFeedback(msg);
-      emitIsland({ message: msg, tone: "error", durationMs: 3200 });
+      emitIsland({ message: `操作失败: ${err.message}`, tone: "error", durationMs: 3200 });
       setPendingConfirm(null);
     },
   });
@@ -344,17 +341,17 @@ export function MartinPage() {
   const emergencyCloseMutation = useMutation({
     mutationFn: api.emergencyCloseMartin,
     onSuccess: async (res) => {
-      const msg = `紧急平仓完成：撤单 ${res.cancelled_orders} 笔，市价平仓 ${res.closed_qty} ${res.symbol}，策略已暂停`;
-      setFeedback(msg);
-      emitIsland({ message: `马丁全平完成 (${res.closed_qty} ${res.symbol})`, tone: "warning", durationMs: 3200 });
+      emitIsland({
+        message: `马丁全平完成：撤单 ${res.cancelled_orders} 笔，平仓 ${res.closed_qty} ${res.symbol}`,
+        tone: "warning",
+        durationMs: 3200,
+      });
       setPendingConfirm(null);
       setConfirmAckChecked(false);
       await invalidateAll();
     },
     onError: (err: Error) => {
-      const msg = `紧急平仓失败: ${err.message}`;
-      setFeedback(msg);
-      emitIsland({ message: msg, tone: "error", durationMs: 3200 });
+      emitIsland({ message: `紧急平仓失败: ${err.message}`, tone: "error", durationMs: 3200 });
       setPendingConfirm(null);
       setConfirmAckChecked(false);
     },
@@ -772,184 +769,91 @@ export function MartinPage() {
             </button>
           </div>
         </div>
-
-        {feedback && (
-          <div className="animate-fade-in text-xs text-gray-700 dark:text-gray-200 bg-surface-subtle border border-surface-border rounded-xl px-3.5 py-2 flex items-center justify-between">
-            <span>{feedback}</span>
-            <button
-              type="button"
-              onClick={() => setFeedback(null)}
-              className="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 ml-2 p-0.5 rounded"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
       </div>
 
-      {/* Position Detail (CopyTrade Style) */}
+      {/* Position Detail (Unified Responsive Card) */}
       <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-
         {pos?.has_position ? (
-          <>
-            {/* Mobile Card (CopyTrade Style) */}
-            <div className="md:hidden p-4 space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono font-extrabold text-base text-gray-900 dark:text-white">
-                      {state?.symbol || "HYPEUSDT"}
-                    </span>
-                    <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${sideBadgeCls}`}>
-                      {sideText} {pos.leverage}x
-                    </span>
-                  </div>
-                </div>
-
-                <div className="text-right shrink-0">
-                  <span className="block text-[10px] text-gray-400">未实现盈亏</span>
-                  <span
-                    className={`font-mono font-extrabold text-sm ${
-                      pos.unrealized_pnl >= 0
-                        ? "text-[#008a52] dark:text-[#00c076]"
-                        : "text-[#f6465d]"
-                    }`}
-                  >
-                    {pos.unrealized_pnl >= 0 ? "+" : ""}
-                    <RollingNumber
-                      value={pos.unrealized_pnl}
-                      format={(v) => `${Math.abs(v).toFixed(2)} U`}
-                      flashOnChange
-                    />
-                    <span className="ml-1 text-[11px] font-semibold">
-                      ({pos.unrealized_pct >= 0 ? "+" : ""}
-                      {pos.unrealized_pct.toFixed(2)}%)
-                    </span>
+          <div className="p-4 md:p-5 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono font-extrabold text-base text-gray-900 dark:text-white">
+                    {state?.symbol || "HYPEUSDT"}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded text-[11px] font-bold border ${sideBadgeCls}`}>
+                    {sideText} {pos.leverage}x
+                  </span>
+                  <span className="text-[11px] font-mono text-gray-400">
+                    马丁周期 #{state?.cycle_id ?? 0}
                   </span>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5 pt-2.5 border-t border-surface-border text-xs">
-                <div>
-                  <span className="text-[11px] text-gray-400 block">持仓数量</span>
-                  <span className="font-mono font-bold text-gray-900 dark:text-white">
-                    {fmtSize(pos.size)}
+              <div className="text-right shrink-0">
+                <span className="block text-[10px] text-gray-400">未实现盈亏</span>
+                <span
+                  className={`font-mono font-extrabold text-sm ${
+                    pos.unrealized_pnl >= 0
+                      ? "text-[#008a52] dark:text-[#00c076]"
+                      : "text-[#f6465d]"
+                  }`}
+                >
+                  {pos.unrealized_pnl >= 0 ? "+" : ""}
+                  <RollingNumber
+                    value={pos.unrealized_pnl}
+                    format={(v) => `${Math.abs(v).toFixed(2)} U`}
+                    flashOnChange
+                  />
+                  <span className="ml-1 text-[11px] font-semibold">
+                    ({pos.unrealized_pct >= 0 ? "+" : ""}
+                    {pos.unrealized_pct.toFixed(2)}%)
                   </span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[11px] text-gray-400 block">持仓均价</span>
-                  <span className="font-mono font-bold text-gray-900 dark:text-white">
-                    ${fmtPrice(pos.entry_price)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[11px] text-gray-400 block">当前标记价</span>
-                  <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
-                    <RollingNumber value={pos.mark_price} format={(v) => `$${fmtPrice(v)}`} flashOnChange />
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[11px] text-gray-400 block">名义价值</span>
-                  <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
-                    ${notional.toFixed(2)}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-[11px] text-gray-400 block">首仓入场价</span>
-                  <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
-                    ${fmtPrice(pos.initial_entry_price)}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="text-[11px] text-gray-400 block">止盈挂单</span>
-                  <span className="font-mono font-bold text-[#008a52] dark:text-[#00c076]">
-                    {state?.tp_order
-                      ? `${fmtSize(state.tp_order.quantity)} @ $${fmtPrice(state.tp_order.price)}`
-                      : "待补齐"}
-                  </span>
-                </div>
+                </span>
               </div>
             </div>
 
-            {/* Desktop Table (CopyTrade Style) */}
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-surface-subtle text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase border-b border-surface-border">
-                  <tr>
-                    <th className="p-4">标的</th>
-                    <th className="p-4">方向 / 杠杆</th>
-                    <th className="p-4">数量</th>
-                    <th className="p-4">持仓均价</th>
-                    <th className="p-4">标记价</th>
-                    <th className="p-4">名义价值</th>
-                    <th className="p-4">止盈挂单</th>
-                    <th className="p-4 text-right">实时浮盈</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-surface-border">
-                  <tr className="hover:bg-surface-hover/70">
-                    <td className="p-4 font-mono font-bold text-gray-900 dark:text-white">
-                      {state?.symbol || "HYPEUSDT"}
-                      <span className="block text-[11px] text-gray-400 font-normal">
-                        马丁周期 #{state?.cycle_id ?? 0}
-                      </span>
-                    </td>
-                    <td className="p-4">
-                      <span className={`px-2 py-0.5 rounded text-xs font-bold border ${sideBadgeCls}`}>
-                        {sideText} {pos.leverage}x
-                      </span>
-                    </td>
-                    <td className="p-4 font-mono font-semibold text-gray-900 dark:text-white">
-                      {fmtSize(pos.size)}
-                    </td>
-                    <td className="p-4 font-mono text-gray-800 dark:text-gray-200">
-                      ${fmtPrice(pos.entry_price)}
-                      <span className="block text-[11px] text-gray-400 font-normal">
-                        首仓 ${fmtPrice(pos.initial_entry_price)}
-                      </span>
-                    </td>
-                    <td className="p-4 font-mono text-gray-800 dark:text-gray-200">
-                      <RollingNumber value={pos.mark_price} format={(v) => `$${fmtPrice(v)}`} flashOnChange />
-                    </td>
-                    <td className="p-4 font-mono text-gray-800 dark:text-gray-200">
-                      ${notional.toFixed(2)}
-                    </td>
-                    <td className="p-4 font-mono font-semibold text-[#008a52] dark:text-[#00c076]">
-                      {state?.tp_order
-                        ? `${fmtSize(state.tp_order.quantity)} @ $${fmtPrice(state.tp_order.price)}`
-                        : "待补齐"}
-                    </td>
-                    <td className="p-4 text-right font-mono font-bold">
-                      <span
-                        className={
-                          pos.unrealized_pnl >= 0
-                            ? "text-[#008a52] dark:text-[#00c076]"
-                            : "text-[#f6465d]"
-                        }
-                      >
-                        {pos.unrealized_pnl >= 0 ? "+" : ""}
-                        <RollingNumber
-                          value={pos.unrealized_pnl}
-                          format={(v) => `${Math.abs(v).toFixed(2)} U`}
-                          flashOnChange
-                        />
-                      </span>
-                      <span
-                        className={`block text-[11px] font-semibold ${
-                          pos.unrealized_pct >= 0
-                            ? "text-[#008a52] dark:text-[#00c076]"
-                            : "text-[#f6465d]"
-                        }`}
-                      >
-                        ({pos.unrealized_pct >= 0 ? "+" : ""}
-                        {pos.unrealized_pct.toFixed(2)}%)
-                      </span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 pt-2.5 border-t border-surface-border text-xs">
+              <div>
+                <span className="text-[11px] text-gray-400 block">持仓数量</span>
+                <span className="font-mono font-bold text-gray-900 dark:text-white">
+                  {fmtSize(pos.size)}
+                </span>
+              </div>
+              <div className="text-right md:text-left">
+                <span className="text-[11px] text-gray-400 block">持仓均价</span>
+                <span className="font-mono font-bold text-gray-900 dark:text-white">
+                  ${fmtPrice(pos.entry_price)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-gray-400 block">当前标记价</span>
+                <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                  <RollingNumber value={pos.mark_price} format={(v) => `$${fmtPrice(v)}`} flashOnChange />
+                </span>
+              </div>
+              <div className="text-right md:text-left">
+                <span className="text-[11px] text-gray-400 block">名义价值</span>
+                <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                  ${notional.toFixed(2)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[11px] text-gray-400 block">首仓入场价</span>
+                <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
+                  ${fmtPrice(pos.initial_entry_price)}
+                </span>
+              </div>
+              <div className="text-right md:text-left">
+                <span className="text-[11px] text-gray-400 block">止盈挂单</span>
+                <span className="font-mono font-bold text-[#008a52] dark:text-[#00c076]">
+                  {state?.tp_order
+                    ? `${fmtSize(state.tp_order.quantity)} @ $${fmtPrice(state.tp_order.price)}`
+                    : "待补齐"}
+                </span>
+              </div>
             </div>
-          </>
+          </div>
         ) : (
           <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
             当前暂无 HYPEUSDT 持仓，系统将在空闲且非冷却状态下自动发起首仓。
@@ -1233,81 +1137,39 @@ export function MartinPage() {
               暂无成交记录
             </div>
           ) : (
-            <>
-              {/* Mobile stacked cards */}
-              <div className="md:hidden divide-y divide-surface-border">
-                {state.fills
-                  .slice()
-                  .reverse()
-                  .map((f, idx) => (
-                    <div key={idx} className="p-3.5 space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                              f.side === "BUY"
-                                ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
-                                : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
-                            }`}
-                          >
-                            {f.side}
-                          </span>
-                          <span className="font-semibold text-gray-800 dark:text-gray-200">
-                            {f.type}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[11px] text-gray-400">{f.time}</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3">
+              {state.fills
+                .slice()
+                .reverse()
+                .map((f, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-surface-border bg-surface-subtle/40 p-3 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            f.side === "BUY"
+                              ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
+                              : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
+                          }`}
+                        >
+                          {f.side}
+                        </span>
+                        <span className="font-semibold text-gray-800 dark:text-gray-200">
+                          {f.type}
+                        </span>
                       </div>
-                      <div className="flex items-center justify-between font-mono text-gray-700 dark:text-gray-300">
-                        <span>成交价 ${fmtPrice(f.price)}</span>
-                        <span>数量 {fmtSize(f.quantity)}</span>
-                      </div>
+                      <span className="font-mono text-[11px] text-gray-400">{f.time}</span>
                     </div>
-                  ))}
-              </div>
-              {/* Desktop table */}
-              <div className="hidden md:block overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="border-b border-surface-border text-gray-400 text-left">
-                      <th className="py-2 px-3">时间 (GMT+8)</th>
-                      <th className="py-2 px-3">方向</th>
-                      <th className="py-2 px-3">类型</th>
-                      <th className="py-2 px-3 text-right">成交价</th>
-                      <th className="py-2 px-3 text-right">数量</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-surface-border font-mono">
-                    {state.fills
-                      .slice()
-                      .reverse()
-                      .map((f, idx) => (
-                        <tr key={idx} className="hover:bg-surface-hover/50">
-                          <td className="py-2 px-3 text-gray-500 dark:text-gray-400 whitespace-nowrap">
-                            {f.time}
-                          </td>
-                          <td className="py-2 px-3">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                                f.side === "BUY"
-                                  ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
-                                  : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
-                              }`}
-                            >
-                              {f.side}
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 text-gray-700 dark:text-gray-300">
-                            {f.type}
-                          </td>
-                          <td className="py-2 px-3 text-right">${fmtPrice(f.price)}</td>
-                          <td className="py-2 px-3 text-right">{fmtSize(f.quantity)}</td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
+                    <div className="flex items-center justify-between font-mono text-gray-700 dark:text-gray-300">
+                      <span>成交价 ${fmtPrice(f.price)}</span>
+                      <span>数量 {fmtSize(f.quantity)}</span>
+                    </div>
+                  </div>
+                ))}
+            </div>
           )
         ) : (
           <div className="max-h-[260px] overflow-y-auto divide-y divide-surface-border px-4 text-xs">
