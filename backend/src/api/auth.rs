@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
 use axum::{
-    extract::{Query, Request, State},
+    body::Bytes,
+    extract::{Extension, Path, Query, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -28,6 +29,7 @@ const LOCKOUT_MINUTES: i64 = 15;
 
 #[derive(Clone, Debug)]
 pub struct AuthSession {
+    pub session_id: i64,
     pub username: String,
     pub role: String,
     pub ip_addr: Option<String>,
@@ -194,7 +196,7 @@ async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<
     }
     let token_hash = hash_session_token(&raw_token);
     let row = sqlx::query(
-        "SELECT username, role, ip_addr, expires_at FROM auth_sessions WHERE token_hash = ?1 LIMIT 1",
+        "SELECT rowid AS id, username, role, ip_addr, expires_at FROM auth_sessions WHERE token_hash = ?1 LIMIT 1",
     )
     .bind(&token_hash)
     .fetch_optional(pool)
@@ -211,7 +213,16 @@ async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<
         return None;
     }
 
+    let session_id: i64 = row.get("id");
+    let now_str = Utc::now().to_rfc3339();
+    let _ = sqlx::query("UPDATE auth_sessions SET last_seen_at = ?1 WHERE rowid = ?2")
+        .bind(&now_str)
+        .bind(session_id)
+        .execute(pool)
+        .await;
+
     Some(AuthSession {
+        session_id,
         username: row.get("username"),
         role: row.get("role"),
         ip_addr: row.try_get("ip_addr").ok().flatten(),
@@ -256,6 +267,33 @@ pub async fn require_auth(
 #[derive(Deserialize)]
 pub struct LoginPayload {
     pub password: String,
+    pub device_name: Option<String>,
+    pub device_id: Option<String>,
+    pub platform: Option<String>,
+    pub app_version: Option<String>,
+}
+
+fn clean_opt_meta(val: Option<&str>, max_len: usize) -> Option<String> {
+    let s = val?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.chars().take(max_len).collect())
+    }
+}
+
+fn resolve_device_meta(
+    body_val: Option<&str>,
+    headers: &HeaderMap,
+    header_name: &str,
+    max_len: usize,
+) -> Option<String> {
+    clean_opt_meta(body_val, max_len).or_else(|| {
+        headers
+            .get(header_name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| clean_opt_meta(Some(s), max_len))
+    })
 }
 
 async fn login(
@@ -307,21 +345,35 @@ async fn login(
     let raw_token = generate_random_token();
     let token_hash = hash_session_token(&raw_token);
     let now = Utc::now();
+    let now_str = now.to_rfc3339();
     let ttl_days = state.settings.session_ttl_days.clamp(1, 90);
     let expires_at = now + Duration::days(ttl_days);
+    let device_name = resolve_device_meta(payload.device_name.as_deref(), &headers, "x-device-name", 128);
+    let device_id = resolve_device_meta(payload.device_id.as_deref(), &headers, "x-device-id", 128);
+    let platform = resolve_device_meta(payload.platform.as_deref(), &headers, "x-app-platform", 32);
+    let app_version = resolve_device_meta(payload.app_version.as_deref(), &headers, "x-app-version", 32);
 
     sqlx::query(
         r#"
-        INSERT INTO auth_sessions (token_hash, username, role, ip_addr, expires_at, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO auth_sessions (
+            token_hash, username, role, ip_addr,
+            device_name, device_id, platform, app_version,
+            last_seen_at, expires_at, created_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         "#,
     )
     .bind(&token_hash)
     .bind(username)
     .bind(role)
     .bind(&ip)
+    .bind(&device_name)
+    .bind(&device_id)
+    .bind(&platform)
+    .bind(&app_version)
+    .bind(&now_str)
     .bind(expires_at.to_rfc3339())
-    .bind(now.to_rfc3339())
+    .bind(&now_str)
     .execute(&state.pool)
     .await?;
 
@@ -540,6 +592,161 @@ pub fn router() -> Router<AppState> {
         .route("/me", get(me))
 }
 
+async fn list_sessions(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let now_str = Utc::now().to_rfc3339();
+    let rows = if session.role == "admin" {
+        sqlx::query(
+            r#"
+            SELECT rowid AS id, username, role, ip_addr,
+                   device_name, device_id, platform, app_version,
+                   created_at, last_seen_at, expires_at
+            FROM auth_sessions
+            WHERE expires_at > ?1
+            ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
+            "#,
+        )
+        .bind(&now_str)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT rowid AS id, username, role, ip_addr,
+                   device_name, device_id, platform, app_version,
+                   created_at, last_seen_at, expires_at
+            FROM auth_sessions
+            WHERE expires_at > ?1 AND username = ?2
+            ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
+            "#,
+        )
+        .bind(&now_str)
+        .bind(&session.username)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let id: i64 = row.get("id");
+            json!({
+                "id": id,
+                "username": row.get::<String, _>("username"),
+                "role": row.get::<String, _>("role"),
+                "ip_addr": row.try_get::<Option<String>, _>("ip_addr").ok().flatten(),
+                "device_name": row.try_get::<Option<String>, _>("device_name").ok().flatten(),
+                "device_id": row.try_get::<Option<String>, _>("device_id").ok().flatten(),
+                "platform": row.try_get::<Option<String>, _>("platform").ok().flatten(),
+                "app_version": row.try_get::<Option<String>, _>("app_version").ok().flatten(),
+                "created_at": row.get::<String, _>("created_at"),
+                "last_seen_at": row.try_get::<Option<String>, _>("last_seen_at").ok().flatten(),
+                "expires_at": row.get::<String, _>("expires_at"),
+                "is_current": id == session.session_id,
+            })
+        })
+        .collect();
+
+    Ok(Json(ResponseEnvelope::ok(json!({ "items": items }))))
+}
+
+async fn revoke_session(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if session.role != "admin" {
+        return Err(AppError::forbidden("只读角色无权吊销会话"));
+    }
+    let res = sqlx::query("DELETE FROM auth_sessions WHERE rowid = ?1")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found("会话不存在"));
+    }
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "REVOKE_SESSION",
+        "auth_session",
+        Some(&id.to_string()),
+        None,
+        Some(json!({ "revoked_id": id })),
+        "SUCCESS",
+    )
+    .await;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "revoked": true,
+        "id": id,
+    }))))
+}
+
+#[derive(Deserialize, Default)]
+pub struct LogoutAllPayload {
+    #[serde(default)]
+    pub include_current: bool,
+}
+
+async fn logout_all_sessions(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if session.role != "admin" {
+        return Err(AppError::forbidden("只读角色无权批量吊销会话"));
+    }
+    let payload: LogoutAllPayload = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        LogoutAllPayload::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| AppError::bad_request(40001, "Invalid JSON payload"))?
+    };
+
+    let res = if payload.include_current {
+        sqlx::query("DELETE FROM auth_sessions")
+            .execute(&state.pool)
+            .await?
+    } else {
+        sqlx::query("DELETE FROM auth_sessions WHERE rowid != ?1")
+            .bind(session.session_id)
+            .execute(&state.pool)
+            .await?
+    };
+    let revoked_count = res.rows_affected();
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "LOGOUT_ALL",
+        "auth_session",
+        None,
+        None,
+        Some(json!({
+            "include_current": payload.include_current,
+            "revoked_count": revoked_count,
+        })),
+        "SUCCESS",
+    )
+    .await;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "revoked_count": revoked_count,
+    }))))
+}
+
 pub fn audit_router() -> Router<AppState> {
-    Router::new().route("/audit-logs", get(list_audit_logs))
+    Router::new()
+        .route("/audit-logs", get(list_audit_logs))
+        .route("/auth/sessions", get(list_sessions))
+        .route("/auth/sessions/:id", delete(revoke_session))
+        .route("/auth/logout-all", post(logout_all_sessions))
 }

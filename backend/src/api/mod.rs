@@ -7,7 +7,7 @@ pub mod traders;
 
 use axum::{
     extract::State,
-    http::{header, HeaderValue, Method},
+    http::{header, HeaderName, HeaderValue, Method},
     middleware,
     routing::get,
     Json, Router,
@@ -32,15 +32,24 @@ async fn root_status(State(state): State<AppState>) -> Json<Value> {
 
 async fn health_check(State(state): State<AppState>) -> Json<Value> {
     let r2_status = state.r2_backup.status().await;
+    let server_version = env!("CARGO_PKG_VERSION");
+    let capabilities = json!({
+        "telegram_configured": state.notifier.is_configured(),
+        "r2_enabled": state.settings.r2_enabled(),
+        "copytrade_enabled": state.settings.binance_copy_trade_enabled,
+    });
     Json(json!({
         "code": 0,
         "msg": "success",
         "status": "ok",
+        "server_version": server_version,
         "data": {
             "status": "ok",
             "app": state.settings.app_name,
             "env": state.settings.app_env,
             "api_version": "1",
+            "server_version": server_version,
+            "capabilities": capabilities,
             "r2_backup": r2_status,
         },
         "app": state.settings.app_name,
@@ -55,6 +64,12 @@ fn build_cors_layer(settings: &Settings) -> CorsLayer {
         header::COOKIE,
         header::ACCEPT,
         header::CACHE_CONTROL,
+        HeaderName::from_static("last-event-id"),
+        HeaderName::from_static("if-none-match"),
+        HeaderName::from_static("x-app-version"),
+        HeaderName::from_static("x-device-id"),
+        HeaderName::from_static("x-device-name"),
+        HeaderName::from_static("x-app-platform"),
     ];
     let allow_methods = [
         Method::GET,

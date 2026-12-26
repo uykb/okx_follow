@@ -1,7 +1,9 @@
-use std::{collections::VecDeque, convert::Infallible, time::Duration};
+use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{Query, State},
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
     routing::{get, post},
     Json, Router,
@@ -15,7 +17,7 @@ use crate::{
     db::row_to_event,
     error::AppError,
     models::{PageResult, PositionEvent, ResponseEnvelope},
-    services::notifier::AppNotification,
+    services::notifier::{AppNotification, TelegramNotifier},
     AppState,
 };
 
@@ -186,25 +188,42 @@ async fn list_alerts(
         .notifier
         .list_app_alerts_since(q.since_id, q.limit)
         .await?;
+    let unread_count = state.notifier.unread_app_alerts_count().await?;
     Ok(Json(ResponseEnvelope::ok(json!({
         "items": items,
         "latest_id": latest_id,
+        "unread_count": unread_count,
     }))))
 }
 
 struct AlertStreamState {
     backlog: VecDeque<AppNotification>,
     rx: tokio::sync::broadcast::Receiver<AppNotification>,
+    notifier: Arc<TelegramNotifier>,
     last_sent_id: i64,
+}
+
+fn make_alert_sse_event(alert: &AppNotification) -> Event {
+    let data = serde_json::to_string(alert).unwrap_or_else(|_| "{}".to_string());
+    Event::default()
+        .event("alert")
+        .id(alert.id.to_string())
+        .data(data)
 }
 
 async fn stream_alerts(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<AlertsQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // Subscribe BEFORE querying backlog so no alert slips between replay and live stream.
     let rx = state.notifier.subscribe_app_alerts();
-    let since_id = q.since_id.max(0);
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let since_id = q.since_id.max(last_event_id).max(0);
     let backlog_limit = q.limit.clamp(1, 20);
     let backlog: VecDeque<AppNotification> = if since_id > 0 {
         state
@@ -220,6 +239,7 @@ async fn stream_alerts(
     let init = AlertStreamState {
         backlog,
         rx,
+        notifier: state.notifier.clone(),
         last_sent_id: since_id,
     };
 
@@ -228,12 +248,7 @@ async fn stream_alerts(
             if alert.id > st.last_sent_id {
                 st.last_sent_id = alert.id;
             }
-            let data = serde_json::to_string(&alert).unwrap_or_else(|_| "{}".to_string());
-            let ev = Event::default()
-                .event("alert")
-                .id(alert.id.to_string())
-                .data(data);
-            return Some((Ok(ev), st));
+            return Some((Ok(make_alert_sse_event(&alert)), st));
         }
 
         loop {
@@ -245,14 +260,34 @@ async fn stream_alerts(
                     if alert.id > st.last_sent_id {
                         st.last_sent_id = alert.id;
                     }
-                    let data = serde_json::to_string(&alert).unwrap_or_else(|_| "{}".to_string());
-                    let ev = Event::default()
-                        .event("alert")
-                        .id(alert.id.to_string())
-                        .data(data);
-                    return Some((Ok(ev), st));
+                    return Some((Ok(make_alert_sse_event(&alert)), st));
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        skipped,
+                        last_sent_id = st.last_sent_id,
+                        "Alert SSE stream lagged; recovering missed alerts from SQLite"
+                    );
+                    if let Ok((mut missed, _)) =
+                        st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
+                    {
+                        if st.last_sent_id == 0 {
+                            missed.reverse();
+                        }
+                        for item in missed {
+                            if item.id > st.last_sent_id {
+                                st.backlog.push_back(item);
+                            }
+                        }
+                    }
+                    if let Some(alert) = st.backlog.pop_front() {
+                        if alert.id > st.last_sent_id {
+                            st.last_sent_id = alert.id;
+                        }
+                        return Some((Ok(make_alert_sse_event(&alert)), st));
+                    }
+                    continue;
+                }
                 Err(RecvError::Closed) => return None,
             }
         }
@@ -263,6 +298,41 @@ async fn stream_alerts(
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReadAlertsPayload {
+    pub up_to_id: Option<i64>,
+}
+
+async fn mark_alerts_read(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let payload: ReadAlertsPayload = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ReadAlertsPayload::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| AppError::bad_request(40001, "Invalid JSON payload"))?
+    };
+    let updated = state.notifier.mark_app_alerts_read(payload.up_to_id).await?;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "updated": updated,
+    }))))
+}
+
+async fn ack_alert(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let acked = state.notifier.ack_app_alert(id).await?;
+    if !acked {
+        return Err(AppError::not_found("提醒不存在"));
+    }
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "acked": true,
+        "id": id,
+    }))))
 }
 
 async fn test_app_alert(
@@ -290,5 +360,7 @@ pub fn router() -> Router<AppState> {
         .route("/notifications/test-tg", post(test_telegram))
         .route("/alerts", get(list_alerts))
         .route("/alerts/stream", get(stream_alerts))
+        .route("/alerts/read", post(mark_alerts_read))
+        .route("/alerts/:id/ack", post(ack_alert))
         .route("/alerts/test", post(test_app_alert))
 }

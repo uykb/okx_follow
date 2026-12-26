@@ -17,7 +17,19 @@ pub struct AppNotification {
     pub severity: String,
     pub title: String,
     pub body: String,
+    pub route: String,
+    pub read_at: Option<String>,
+    pub acked_at: Option<String>,
     pub created_at: String,
+}
+
+pub fn route_for_category(category: &str) -> &'static str {
+    match category {
+        "martin" => "/martin",
+        "copytrade" | "risk" => "/copytrade",
+        "signal" => "/positions",
+        _ => "/alerts",
+    }
 }
 
 pub fn strip_html_tags(input: &str) -> String {
@@ -465,18 +477,20 @@ impl TelegramNotifier {
         body: &str,
     ) -> AppNotification {
         let created_at = Utc::now().to_rfc3339();
+        let route = route_for_category(category).to_string();
         let mut id = 0i64;
         if let Some(ref pool) = self.pool {
             match sqlx::query(
                 r#"
-                INSERT INTO app_notifications (category, severity, title, body, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5)
+                INSERT INTO app_notifications (category, severity, title, body, route, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 "#,
             )
             .bind(category)
             .bind(severity)
             .bind(title)
             .bind(body)
+            .bind(&route)
             .bind(&created_at)
             .execute(pool)
             .await
@@ -495,6 +509,9 @@ impl TelegramNotifier {
             severity: severity.to_string(),
             title: title.to_string(),
             body: body.to_string(),
+            route,
+            read_at: None,
+            acked_at: None,
             created_at,
         };
         let _ = self.app_tx.send(alert.clone());
@@ -513,7 +530,7 @@ impl TelegramNotifier {
         let rows = if since_id > 0 {
             sqlx::query(
                 r#"
-                SELECT id, category, severity, title, body, created_at
+                SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
                 FROM app_notifications
                 WHERE id > ?1
                 ORDER BY id ASC
@@ -527,7 +544,7 @@ impl TelegramNotifier {
         } else {
             sqlx::query(
                 r#"
-                SELECT id, category, severity, title, body, created_at
+                SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
                 FROM app_notifications
                 ORDER BY id DESC
                 LIMIT ?1
@@ -539,13 +556,25 @@ impl TelegramNotifier {
         };
         let items = rows
             .into_iter()
-            .map(|row| AppNotification {
-                id: row.get("id"),
-                category: row.get("category"),
-                severity: row.get("severity"),
-                title: row.get("title"),
-                body: row.get("body"),
-                created_at: row.get("created_at"),
+            .map(|row| {
+                let category: String = row.get("category");
+                let route = row
+                    .try_get::<Option<String>, _>("route")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| route_for_category(&category).to_string());
+                AppNotification {
+                    id: row.get("id"),
+                    category,
+                    severity: row.get("severity"),
+                    title: row.get("title"),
+                    body: row.get("body"),
+                    route,
+                    read_at: row.try_get::<Option<String>, _>("read_at").ok().flatten(),
+                    acked_at: row.try_get::<Option<String>, _>("acked_at").ok().flatten(),
+                    created_at: row.get("created_at"),
+                }
             })
             .collect();
         let (latest_id,): (i64,) =
@@ -553,6 +582,54 @@ impl TelegramNotifier {
                 .fetch_one(pool)
                 .await?;
         Ok((items, latest_id))
+    }
+
+    pub async fn unread_app_alerts_count(&self) -> Result<i64, AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(0);
+        };
+        let (cnt,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM app_notifications WHERE read_at IS NULL")
+                .fetch_one(pool)
+                .await?;
+        Ok(cnt)
+    }
+
+    pub async fn mark_app_alerts_read(&self, up_to_id: Option<i64>) -> Result<u64, AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(0);
+        };
+        let now_str = Utc::now().to_rfc3339();
+        let res = if let Some(max_id) = up_to_id {
+            sqlx::query(
+                "UPDATE app_notifications SET read_at = ?1 WHERE read_at IS NULL AND id <= ?2",
+            )
+            .bind(&now_str)
+            .bind(max_id)
+            .execute(pool)
+            .await?
+        } else {
+            sqlx::query("UPDATE app_notifications SET read_at = ?1 WHERE read_at IS NULL")
+                .bind(&now_str)
+                .execute(pool)
+                .await?
+        };
+        Ok(res.rows_affected())
+    }
+
+    pub async fn ack_app_alert(&self, id: i64) -> Result<bool, AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(false);
+        };
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE app_notifications SET acked_at = ?1, read_at = COALESCE(read_at, ?1) WHERE id = ?2",
+        )
+        .bind(&now_str)
+        .bind(id)
+        .execute(pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn send_app_test_alert(&self) -> AppNotification {

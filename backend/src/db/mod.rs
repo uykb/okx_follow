@@ -337,6 +337,12 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    ensure_column_exists(pool, "auth_sessions", "device_name", "VARCHAR(128) NULL").await?;
+    ensure_column_exists(pool, "auth_sessions", "device_id", "VARCHAR(128) NULL").await?;
+    ensure_column_exists(pool, "auth_sessions", "platform", "VARCHAR(32) NULL").await?;
+    ensure_column_exists(pool, "auth_sessions", "app_version", "VARCHAR(32) NULL").await?;
+    ensure_column_exists(pool, "auth_sessions", "last_seen_at", "DATETIME NULL").await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS audit_logs (
@@ -550,12 +556,25 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             severity VARCHAR(16) NOT NULL DEFAULT 'info',
             title TEXT NOT NULL,
             body TEXT NOT NULL,
+            route VARCHAR(64) NOT NULL DEFAULT '/alerts',
+            read_at DATETIME NULL,
+            acked_at DATETIME NULL,
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         "#,
     )
     .execute(pool)
     .await?;
+
+    ensure_column_exists(
+        pool,
+        "app_notifications",
+        "route",
+        "VARCHAR(64) NOT NULL DEFAULT '/alerts'",
+    )
+    .await?;
+    ensure_column_exists(pool, "app_notifications", "read_at", "DATETIME NULL").await?;
+    ensure_column_exists(pool, "app_notifications", "acked_at", "DATETIME NULL").await?;
 
     prune_historical_tables(pool).await;
 
@@ -734,7 +753,7 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         WHERE id NOT IN (
             SELECT id FROM app_notifications
             ORDER BY id DESC
-            LIMIT 100
+            LIMIT 300
         )
         "#,
     )
