@@ -1,6 +1,6 @@
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, sync::{Mutex, RwLock}, time::Duration};
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use futures::future::BoxFuture;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,114 @@ pub fn format_gmt8(dt: DateTime<Utc>) -> String {
 
 pub fn format_gmt8_now() -> String {
     format_gmt8(Utc::now())
+}
+
+pub fn current_gmt8_hour() -> u8 {
+    Utc::now().with_timezone(&gmt8_offset()).hour() as u8
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertPreferences {
+    pub muted_categories: Vec<String>,
+    pub min_severity: String,
+    pub quiet_hours_enabled: bool,
+    pub quiet_start_hour: u8,
+    pub quiet_end_hour: u8,
+    pub quiet_allow_critical: bool,
+    pub telegram_enabled: bool,
+}
+
+impl Default for AlertPreferences {
+    fn default() -> Self {
+        Self {
+            muted_categories: Vec::new(),
+            min_severity: "info".to_string(),
+            quiet_hours_enabled: false,
+            quiet_start_hour: 23,
+            quiet_end_hour: 7,
+            quiet_allow_critical: true,
+            telegram_enabled: true,
+        }
+    }
+}
+
+impl AlertPreferences {
+    pub fn severity_rank(severity: &str) -> u8 {
+        match severity.trim().to_ascii_lowercase().as_str() {
+            "critical" => 2,
+            "warning" => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mut muted = Vec::new();
+        for cat in &self.muted_categories {
+            let norm = cat.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !muted.contains(&norm) {
+                muted.push(norm);
+            }
+        }
+        let min_severity = self.min_severity.trim().to_ascii_lowercase();
+        Self {
+            muted_categories: muted,
+            min_severity,
+            quiet_hours_enabled: self.quiet_hours_enabled,
+            quiet_start_hour: self.quiet_start_hour,
+            quiet_end_hour: self.quiet_end_hour,
+            quiet_allow_critical: self.quiet_allow_critical,
+            telegram_enabled: self.telegram_enabled,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let sev = self.min_severity.trim().to_ascii_lowercase();
+        if !matches!(sev.as_str(), "info" | "warning" | "critical") {
+            return Err("alerts.min_severity 必须为 info、warning 或 critical".to_string());
+        }
+        if self.quiet_start_hour > 23 {
+            return Err("alerts.quiet_start_hour 必须在 0..=23 之间".to_string());
+        }
+        if self.quiet_end_hour > 23 {
+            return Err("alerts.quiet_end_hour 必须在 0..=23 之间".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn is_in_quiet_hours(&self, hour_gmt8: u8) -> bool {
+        if !self.quiet_hours_enabled {
+            return false;
+        }
+        let s = self.quiet_start_hour;
+        let e = self.quiet_end_hour;
+        if s == e {
+            false
+        } else if s < e {
+            hour_gmt8 >= s && hour_gmt8 < e
+        } else {
+            hour_gmt8 >= s || hour_gmt8 < e
+        }
+    }
+
+    pub fn should_deliver(&self, category: &str, severity: &str, hour_gmt8: u8) -> bool {
+        let cat_low = category.trim().to_ascii_lowercase();
+        if self
+            .muted_categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&cat_low))
+        {
+            return false;
+        }
+        let sev_rank = Self::severity_rank(severity);
+        if sev_rank < Self::severity_rank(&self.min_severity) {
+            return false;
+        }
+        if self.is_in_quiet_hours(hour_gmt8) {
+            return self.quiet_allow_critical && sev_rank >= 2;
+        }
+        true
+    }
 }
 
 pub trait NotifierBackend: Send + Sync {
@@ -438,6 +546,7 @@ pub struct TelegramNotifier {
     chat_id: String,
     client: Client,
     alert_cooldowns: Mutex<HashMap<String, DateTime<Utc>>>,
+    alert_prefs: RwLock<AlertPreferences>,
     pool: Option<SqlitePool>,
     app_tx: broadcast::Sender<AppNotification>,
 }
@@ -454,6 +563,7 @@ impl TelegramNotifier {
             chat_id: settings.telegram_chat_id.clone(),
             client,
             alert_cooldowns: Mutex::new(HashMap::new()),
+            alert_prefs: RwLock::new(AlertPreferences::default()),
             pool: None,
             app_tx,
         }
@@ -465,11 +575,143 @@ impl TelegramNotifier {
         notifier
     }
 
+    pub async fn load_persisted_state(&self) {
+        let Some(ref pool) = self.pool else {
+            return;
+        };
+
+        if let Ok(Some(row)) = sqlx::query(
+            "SELECT value_json FROM runtime_configs WHERE key = 'alert_prefs' LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await
+        {
+            let raw: String = row.try_get("value_json").unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<AlertPreferences>(&raw) {
+                let norm = parsed.normalized();
+                if norm.validate().is_ok() {
+                    let mut guard = self
+                        .alert_prefs
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    *guard = norm;
+                }
+            }
+        }
+
+        if let Ok(Some(row)) =
+            sqlx::query("SELECT value FROM system_meta WHERE key = 'alert_cooldowns' LIMIT 1")
+                .fetch_optional(pool)
+                .await
+        {
+            let raw: String = row.try_get("value").unwrap_or_default();
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                let now = Utc::now();
+                let mut guard = self
+                    .alert_cooldowns
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                for (k, v) in map {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(&v) {
+                        let utc = dt.with_timezone(&Utc);
+                        if (now - utc).num_seconds() < 3600 {
+                            guard.insert(k, utc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn get_alert_prefs(&self) -> AlertPreferences {
+        self.alert_prefs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub async fn set_alert_prefs(
+        &self,
+        prefs: AlertPreferences,
+        updated_by: &str,
+    ) -> Result<AlertPreferences, String> {
+        let norm = prefs.normalized();
+        norm.validate()?;
+
+        if let Some(ref pool) = self.pool {
+            let value_json = serde_json::to_string(&norm)
+                .map_err(|e| format!("序列化告警配置失败: {e}"))?;
+            let now_str = Utc::now().to_rfc3339();
+            sqlx::query(
+                r#"
+                INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
+                VALUES ('alert_prefs', ?1, 0, 1, ?2, ?3)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    is_secret = 0,
+                    version = runtime_configs.version + 1,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(&value_json)
+            .bind(updated_by)
+            .bind(&now_str)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("保存告警配置失败: {e}"))?;
+        }
+
+        {
+            let mut guard = self
+                .alert_prefs
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = norm.clone();
+        }
+        Ok(norm)
+    }
+
+    pub async fn save_alert_cooldowns(&self) {
+        let Some(ref pool) = self.pool else {
+            return;
+        };
+        let snapshot: HashMap<String, String> = {
+            let now = Utc::now();
+            let guard = self
+                .alert_cooldowns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .iter()
+                .filter(|(_, ts)| (now - **ts).num_seconds() < 3600)
+                .map(|(k, ts)| (k.clone(), ts.to_rfc3339()))
+                .collect()
+        };
+        let Ok(value) = serde_json::to_string(&snapshot) else {
+            return;
+        };
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO system_meta (key, value, updated_at)
+            VALUES ('alert_cooldowns', ?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&value)
+        .bind(&now_str)
+        .execute(pool)
+        .await;
+    }
+
     pub fn subscribe_app_alerts(&self) -> broadcast::Receiver<AppNotification> {
         self.app_tx.subscribe()
     }
 
-    pub async fn publish_app_alert(
+    async fn insert_and_broadcast_alert(
         &self,
         category: &str,
         severity: &str,
@@ -516,6 +758,32 @@ impl TelegramNotifier {
         };
         let _ = self.app_tx.send(alert.clone());
         alert
+    }
+
+    pub async fn publish_app_alert(
+        &self,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> AppNotification {
+        let prefs = self.get_alert_prefs().await;
+        if !prefs.should_deliver(category, severity, current_gmt8_hour()) {
+            tracing::debug!(category, severity, title, "Suppressed app alert by preferences");
+            return AppNotification {
+                id: 0,
+                category: category.to_string(),
+                severity: severity.to_string(),
+                title: title.to_string(),
+                body: body.to_string(),
+                route: route_for_category(category).to_string(),
+                read_at: None,
+                acked_at: None,
+                created_at: Utc::now().to_rfc3339(),
+            };
+        }
+        self.insert_and_broadcast_alert(category, severity, title, body)
+            .await
     }
 
     pub async fn list_app_alerts_since(
@@ -637,7 +905,7 @@ impl TelegramNotifier {
             "本机提醒通道已就绪，无需 Telegram 也可实时接收交易与告警通知。\n时间: {} (GMT+8)",
             format_gmt8_now()
         );
-        self.publish_app_alert("system", "info", "OKX Sentinel 测试提醒", &body)
+        self.insert_and_broadcast_alert("system", "info", "OKX Sentinel 测试提醒", &body)
             .await
     }
 
@@ -746,8 +1014,26 @@ impl NotifierBackend for TelegramNotifier {
         let event_id = event.id;
         let tname = trader_name.to_string();
         Box::pin(async move {
-            self.publish_app_alert("signal", &app_severity, &app_title, &app_body)
+            let prefs = self.get_alert_prefs().await;
+            if !prefs.should_deliver("signal", &app_severity, current_gmt8_hour()) {
+                tracing::debug!(
+                    trader = %tname,
+                    dedup_id = %dedup_id,
+                    severity = %app_severity,
+                    "Suppressed position event alert by preferences"
+                );
+                return false;
+            }
+            self.insert_and_broadcast_alert("signal", &app_severity, &app_title, &app_body)
                 .await;
+            if !prefs.telegram_enabled {
+                tracing::debug!(
+                    trader = %tname,
+                    dedup_id = %dedup_id,
+                    "Skipped Telegram dispatch because telegram_enabled=false"
+                );
+                return true;
+            }
             if !self.is_configured() {
                 tracing::info!(
                     trader = %tname,
@@ -776,8 +1062,25 @@ impl NotifierBackend for TelegramNotifier {
         let (severity, category) = infer_severity_and_category(&plain);
         let (title, body) = split_title_and_body(&plain);
         Box::pin(async move {
-            self.publish_app_alert(category, severity, &title, &body)
+            let prefs = self.get_alert_prefs().await;
+            if !prefs.should_deliver(category, severity, current_gmt8_hour()) {
+                tracing::debug!(
+                    category,
+                    severity,
+                    "Suppressed HTML alert by preferences"
+                );
+                return false;
+            }
+            self.insert_and_broadcast_alert(category, severity, &title, &body)
                 .await;
+            if !prefs.telegram_enabled {
+                tracing::debug!(
+                    category,
+                    severity,
+                    "Skipped Telegram HTML dispatch because telegram_enabled=false"
+                );
+                return true;
+            }
             if !self.is_configured() {
                 tracing::info!("[Telegram Dry-run] HTML preview:\n{}", text);
                 return true;
@@ -801,6 +1104,10 @@ impl NotifierBackend for TelegramNotifier {
         if !self.allow_alert_key(dedup_key, cooldown_sec) {
             return Box::pin(async move { false });
         }
-        self.send_html_message(html_text)
+        let html = html_text.to_string();
+        Box::pin(async move {
+            self.save_alert_cooldowns().await;
+            self.send_html_message(&html).await
+        })
     }
 }

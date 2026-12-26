@@ -4,9 +4,9 @@ use std::{
 };
 
 use axum::{
-    extract::{Extension, Query, State},
+    extract::{Extension, Path, Query, State},
     http::HeaderMap,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -23,6 +23,7 @@ use crate::{
     services::{
         copytrade::CopyTradeService,
         notifier::NotifierBackend,
+        risk::RiskLimitsUpdate,
         rules::CopyRuleConfig,
     },
     AppState,
@@ -683,6 +684,62 @@ async fn get_risk_status(
         "circuit_broken_at": cfg.circuit_broken_at,
         "max_consecutive_failures": cfg.max_consecutive_failures,
         "consecutive_failures": cfg.consecutive_failures,
+        "max_single_order_usd": cfg.max_single_order_usd.to_string(),
+        "max_symbol_notional_usd": cfg.max_symbol_notional_usd.to_string(),
+        "max_total_notional_usd": cfg.max_total_notional_usd.to_string(),
+        "max_daily_loss_usd": cfg.max_daily_loss_usd.to_string(),
+        "max_hard_slippage_pct": cfg.max_hard_slippage_pct.to_string(),
+        "total_exposure_usd": total_exposure_usd.to_string(),
+        "today_realized_loss_usd": today_realized_loss_usd.to_string(),
+    }))))
+}
+
+async fn update_risk_limits(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Json(payload): Json<RiskLimitsUpdate>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let prev = state.risk.get_config().await;
+    let before = serde_json::to_value(&prev).ok();
+
+    let updated = state
+        .risk
+        .update_limits(payload)
+        .await
+        .map_err(|e| AppError::bad_request(42200, e))?;
+    let after = serde_json::to_value(&updated).ok();
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "RISK_LIMITS_UPDATE",
+        "risk",
+        Some("1"),
+        before,
+        after,
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+
+    let (_, total_exposure_usd, today_realized_loss_usd) =
+        state.risk.get_exposure_snapshot("").await;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "manual_paused": updated.manual_paused,
+        "circuit_broken": updated.circuit_broken,
+        "circuit_reason": updated.circuit_reason,
+        "circuit_broken_at": updated.circuit_broken_at,
+        "max_consecutive_failures": updated.max_consecutive_failures,
+        "consecutive_failures": updated.consecutive_failures,
+        "max_single_order_usd": updated.max_single_order_usd.to_string(),
+        "max_symbol_notional_usd": updated.max_symbol_notional_usd.to_string(),
+        "max_total_notional_usd": updated.max_total_notional_usd.to_string(),
+        "max_daily_loss_usd": updated.max_daily_loss_usd.to_string(),
+        "max_hard_slippage_pct": updated.max_hard_slippage_pct.to_string(),
         "total_exposure_usd": total_exposure_usd.to_string(),
         "today_realized_loss_usd": today_realized_loss_usd.to_string(),
     }))))
@@ -863,6 +920,91 @@ async fn list_dead_outbox_jobs(
     Ok(Json(ResponseEnvelope::ok(items)))
 }
 
+async fn retry_dead_outbox_job(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let now_str = Utc::now().to_rfc3339();
+    let res = sqlx::query(
+        r#"
+        UPDATE outbox_jobs
+        SET status = 'PENDING', attempts = 0, last_error = NULL,
+            next_run_at = ?1, updated_at = ?1
+        WHERE id = ?2 AND status = 'DEAD'
+        "#,
+    )
+    .bind(&now_str)
+    .bind(id)
+    .execute(&state.pool)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found(format!("未找到 ID={id} 的 DEAD 任务")));
+    }
+
+    let ip = extract_client_ip(&headers);
+    let id_str = id.to_string();
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "OUTBOX_RETRY",
+        "outbox",
+        Some(&id_str),
+        Some(json!({ "status": "DEAD" })),
+        Some(json!({ "status": "PENDING", "attempts": 0 })),
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "retried": true,
+        "id": id,
+    }))))
+}
+
+async fn dismiss_dead_outbox_job(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let res = sqlx::query("DELETE FROM outbox_jobs WHERE id = ?1 AND status = 'DEAD'")
+        .bind(id)
+        .execute(&state.pool)
+        .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::not_found(format!("未找到 ID={id} 的 DEAD 任务")));
+    }
+
+    let ip = extract_client_ip(&headers);
+    let id_str = id.to_string();
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "OUTBOX_DISMISS",
+        "outbox",
+        Some(&id_str),
+        Some(json!({ "status": "DEAD" })),
+        None,
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "dismissed": true,
+        "id": id,
+    }))))
+}
+
 #[derive(Debug, Deserialize)]
 struct CopyRuleUpdateDTO {
     pub direction_filter: Option<String>,
@@ -975,12 +1117,14 @@ pub fn router() -> Router<AppState> {
         .route("/copytrade/positions", get(list_copytrade_positions))
         .route("/copytrade/orders", get(list_copytrade_orders))
         .route("/copytrade/pending-orders", get(list_copytrade_pending_orders))
-        .route("/copytrade/risk", get(get_risk_status))
+        .route("/copytrade/risk", get(get_risk_status).put(update_risk_limits))
         .route("/copytrade/risk/pause", post(pause_copytrade))
         .route("/copytrade/risk/resume", post(resume_copytrade))
         .route("/copytrade/risk/reset-circuit", post(reset_risk_circuit))
         .route("/copytrade/emergency-close", post(emergency_close_positions))
         .route("/copytrade/jobs/dead", get(list_dead_outbox_jobs))
+        .route("/copytrade/jobs/:id/retry", post(retry_dead_outbox_job))
+        .route("/copytrade/jobs/:id", delete(dismiss_dead_outbox_job))
         .route("/copytrade/rules", get(get_copy_rules).put(update_copy_rules))
         .route("/metrics/summary", get(get_metrics_summary))
 }

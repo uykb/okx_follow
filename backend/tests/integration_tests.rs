@@ -4384,3 +4384,704 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
     assert_eq!(revoke_cnt, 1);
     assert_eq!(logout_all_cnt, 2);
 }
+
+async fn login_bearer(app: &axum::Router, password: &str) -> String {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "password": password }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    body["data"]["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn test_p1_health_snapshot_and_diagnostics() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.viewer_password = "viewer-secret".to_string();
+    settings.min_app_version = "0.2.0".to_string();
+    settings.latest_app_version = "0.3.0".to_string();
+    settings.app_release_url = "https://github.com/uykb/okx_follow/releases/latest".to_string();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+
+    setup_trader_in_db(&pool).await;
+    state
+        .notifier
+        .publish_app_alert("system", "info", "Hello", "World")
+        .await;
+
+    let admin_tok = login_bearer(&app, "test_password").await;
+    let viewer_tok = login_bearer(&app, "viewer-secret").await;
+
+    // 1. /health includes version metadata top-level and inside data
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health: Value = serde_json::from_slice(
+        &health_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(health["min_app_version"], "0.2.0");
+    assert_eq!(health["latest_app_version"], "0.3.0");
+    assert_eq!(
+        health["release_url"],
+        "https://github.com/uykb/okx_follow/releases/latest"
+    );
+    assert_eq!(health["data"]["min_app_version"], "0.2.0");
+    assert_eq!(health["data"]["latest_app_version"], "0.3.0");
+    assert_eq!(
+        health["data"]["release_url"],
+        "https://github.com/uykb/okx_follow/releases/latest"
+    );
+
+    // 2. /api/v1/app/snapshot matches contract
+    let snap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/app/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_json: Value =
+        serde_json::from_slice(&snap_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let d = &snap_json["data"];
+    assert!(d["server_time"].as_str().is_some());
+    assert_eq!(d["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d["unread_alerts"], 1);
+    assert_eq!(d["traders"]["total"], 1);
+    assert_eq!(d["traders"]["active"], 1);
+    assert_eq!(d["traders"]["open_positions"], 0);
+    assert_eq!(d["copytrade"]["enabled"], true);
+    assert_eq!(d["copytrade"]["manual_paused"], false);
+    assert_eq!(d["copytrade"]["circuit_broken"], false);
+    assert_eq!(d["copytrade"]["open_count"], 0);
+    assert_eq!(d["copytrade"]["pending_count"], 0);
+    assert!(d["copytrade"]["wallet_balance"].is_number());
+    assert!(d["copytrade"]["unrealized_pnl"].is_number());
+    assert!(d["copytrade"]["realized_pnl"].is_number());
+    assert_eq!(d["martin"]["symbol"], "HYPEUSDT");
+    assert_eq!(d["martin"]["max_levels"], 9);
+    assert!(d["metrics"]["order_success_rate_pct"].is_number());
+    assert_eq!(d["metrics"]["ws_connected"], false);
+    assert_eq!(d["metrics"]["pending_outbox_count"], 0);
+    assert_eq!(d["metrics"]["dead_outbox_count"], 0);
+    assert_eq!(d["metrics"]["okx_poll_errors"], 0);
+    assert!(d["r2_backup"].is_object());
+
+    // 3. /api/v1/system/diagnostics
+    let diag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/diagnostics")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diag_resp.status(), StatusCode::OK);
+    let diag: Value =
+        serde_json::from_slice(&diag_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let dd = &diag["data"];
+    assert_eq!(dd["server_version"], env!("CARGO_PKG_VERSION"));
+    assert!(dd["uptime_sec"].is_number());
+    assert_eq!(dd["app_release"]["latest_app_version"], "0.3.0");
+    assert_eq!(dd["db_counts"]["app_notifications"], 1);
+    assert_eq!(dd["db_counts"]["active_sessions"], 2);
+    assert_eq!(dd["db_counts"]["outbox_pending"], 0);
+    assert_eq!(dd["db_counts"]["outbox_dead"], 0);
+
+    // 4. POST /api/v1/system/backup (RBAC + audit log)
+    let backup_viewer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/system/backup")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backup_viewer.status(), StatusCode::FORBIDDEN);
+
+    let backup_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/system/backup")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backup_admin.status(), StatusCode::OK);
+    let b_json: Value = serde_json::from_slice(
+        &backup_admin.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(b_json["data"]["synced"], false);
+    assert!(b_json["data"]["r2_backup"].is_object());
+
+    let (audit_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'MANUAL_R2_BACKUP'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_cnt, 1);
+
+    // 5. SSE stream must NOT be gzip-compressed even when Accept-Encoding: gzip is sent
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts/stream")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_ne!(
+        sse_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+}
+
+#[tokio::test]
+async fn test_p1_risk_limits_put_validation_and_rbac() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.viewer_password = "viewer-secret".to_string();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    let admin_tok = login_bearer(&app, "test_password").await;
+    let viewer_tok = login_bearer(&app, "viewer-secret").await;
+
+    // Viewer rejected
+    let v_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_single_order_usd": 100}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_put.status(), StatusCode::FORBIDDEN);
+
+    // Negative value rejected with 400
+    let neg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_single_order_usd": -10}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(neg_resp.status(), StatusCode::BAD_REQUEST);
+
+    let neg_fail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_consecutive_failures": -1}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(neg_fail_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Valid update persists and returns full risk config
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "max_consecutive_failures": 8,
+                        "max_single_order_usd": 250.5,
+                        "max_symbol_notional_usd": 1000,
+                        "max_total_notional_usd": 5000,
+                        "max_daily_loss_usd": 300,
+                        "max_hard_slippage_pct": 0.025,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pd = &put_json["data"];
+    assert_eq!(pd["max_consecutive_failures"], 8);
+    assert_eq!(pd["max_single_order_usd"], "250.5");
+    assert_eq!(pd["max_symbol_notional_usd"], "1000");
+    assert_eq!(pd["max_total_notional_usd"], "5000");
+    assert_eq!(pd["max_daily_loss_usd"], "300");
+    assert_eq!(pd["max_hard_slippage_pct"], "0.025");
+
+    // Partial update preserves unspecified fields
+    let partial = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_daily_loss_usd": "450.25"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), StatusCode::OK);
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let g_json: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gd = &g_json["data"];
+    assert_eq!(gd["max_consecutive_failures"], 8);
+    assert_eq!(gd["max_single_order_usd"], "250.5");
+    assert_eq!(gd["max_daily_loss_usd"], "450.25");
+    assert_eq!(gd["total_exposure_usd"], "0");
+    assert_eq!(gd["today_realized_loss_usd"], "0");
+
+    let (audit_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'RISK_LIMITS_UPDATE'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_cnt, 2);
+}
+
+#[tokio::test]
+async fn test_p1_settings_alert_prefs_and_test_bypass() {
+    use okx_sentinel_backend::services::notifier::AlertPreferences;
+
+    // Quiet hours wrap-around GMT+8 check
+    let q_prefs = AlertPreferences {
+        quiet_hours_enabled: true,
+        quiet_start_hour: 23,
+        quiet_end_hour: 7,
+        quiet_allow_critical: true,
+        ..AlertPreferences::default()
+    };
+    assert!(!q_prefs.should_deliver("system", "info", 23));
+    assert!(!q_prefs.should_deliver("system", "warning", 3));
+    assert!(q_prefs.should_deliver("system", "critical", 3));
+    assert!(q_prefs.should_deliver("system", "info", 7));
+    assert!(q_prefs.should_deliver("system", "info", 12));
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.viewer_password = "viewer-secret".to_string();
+    let state = AppState::build(pool.clone(), settings.clone());
+    let app = build_router(state.clone());
+
+    let admin_tok = login_bearer(&app, "test_password").await;
+    let viewer_tok = login_bearer(&app, "viewer-secret").await;
+
+    // GET defaults
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let def_json: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(def_json["data"]["alerts"]["min_severity"], "info");
+    assert_eq!(def_json["data"]["alerts"]["telegram_enabled"], true);
+    assert_eq!(def_json["data"]["polling"]["default_poll_interval"], 3);
+
+    // Viewer RBAC
+    let v_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"polling":{"default_poll_interval":5,"r2_sync_interval_sec":30}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_put.status(), StatusCode::FORBIDDEN);
+
+    // Validation errors
+    for bad_body in [
+        r#"{"alerts":{"min_severity":"debug"}}"#,
+        r#"{"alerts":{"quiet_start_hour":24}}"#,
+        r#"{"alerts":{"quiet_end_hour":25}}"#,
+        r#"{"polling":{"default_poll_interval":0,"r2_sync_interval_sec":15}}"#,
+        r#"{"polling":{"default_poll_interval":61,"r2_sync_interval_sec":15}}"#,
+        r#"{"polling":{"default_poll_interval":3,"r2_sync_interval_sec":4}}"#,
+        r#"{"polling":{"default_poll_interval":3,"r2_sync_interval_sec":301}}"#,
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/settings")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
+    }
+
+    // Valid update applies immediately to TelegramNotifier & /health
+    let upd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "alerts": {
+                            "muted_categories": ["signal"],
+                            "min_severity": "warning",
+                            "quiet_hours_enabled": false,
+                            "quiet_start_hour": 22,
+                            "quiet_end_hour": 6,
+                            "quiet_allow_critical": true,
+                            "telegram_enabled": false
+                        },
+                        "app_release": {
+                            "min_app_version": "0.2.5",
+                            "latest_app_version": "0.4.0",
+                            "release_url": "https://example.com/releases"
+                        },
+                        "polling": {
+                            "default_poll_interval": 10,
+                            "r2_sync_interval_sec": 60
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+
+    // /health reflects runtime app_release override
+    let h_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let h_json: Value =
+        serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h_json["latest_app_version"], "0.4.0");
+    assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
+
+    // Suppressed: muted category "signal" (even critical)
+    let suppressed_muted = state
+        .notifier
+        .publish_app_alert("signal", "critical", "Muted", "Body")
+        .await;
+    assert_eq!(suppressed_muted.id, 0);
+
+    // Suppressed: below min_severity "warning"
+    let suppressed_sev = state
+        .notifier
+        .publish_app_alert("system", "info", "Low", "Body")
+        .await;
+    assert_eq!(suppressed_sev.id, 0);
+    assert!(!state.notifier.send_html_message("普通系统消息").await);
+
+    // Allowed: warning & not muted; telegram_enabled=false still delivers in-app & returns true
+    assert!(state.notifier.send_html_message("⚠️ 暂停警告").await);
+
+    // Test alert BYPASSES mute and min_severity!
+    let test_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/test")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let t_json: Value =
+        serde_json::from_slice(&test_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(t_json["data"]["alert"]["id"].as_i64().unwrap() > 0);
+
+    // Total persisted notifications = 2 (the warning + the bypassed test alert)
+    let (notif_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_notifications")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(notif_cnt, 2);
+
+    // Cooldowns & alert_prefs survive reload on a fresh TelegramNotifier instance
+    assert!(
+        state
+            .notifier
+            .send_alert_with_cooldown("persist_key", 300, "🚨 严重异常")
+            .await
+    );
+    let reloaded = TelegramNotifier::with_pool(&settings, pool.clone());
+    reloaded.load_persisted_state().await;
+    assert_eq!(reloaded.get_alert_prefs().await.min_severity, "warning");
+    assert!(!reloaded.allow_alert_key("persist_key", 300));
+
+    let (audit_cnt,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'SETTINGS_UPDATE'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_cnt, 1);
+}
+
+#[tokio::test]
+async fn test_p1_outbox_dead_retry_and_dismiss() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.viewer_password = "viewer-secret".to_string();
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+
+    let now = Utc::now().to_rfc3339();
+    let dead1_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO outbox_jobs (job_key, job_type, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at)
+        VALUES ('dead-1', 'CLOSE', '{}', 'DEAD', 6, 6, ?1, 'timeout', ?1, ?1)
+        RETURNING id
+        "#,
+    )
+    .bind(&now)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let dead2_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO outbox_jobs (job_key, job_type, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at)
+        VALUES ('dead-2', 'OPEN', '{}', 'DEAD', 6, 6, ?1, 'rejected', ?1, ?1)
+        RETURNING id
+        "#,
+    )
+    .bind(&now)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pending_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO outbox_jobs (job_key, job_type, payload, status, attempts, max_attempts, next_run_at, last_error, created_at, updated_at)
+        VALUES ('pend-1', 'OPEN', '{}', 'PENDING', 1, 6, ?1, NULL, ?1, ?1)
+        RETURNING id
+        "#,
+    )
+    .bind(&now)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let admin_tok = login_bearer(&app, "test_password").await;
+    let viewer_tok = login_bearer(&app, "viewer-secret").await;
+
+    // Viewer RBAC forbidden
+    let v_retry = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/copytrade/jobs/{dead1_id}/retry"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_retry.status(), StatusCode::FORBIDDEN);
+
+    let v_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/copytrade/jobs/{dead2_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_del.status(), StatusCode::FORBIDDEN);
+
+    // Retrying non-DEAD job returns 404
+    let miss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/copytrade/jobs/{pending_id}/retry"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+    // Admin retries dead1
+    let r_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/copytrade/jobs/{dead1_id}/retry"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_resp.status(), StatusCode::OK);
+    let r_json: Value =
+        serde_json::from_slice(&r_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(r_json["data"]["retried"], true);
+    assert_eq!(r_json["data"]["id"], dead1_id);
+
+    let (status, attempts, last_error): (String, i64, Option<String>) =
+        sqlx::query_as("SELECT status, attempts, last_error FROM outbox_jobs WHERE id = ?1")
+            .bind(dead1_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "PENDING");
+    assert_eq!(attempts, 0);
+    assert!(last_error.is_none());
+
+    // Admin dismisses dead2
+    let d_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/copytrade/jobs/{dead2_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d_resp.status(), StatusCode::OK);
+    let d_json: Value =
+        serde_json::from_slice(&d_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(d_json["data"]["dismissed"], true);
+    assert_eq!(d_json["data"]["id"], dead2_id);
+
+    let (rem,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM outbox_jobs WHERE id = ?1")
+        .bind(dead2_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rem, 0);
+
+    let (retry_audits,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'OUTBOX_RETRY'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (dismiss_audits,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'OUTBOX_DISMISS'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retry_audits, 1);
+    assert_eq!(dismiss_audits, 1);
+}

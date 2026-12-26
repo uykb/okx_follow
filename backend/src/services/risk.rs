@@ -13,6 +13,11 @@ pub struct RiskConfig {
     pub circuit_broken_at: Option<DateTime<Utc>>,
     pub max_consecutive_failures: i64,
     pub consecutive_failures: i64,
+    pub max_single_order_usd: Decimal,
+    pub max_symbol_notional_usd: Decimal,
+    pub max_total_notional_usd: Decimal,
+    pub max_daily_loss_usd: Decimal,
+    pub max_hard_slippage_pct: Decimal,
 }
 
 impl Default for RiskConfig {
@@ -24,8 +29,23 @@ impl Default for RiskConfig {
             circuit_broken_at: None,
             max_consecutive_failures: 5,
             consecutive_failures: 0,
+            max_single_order_usd: Decimal::ZERO,
+            max_symbol_notional_usd: Decimal::ZERO,
+            max_total_notional_usd: Decimal::ZERO,
+            max_daily_loss_usd: Decimal::ZERO,
+            max_hard_slippage_pct: Decimal::ZERO,
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RiskLimitsUpdate {
+    pub max_consecutive_failures: Option<i64>,
+    pub max_single_order_usd: Option<Decimal>,
+    pub max_symbol_notional_usd: Option<Decimal>,
+    pub max_total_notional_usd: Option<Decimal>,
+    pub max_daily_loss_usd: Option<Decimal>,
+    pub max_hard_slippage_pct: Option<Decimal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +92,82 @@ impl RiskEngine {
             circuit_broken_at: get_opt_datetime(&r, "circuit_broken_at"),
             max_consecutive_failures: r.try_get("max_consecutive_failures").unwrap_or(5),
             consecutive_failures: r.try_get("consecutive_failures").unwrap_or(0),
+            max_single_order_usd: get_decimal(&r, "max_single_order_usd"),
+            max_symbol_notional_usd: get_decimal(&r, "max_symbol_notional_usd"),
+            max_total_notional_usd: get_decimal(&r, "max_total_notional_usd"),
+            max_daily_loss_usd: get_decimal(&r, "max_daily_loss_usd"),
+            max_hard_slippage_pct: get_decimal(&r, "max_hard_slippage_pct"),
         }
+    }
+
+    pub async fn update_limits(&self, update: RiskLimitsUpdate) -> Result<RiskConfig, String> {
+        self.ensure_initialized().await;
+        let current = self.get_config().await;
+
+        let max_consecutive_failures = update
+            .max_consecutive_failures
+            .unwrap_or(current.max_consecutive_failures);
+        let max_single_order_usd = update
+            .max_single_order_usd
+            .unwrap_or(current.max_single_order_usd);
+        let max_symbol_notional_usd = update
+            .max_symbol_notional_usd
+            .unwrap_or(current.max_symbol_notional_usd);
+        let max_total_notional_usd = update
+            .max_total_notional_usd
+            .unwrap_or(current.max_total_notional_usd);
+        let max_daily_loss_usd = update
+            .max_daily_loss_usd
+            .unwrap_or(current.max_daily_loss_usd);
+        let max_hard_slippage_pct = update
+            .max_hard_slippage_pct
+            .unwrap_or(current.max_hard_slippage_pct);
+
+        if max_consecutive_failures < 0 {
+            return Err("max_consecutive_failures 不能为负数".to_string());
+        }
+        if max_single_order_usd < Decimal::ZERO {
+            return Err("max_single_order_usd 不能为负数".to_string());
+        }
+        if max_symbol_notional_usd < Decimal::ZERO {
+            return Err("max_symbol_notional_usd 不能为负数".to_string());
+        }
+        if max_total_notional_usd < Decimal::ZERO {
+            return Err("max_total_notional_usd 不能为负数".to_string());
+        }
+        if max_daily_loss_usd < Decimal::ZERO {
+            return Err("max_daily_loss_usd 不能为负数".to_string());
+        }
+        if max_hard_slippage_pct < Decimal::ZERO {
+            return Err("max_hard_slippage_pct 不能为负数".to_string());
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE risk_limits
+            SET max_consecutive_failures = ?1,
+                max_single_order_usd = ?2,
+                max_symbol_notional_usd = ?3,
+                max_total_notional_usd = ?4,
+                max_daily_loss_usd = ?5,
+                max_hard_slippage_pct = ?6,
+                updated_at = ?7
+            WHERE id = 1
+            "#,
+        )
+        .bind(max_consecutive_failures)
+        .bind(max_single_order_usd.to_string())
+        .bind(max_symbol_notional_usd.to_string())
+        .bind(max_total_notional_usd.to_string())
+        .bind(max_daily_loss_usd.to_string())
+        .bind(max_hard_slippage_pct.to_string())
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("保存风控限额失败: {e}"))?;
+
+        Ok(self.get_config().await)
     }
 
     pub async fn set_manual_paused(&self, paused: bool) -> Result<RiskConfig, String> {
