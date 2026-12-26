@@ -3,6 +3,7 @@ pub mod copytrade;
 pub mod martin;
 pub mod notifications;
 pub mod positions;
+pub mod system;
 pub mod traders;
 
 use axum::{
@@ -14,6 +15,10 @@ use axum::{
 };
 use serde_json::{json, Value};
 use tower_http::{
+    compression::{
+        predicate::{DefaultPredicate, NotForContentType, Predicate},
+        CompressionLayer,
+    },
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
@@ -32,6 +37,7 @@ async fn root_status(State(state): State<AppState>) -> Json<Value> {
 
 async fn health_check(State(state): State<AppState>) -> Json<Value> {
     let r2_status = state.r2_backup.status().await;
+    let release = system::load_effective_app_release(&state.pool, &state.settings).await;
     let server_version = env!("CARGO_PKG_VERSION");
     let capabilities = json!({
         "telegram_configured": state.notifier.is_configured(),
@@ -43,12 +49,18 @@ async fn health_check(State(state): State<AppState>) -> Json<Value> {
         "msg": "success",
         "status": "ok",
         "server_version": server_version,
+        "min_app_version": release.min_app_version,
+        "latest_app_version": release.latest_app_version,
+        "release_url": release.release_url,
         "data": {
             "status": "ok",
             "app": state.settings.app_name,
             "env": state.settings.app_env,
             "api_version": "1",
             "server_version": server_version,
+            "min_app_version": release.min_app_version,
+            "latest_app_version": release.latest_app_version,
+            "release_url": release.release_url,
             "capabilities": capabilities,
             "r2_backup": r2_status,
         },
@@ -109,12 +121,16 @@ fn build_cors_layer(settings: &Settings) -> CorsLayer {
 
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.settings);
+    let compression = CompressionLayer::new().compress_when(
+        DefaultPredicate::new().and(NotForContentType::const_new("text/event-stream")),
+    );
     let protected_v1 = Router::new()
         .merge(traders::router())
         .merge(positions::router())
         .merge(notifications::router())
         .merge(copytrade::router())
         .merge(martin::router())
+        .merge(system::router())
         .merge(auth::audit_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -126,6 +142,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health_check))
         .nest("/api/auth", auth::router())
         .nest("/api/v1", protected_v1)
+        .layer(compression)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)

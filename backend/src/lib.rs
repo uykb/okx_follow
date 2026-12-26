@@ -7,9 +7,12 @@ pub mod models;
 pub mod scheduler;
 pub mod services;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sqlx::SqlitePool;
+use tokio::sync::{broadcast, Mutex};
 
 use crate::{
     api::{auth::LoginRateLimiter, copytrade::LiveBinanceSnapshot},
@@ -57,6 +60,8 @@ pub struct AppState {
     pub login_limiter: Arc<LoginRateLimiter>,
     pub live_binance_cache: Arc<tokio::sync::RwLock<(i64, LiveBinanceSnapshot)>>,
     pub live_binance_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub started_at: DateTime<Utc>,
+    pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
 }
 
 impl AppState {
@@ -137,6 +142,8 @@ impl AppState {
                 LiveBinanceSnapshot::default(),
             ))),
             live_binance_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            started_at: Utc::now(),
+            kline_hub: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }

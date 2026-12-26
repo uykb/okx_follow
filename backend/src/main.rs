@@ -126,6 +126,7 @@ async fn main() {
     }
 
     let state = AppState::build(pool.clone(), settings.clone());
+    state.notifier.load_persisted_state().await;
     state.r2_backup.mark_restored_on_boot(restored_on_boot).await;
     let active_count = state.scheduler.sync_all_active_traders(&pool).await;
     tracing::info!(active_count, "Scheduler initialized");

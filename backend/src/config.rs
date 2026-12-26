@@ -60,6 +60,10 @@ pub struct Settings {
     pub r2_sync_interval_sec: u64,
     pub r2_max_backup_age_sec: u64,
     pub r2_require_restore: bool,
+
+    pub min_app_version: String,
+    pub latest_app_version: String,
+    pub app_release_url: String,
 }
 
 impl Settings {
@@ -177,6 +181,12 @@ impl Settings {
             r2_sync_interval_sec: env_i64("R2_SYNC_INTERVAL_SEC", 15).clamp(5, 300) as u64,
             r2_max_backup_age_sec: env_i64("R2_MAX_BACKUP_AGE_SEC", 3600).clamp(60, 86400) as u64,
             r2_require_restore: env_bool("R2_REQUIRE_RESTORE", false),
+            min_app_version: env_str("MIN_APP_VERSION", env!("CARGO_PKG_VERSION")),
+            latest_app_version: env_str("LATEST_APP_VERSION", env!("CARGO_PKG_VERSION")),
+            app_release_url: env_str(
+                "APP_RELEASE_URL",
+                "https://github.com/uykb/okx_follow/releases/latest",
+            ),
         }
     }
 }

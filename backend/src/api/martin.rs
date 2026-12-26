@@ -51,16 +51,78 @@ async fn get_martin_klines(
 }
 
 async fn stream_martin_klines(
+    State(state): State<AppState>,
     Query(q): Query<KlineQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let iv = normalize_kline_interval(q.interval.as_deref());
-    let (tx, rx) = mpsc::channel::<Value>(64);
-    spawn_binance_kline_proxy(MARTIN_SYMBOL.to_string(), iv.to_string(), tx);
+    let iv = normalize_kline_interval(q.interval.as_deref()).to_string();
+    let rx = {
+        let mut hub = state.kline_hub.lock().await;
+        let existing = hub.get(&iv).and_then(|tx| {
+            if tx.receiver_count() > 0 {
+                Some(tx.subscribe())
+            } else {
+                None
+            }
+        });
+        if let Some(rx) = existing {
+            rx
+        } else {
+            let (btx, brx) = tokio::sync::broadcast::channel::<Value>(128);
+            hub.insert(iv.clone(), btx.clone());
+
+            let (mpsc_tx, mut mpsc_rx) = mpsc::channel::<Value>(64);
+            spawn_binance_kline_proxy(MARTIN_SYMBOL.to_string(), iv.clone(), mpsc_tx);
+
+            let hub_ref = state.kline_hub.clone();
+            let iv_key = iv.clone();
+            tokio::spawn(async move {
+                let mut reaper = tokio::time::interval(Duration::from_secs(2));
+                reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        maybe_bar = mpsc_rx.recv() => {
+                            let Some(bar) = maybe_bar else { break; };
+                            if btx.receiver_count() == 0 {
+                                break;
+                            }
+                            let _ = btx.send(bar);
+                        }
+                        _ = reaper.tick() => {
+                            if btx.receiver_count() == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut hub = hub_ref.lock().await;
+                if let Some(cur) = hub.get(&iv_key) {
+                    if cur.same_channel(&btx) {
+                        hub.remove(&iv_key);
+                    }
+                }
+            });
+
+            brx
+        }
+    };
 
     let stream = stream::unfold(rx, |mut rx| async move {
-        let bar = rx.recv().await?;
-        let data = serde_json::to_string(&bar).unwrap_or_else(|_| "{}".to_string());
-        Some((Ok(Event::default().event("kline").data(data)), rx))
+        loop {
+            match rx.recv().await {
+                Ok(bar) => {
+                    let data = serde_json::to_string(&bar).unwrap_or_else(|_| "{}".to_string());
+                    return Some((Ok(Event::default().event("kline").data(data)), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(
+                        skipped,
+                        "Martin kline SSE subscriber lagged; skipping old frames"
+                    );
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
     });
 
     Sse::new(stream).keep_alive(
