@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -16,40 +17,39 @@ import { RollingNumber } from "@/components/motion/RollingNumber";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 
 export function DashboardPage() {
+  const appActive = useAppActive();
+
+  // Single consolidated poll replaces 5 parallel polling loops.
+  const { data: snapshot } = useQuery({
+    queryKey: ["appSnapshot"],
+    queryFn: api.getAppSnapshot,
+    refetchInterval: appActive ? 5000 : false,
+  });
+
   const { data: tradersData } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
-    refetchInterval: 3000,
+    refetchInterval: false,
+    staleTime: 30_000,
   });
 
   const { data: eventsData } = useQuery({
     queryKey: ["recentEvents"],
     queryFn: () => api.getNotifications({ page: 1, page_size: 6 }),
-    refetchInterval: 3000,
-  });
-
-  const { data: ctStatus } = useQuery({
-    queryKey: ["copytradeStatus"],
-    queryFn: api.getCopyTradeStatus,
-    refetchInterval: 5000,
-  });
-
-  const { data: metrics } = useQuery({
-    queryKey: ["metricsSummary"],
-    queryFn: api.getMetricsSummary,
-    refetchInterval: 5000,
-  });
-
-  const { data: martinState } = useQuery({
-    queryKey: ["martinState"],
-    queryFn: api.getMartinState,
-    refetchInterval: 5000,
-    retry: false,
+    refetchInterval: false,
+    staleTime: 30_000,
   });
 
   const traders = tradersData?.items || [];
-  const activeTraders = traders.filter((t) => t.is_active);
-  const totalPositions = traders.reduce((acc, cur) => acc + (cur.active_position_count || 0), 0);
+  const totalTraders = snapshot?.traders.total ?? traders.length;
+  const activeTraderCount =
+    snapshot?.traders.active ?? traders.filter((t) => t.is_active).length;
+  const totalPositions =
+    snapshot?.traders.open_positions ??
+    traders.reduce((acc, cur) => acc + (cur.active_position_count || 0), 0);
+  const ctSnap = snapshot?.copytrade;
+  const martinSnap = snapshot?.martin;
+  const metricsSnap = snapshot?.metrics;
   const recentEvents = eventsData?.items || [];
 
   return (
@@ -69,16 +69,16 @@ export function DashboardPage() {
                   交易员
                 </span>
                 <span
-                  title={`${activeTraders.length} 轮询活跃`}
+                  title={`${activeTraderCount} 轮询活跃`}
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    activeTraders.length > 0
+                    activeTraderCount > 0
                       ? "bg-crypto-long animate-pulse shadow-[0_0_5px_#00c076]"
                       : "bg-gray-400"
                   }`}
                 />
               </div>
               <div className="mt-0.5 text-xl sm:text-2xl font-extrabold font-mono leading-tight tracking-tight text-gray-900 dark:text-white truncate">
-                <RollingNumber value={traders.length} format={(v) => String(Math.round(v))} />
+                <RollingNumber value={totalTraders} format={(v) => String(Math.round(v))} />
               </div>
             </div>
           </div>
@@ -122,20 +122,20 @@ export function DashboardPage() {
                 </span>
                 <span
                   title={
-                    ctStatus?.circuit_broken
+                    ctSnap?.circuit_broken
                       ? "已熔断"
-                      : ctStatus?.manual_paused
+                      : ctSnap?.manual_paused
                       ? "已暂停"
-                      : ctStatus?.enabled
+                      : ctSnap?.enabled
                       ? "跟单开启"
                       : "仅监控"
                   }
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    ctStatus?.circuit_broken
+                    ctSnap?.circuit_broken
                       ? "bg-crypto-short animate-pulse shadow-[0_0_5px_#f6465d]"
-                      : ctStatus?.manual_paused
+                      : ctSnap?.manual_paused
                       ? "bg-amber-400 shadow-[0_0_5px_#fbbf24]"
-                      : ctStatus?.enabled
+                      : ctSnap?.enabled
                       ? "bg-crypto-long animate-pulse shadow-[0_0_5px_#00c076]"
                       : "bg-gray-400"
                   }`}
@@ -143,7 +143,7 @@ export function DashboardPage() {
               </div>
               <div className="mt-0.5 text-xl sm:text-2xl font-extrabold font-mono leading-tight tracking-tight text-gray-900 dark:text-white truncate">
                 <RollingNumber
-                  value={ctStatus?.open_positions_count ?? 0}
+                  value={ctSnap?.open_count ?? 0}
                   format={(v) => String(Math.round(v))}
                 />
               </div>
@@ -166,11 +166,11 @@ export function DashboardPage() {
                   马丁策略
                 </span>
                 <span
-                  title={martinState?.paused ? "已暂停" : martinState?.running ? "运行中" : "待命"}
+                  title={martinSnap?.paused ? "已暂停" : martinSnap?.running ? "运行中" : "待命"}
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    martinState?.paused
+                    martinSnap?.paused
                       ? "bg-amber-400 shadow-[0_0_5px_#fbbf24]"
-                      : martinState?.running
+                      : martinSnap?.running
                       ? "bg-crypto-long animate-pulse shadow-[0_0_5px_#00c076]"
                       : "bg-gray-400"
                   }`}
@@ -178,95 +178,90 @@ export function DashboardPage() {
               </div>
               <div
                 className={`mt-0.5 text-xl sm:text-2xl font-extrabold font-mono leading-tight tracking-tight truncate ${
-                  martinState?.position?.has_position
-                    ? martinState.position.unrealized_pnl >= 0
+                  martinSnap && martinSnap.filled_levels > 0
+                    ? martinSnap.unrealized_pnl >= 0
                       ? "text-[#008a52] dark:text-[#00c076]"
                       : "text-[#f6465d]"
                     : "text-gray-900 dark:text-white"
                 }`}
               >
-                {martinState?.position?.has_position ? (
+                {martinSnap && martinSnap.filled_levels > 0 ? (
                   <RollingNumber
-                    value={martinState.position.unrealized_pnl}
+                    value={martinSnap.unrealized_pnl}
                     format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}U`}
                     flashOnChange
                   />
-                ) : martinState ? (
-                  `#${martinState.cycle_id}`
+                ) : martinSnap ? (
+                  `#${martinSnap.cycle_count}`
                 ) : (
                   "--"
                 )}
               </div>
             </div>
           </div>
-          {martinState && (
+          {martinSnap && (
             <span className="px-2 py-0.5 rounded-md bg-surface-subtle border border-surface-border text-[11px] font-mono font-semibold text-gray-500 dark:text-gray-400 shrink-0">
-              {martinState.grid.filled_levels}/{martinState.grid.max_levels}
+              {martinSnap.filled_levels}/{martinSnap.max_levels}
             </span>
           )}
         </Link>
       </div>
 
-      {metrics && (
+      {metricsSnap && (
         <div className="bg-surface rounded-xl border border-surface-border shadow-sm px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
           <div className="flex flex-wrap items-center gap-2">
             <span className="glass-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-subtle border border-surface-border text-gray-700 dark:text-gray-200">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  metrics.ws_connected
+                  metricsSnap.ws_connected
                     ? "bg-crypto-long animate-pulse shadow-[0_0_6px_#00c076]"
                     : "bg-amber-500"
                 }`}
               />
-              <span>WS</span>
-              {metrics.ws_last_rx_age_sec !== null && (
-                <span className="text-gray-400">({metrics.ws_last_rx_age_sec}s)</span>
-              )}
-            </span>
-
-            <span className="glass-pill inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-subtle border border-surface-border text-gray-500 dark:text-gray-400">
-              <span>延迟</span>
-              <strong className="text-gray-800 dark:text-gray-100">
-                {metrics.signal_latency_p50_ms !== null
-                  ? `${metrics.signal_latency_p50_ms}/${metrics.signal_latency_p95_ms}ms`
-                  : "--"}
-              </strong>
+              <span>WS {metricsSnap.ws_connected ? "在线" : "断开"}</span>
             </span>
 
             <span className="glass-pill inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-subtle border border-surface-border text-gray-500 dark:text-gray-400">
               <span>成功率</span>
               <strong className="text-gray-800 dark:text-gray-100">
-                {metrics.order_success_rate_pct !== null
-                  ? `${metrics.order_success_rate_pct.toFixed(1)}%`
-                  : `${metrics.orders_filled}笔`}
+                {metricsSnap.order_success_rate_pct !== null
+                  ? `${metricsSnap.order_success_rate_pct.toFixed(1)}%`
+                  : "--"}
               </strong>
             </span>
+
+            {typeof snapshot?.unread_alerts === "number" && snapshot.unread_alerts > 0 && (
+              <Link
+                to="/alerts"
+                className="glass-pill inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#fef1f2] dark:bg-[#f6465d]/15 border border-[#fed4d8] dark:border-[#f6465d]/30 text-[#e11d48] dark:text-[#f6465d]"
+              >
+                <span>未读提醒</span>
+                <strong>{snapshot.unread_alerts}</strong>
+              </Link>
+            )}
           </div>
 
-          {(metrics.risk_rejected > 0 ||
-            metrics.okx_poll_errors > 0 ||
-            metrics.pending_outbox_count > 0 ||
-            metrics.dead_outbox_count > 0) && (
+          {(metricsSnap.okx_poll_errors > 0 ||
+            metricsSnap.pending_outbox_count > 0 ||
+            metricsSnap.dead_outbox_count > 0) && (
             <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-              {metrics.risk_rejected > 0 && (
+              {metricsSnap.okx_poll_errors > 0 && (
                 <span className="glass-pill px-2 py-0.5 rounded-md border border-[#fde68a] dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                  拦截 {metrics.risk_rejected}
+                  轮询异常 {metricsSnap.okx_poll_errors}
                 </span>
               )}
-              {metrics.okx_poll_errors > 0 && (
-                <span className="glass-pill px-2 py-0.5 rounded-md border border-[#fde68a] dark:border-amber-500/30 bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300">
-                  轮询异常 {metrics.okx_poll_errors}
-                </span>
-              )}
-              {metrics.pending_outbox_count > 0 && (
+              {metricsSnap.pending_outbox_count > 0 && (
                 <span className="glass-pill px-2 py-0.5 rounded-md bg-surface-subtle border border-surface-border text-gray-600 dark:text-gray-300">
-                  待补 {metrics.pending_outbox_count}
+                  待补 {metricsSnap.pending_outbox_count}
                 </span>
               )}
-              {metrics.dead_outbox_count > 0 && (
-                <span className="glass-pill px-2 py-0.5 rounded-md border border-[#fed4d8] dark:border-[#f6465d]/30 bg-[#fef1f2] dark:bg-[#f6465d]/15 text-[#f6465d]">
-                  死信 {metrics.dead_outbox_count}
-                </span>
+              {metricsSnap.dead_outbox_count > 0 && (
+                <Link
+                  to="/copytrade"
+                  className="glass-pill px-2 py-0.5 rounded-md border border-[#fed4d8] dark:border-[#f6465d]/30 bg-[#fef1f2] dark:bg-[#f6465d]/15 text-[#f6465d]"
+                >
+                  死信 {metricsSnap.dead_outbox_count}
+                </Link>
               )}
             </div>
           )}
@@ -279,7 +274,7 @@ export function DashboardPage() {
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-bold text-gray-900 dark:text-white">交易员</h2>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-surface border border-surface-border text-gray-500 dark:text-gray-400">
-                {traders.length}
+                {totalTraders}
               </span>
             </div>
             <Link

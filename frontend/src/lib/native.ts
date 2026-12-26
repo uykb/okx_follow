@@ -31,6 +31,25 @@ export interface BiometricAuthResult {
   reason?: string;
 }
 
+export interface DiagnosticsSummaryResult {
+  summary: string;
+  crashCount: number;
+  logLines: number;
+}
+
+export interface ExportDiagnosticsResult {
+  exported: boolean;
+  summary: string;
+}
+
+export interface ApkInstallResult {
+  started: boolean;
+  needsInstallPermission?: boolean;
+  error?: string;
+}
+
+export type ScreenOrientationMode = "portrait" | "landscape" | "unspecified";
+
 interface AlertBridgePlugin {
   setSystemBarTheme(options: { dark: boolean }): Promise<{ ok: boolean }>;
   saveSecureToken(options: { token: string }): Promise<{ ok: boolean }>;
@@ -52,6 +71,13 @@ interface AlertBridgePlugin {
   getAppInfo(): Promise<AppInfo>;
   openBatterySettings(): Promise<{ ok: boolean }>;
   consumePendingRoute(): Promise<{ route: string | null }>;
+  getDiagnosticsSummary(): Promise<DiagnosticsSummaryResult>;
+  exportDiagnostics(): Promise<ExportDiagnosticsResult>;
+  downloadAndInstallApk(options: {
+    apkUrl: string;
+    expectedSha256?: string;
+  }): Promise<ApkInstallResult>;
+  setScreenOrientation(options: { mode: ScreenOrientationMode }): Promise<{ ok: boolean }>;
   addListener(
     eventName: "deepLink",
     listenerFunc: (event: { route: string }) => void
@@ -520,5 +546,52 @@ export async function triggerHapticImpact(
     await Haptics.impact({ style: impact });
   } catch {
     // ignore haptic errors
+  }
+}
+
+export async function getDiagnosticsSummary(): Promise<DiagnosticsSummaryResult> {
+  if (!isNativeApp()) {
+    return { summary: "Web 环境无原生崩溃日志", crashCount: 0, logLines: 0 };
+  }
+  try {
+    return await AlertBridge.getDiagnosticsSummary();
+  } catch {
+    return { summary: "原生诊断桥接不可用", crashCount: 0, logLines: 0 };
+  }
+}
+
+export async function exportDiagnostics(): Promise<ExportDiagnosticsResult> {
+  if (!isNativeApp()) {
+    return { exported: false, summary: "仅 Android App 支持导出原生诊断日志" };
+  }
+  try {
+    return await AlertBridge.exportDiagnostics();
+  } catch (err: any) {
+    return { exported: false, summary: err?.message || "导出诊断日志失败" };
+  }
+}
+
+export async function downloadAndInstallApk(options: {
+  apkUrl: string;
+  expectedSha256?: string;
+}): Promise<ApkInstallResult> {
+  if (!isNativeApp()) {
+    return { started: false, error: "仅 Android App 支持应用内下载安装" };
+  }
+  try {
+    return await AlertBridge.downloadAndInstallApk(options);
+  } catch (err: any) {
+    return { started: false, error: err?.message || "启动 APK 下载失败" };
+  }
+}
+
+export async function setScreenOrientation(
+  mode: ScreenOrientationMode
+): Promise<{ ok: boolean }> {
+  if (!isNativeApp()) return { ok: false };
+  try {
+    return await AlertBridge.setScreenOrientation({ mode });
+  } catch {
+    return { ok: false };
   }
 }

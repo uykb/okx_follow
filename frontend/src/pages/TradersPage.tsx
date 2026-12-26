@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import {
   AlertCircle,
+  ClipboardPaste,
   Clock,
   Plus,
   RefreshCw,
@@ -17,6 +19,7 @@ import { CopyActionButton } from "@/components/motion/CopyActionButton";
 
 export function TradersPage() {
   const queryClient = useQueryClient();
+  const appActive = useAppActive();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [pendingDeleteTrader, setPendingDeleteTrader] = useState<Trader | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -31,7 +34,7 @@ export function TradersPage() {
   const { data: tradersData, isLoading } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 50 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive ? 3000 : false,
   });
 
   const createMutation = useMutation({
@@ -95,6 +98,25 @@ export function TradersPage() {
       emitIsland({ message: err.message || "同步失败", tone: "error" });
     },
   });
+
+  const handlePasteFromClipboard = async () => {
+    try {
+      if (!navigator.clipboard?.readText) {
+        emitIsland({ message: "当前环境不支持一键读取剪贴板，请手动粘贴", tone: "warning" });
+        return;
+      }
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) {
+        emitIsland({ message: "剪贴板为空", tone: "warning", durationMs: 1600 });
+        return;
+      }
+      setFormData((prev) => ({ ...prev, unique_code: text }));
+      setFormError(null);
+      emitIsland({ message: "已从剪贴板填入交易员链接/代码", tone: "success", durationMs: 1800 });
+    } catch {
+      emitIsland({ message: "无法读取剪贴板，请检查权限或手动粘贴", tone: "warning" });
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -323,9 +345,19 @@ export function TradersPage() {
 
           <form onSubmit={handleSubmit} className="space-y-4 text-sm">
             <div>
-              <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
-                OKX 交易员代码 / 主页分享链接 <span className="text-red-500">*</span>
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold">
+                  OKX 交易员代码 / 主页分享链接 <span className="text-red-500">*</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void handlePasteFromClipboard()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover border border-surface-border text-[11px] font-semibold text-gray-700 dark:text-gray-200 transition-colors active:scale-95"
+                >
+                  <ClipboardPaste className="w-3 h-3" />
+                  <span>从剪贴板粘贴</span>
+                </button>
+              </div>
               <input
                 type="text"
                 required

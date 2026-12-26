@@ -6,7 +6,11 @@ import {
   BatteryWarning,
   Bell,
   CheckCircle2,
+  CloudUpload,
+  Database,
+  Download,
   EyeOff,
+  FileDown,
   Fingerprint,
   Info,
   LogOut,
@@ -15,6 +19,7 @@ import {
   Send,
   Server,
   Shield,
+  Sliders,
   Smartphone,
   Sun,
   Trash2,
@@ -22,13 +27,18 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import {
   AlertServiceStatus,
   AppInfo,
   authenticateBiometric,
+  DiagnosticsSummaryResult,
+  downloadAndInstallApk,
+  exportDiagnostics,
   getAlertServiceStatus,
   getAppInfo,
+  getDiagnosticsSummary,
   getNativeAlertsEnabled,
   getOrCreateDeviceId,
   getSecurityPrefs,
@@ -46,15 +56,59 @@ import {
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
+import { AlertPreferences } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
+
+const ALERT_CATEGORIES: Array<{ key: string; label: string }> = [
+  { key: "martin", label: "马丁" },
+  { key: "risk", label: "风控" },
+  { key: "copytrade", label: "跟单" },
+  { key: "signal", label: "信号" },
+  { key: "system", label: "系统" },
+];
+
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function formatUptime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "-";
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return "-";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
 
 export function SettingsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const native = isNativeApp();
+  const appActive = useAppActive();
 
   // Server URL editor & latency test
   const [serverUrl, setServerUrl] = useState(() => getStoredApiBase());
@@ -76,20 +130,46 @@ export function SettingsPage() {
     privacyScreenEnabled: false,
   });
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [diagSummary, setDiagSummary] = useState<DiagnosticsSummaryResult | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [updatingApk, setUpdatingApk] = useState(false);
   const [confirmLogoutOthers, setConfirmLogoutOthers] = useState(false);
+
+  // Risk limits form
+  const [riskForm, setRiskForm] = useState({
+    max_single_order_usd: "",
+    max_symbol_notional_usd: "",
+    max_total_notional_usd: "",
+    max_daily_loss_usd: "",
+    max_hard_slippage_pct: "",
+    max_consecutive_failures: "",
+  });
+
+  // Alert preferences form
+  const [alertPrefsForm, setAlertPrefsForm] = useState<AlertPreferences>({
+    muted_categories: [],
+    min_severity: "info",
+    quiet_hours_enabled: false,
+    quiet_start_hour: 23,
+    quiet_end_hour: 7,
+    quiet_allow_critical: true,
+    telegram_enabled: true,
+  });
 
   const loadNativeState = useCallback(async () => {
     const [info] = await Promise.all([getAppInfo()]);
     setAppInfo(info);
     if (!native) return;
-    const [enabled, status, sec] = await Promise.all([
+    const [enabled, status, sec, diag] = await Promise.all([
       getNativeAlertsEnabled(),
       getAlertServiceStatus(),
       getSecurityPrefs(),
+      getDiagnosticsSummary(),
     ]);
     setAlertsEnabled(enabled);
     setAlertStatus(status);
     setSecurityPrefs(sec);
+    setDiagSummary(diag);
   }, [native]);
 
   useEffect(() => {
@@ -99,8 +179,103 @@ export function SettingsPage() {
   const { data: health } = useQuery({
     queryKey: ["health"],
     queryFn: api.checkHealth,
-    refetchInterval: 10000,
+    refetchInterval: appActive ? 10000 : false,
     retry: false,
+  });
+
+  const { data: riskData, refetch: refetchRisk } = useQuery({
+    queryKey: ["copytradeRisk"],
+    queryFn: api.getRiskStatus,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!riskData) return;
+    setRiskForm({
+      max_single_order_usd:
+        riskData.max_single_order_usd !== undefined ? String(riskData.max_single_order_usd) : "",
+      max_symbol_notional_usd:
+        riskData.max_symbol_notional_usd !== undefined
+          ? String(riskData.max_symbol_notional_usd)
+          : "",
+      max_total_notional_usd:
+        riskData.max_total_notional_usd !== undefined
+          ? String(riskData.max_total_notional_usd)
+          : "",
+      max_daily_loss_usd:
+        riskData.max_daily_loss_usd !== undefined ? String(riskData.max_daily_loss_usd) : "",
+      max_hard_slippage_pct:
+        riskData.max_hard_slippage_pct !== undefined ? String(riskData.max_hard_slippage_pct) : "",
+      max_consecutive_failures:
+        riskData.max_consecutive_failures !== undefined
+          ? String(riskData.max_consecutive_failures)
+          : "",
+    });
+  }, [riskData]);
+
+  const { data: runtimeSettings, refetch: refetchRuntimeSettings } = useQuery({
+    queryKey: ["runtimeSettings"],
+    queryFn: api.getRuntimeSettings,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (!runtimeSettings?.alerts) return;
+    setAlertPrefsForm({
+      muted_categories: runtimeSettings.alerts.muted_categories || [],
+      min_severity: runtimeSettings.alerts.min_severity || "info",
+      quiet_hours_enabled: Boolean(runtimeSettings.alerts.quiet_hours_enabled),
+      quiet_start_hour: Number(runtimeSettings.alerts.quiet_start_hour ?? 23),
+      quiet_end_hour: Number(runtimeSettings.alerts.quiet_end_hour ?? 7),
+      quiet_allow_critical: runtimeSettings.alerts.quiet_allow_critical !== false,
+      telegram_enabled: runtimeSettings.alerts.telegram_enabled !== false,
+    });
+  }, [runtimeSettings]);
+
+  const {
+    data: diagnostics,
+    isFetching: fetchingDiagnostics,
+    refetch: refetchDiagnostics,
+  } = useQuery({
+    queryKey: ["systemDiagnostics"],
+    queryFn: api.getSystemDiagnostics,
+    retry: false,
+  });
+
+  const updateRiskMutation = useMutation({
+    mutationFn: api.updateRiskLimits,
+    onSuccess: async () => {
+      emitIsland({ message: "风控阈值已保存并生效", tone: "success" });
+      await refetchRisk();
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `风控保存失败: ${err.message}`, tone: "error", durationMs: 3200 });
+    },
+  });
+
+  const updateSettingsMutation = useMutation({
+    mutationFn: api.updateRuntimeSettings,
+    onSuccess: async () => {
+      emitIsland({ message: "提醒规则已保存", tone: "success" });
+      await refetchRuntimeSettings();
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `提醒规则保存失败: ${err.message}`, tone: "error", durationMs: 3200 });
+    },
+  });
+
+  const manualBackupMutation = useMutation({
+    mutationFn: api.triggerManualBackup,
+    onSuccess: async (res) => {
+      emitIsland({
+        message: res.synced ? "R2 备份同步完成" : "当前数据无变化或未启用 R2",
+        tone: res.synced ? "success" : "info",
+      });
+      await refetchDiagnostics();
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `R2 同步失败: ${err.message}`, tone: "error", durationMs: 3200 });
+    },
   });
 
   const {
@@ -256,6 +431,74 @@ export function SettingsPage() {
     }
   };
 
+  const handleSaveRiskLimits = (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = (v: string) => {
+      const parsed = Number(v);
+      return v.trim() !== "" && Number.isFinite(parsed) ? parsed : undefined;
+    };
+    updateRiskMutation.mutate({
+      max_single_order_usd: num(riskForm.max_single_order_usd),
+      max_symbol_notional_usd: num(riskForm.max_symbol_notional_usd),
+      max_total_notional_usd: num(riskForm.max_total_notional_usd),
+      max_daily_loss_usd: num(riskForm.max_daily_loss_usd),
+      max_hard_slippage_pct: num(riskForm.max_hard_slippage_pct),
+      max_consecutive_failures:
+        num(riskForm.max_consecutive_failures) !== undefined
+          ? Math.round(num(riskForm.max_consecutive_failures)!)
+          : undefined,
+    });
+  };
+
+  const toggleMutedCategory = (cat: string) => {
+    setAlertPrefsForm((prev) => {
+      const has = prev.muted_categories.includes(cat);
+      return {
+        ...prev,
+        muted_categories: has
+          ? prev.muted_categories.filter((c) => c !== cat)
+          : [...prev.muted_categories, cat],
+      };
+    });
+  };
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiag(true);
+    try {
+      const res = await exportDiagnostics();
+      if (res.exported) {
+        emitIsland({ message: res.summary || "诊断日志已导出", tone: "success" });
+      } else {
+        emitIsland({ message: res.summary || "未能导出诊断日志", tone: "warning" });
+      }
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
+  const handleAppUpdate = async (releaseUrl: string) => {
+    if (!releaseUrl) return;
+    const isDirectApk = /\.apk(\?.*)?$/i.test(releaseUrl.trim());
+    if (native && isDirectApk) {
+      setUpdatingApk(true);
+      try {
+        const res = await downloadAndInstallApk({ apkUrl: releaseUrl });
+        if (res.started) {
+          emitIsland({ message: "已开始下载更新安装包", tone: "success" });
+        } else if (res.needsInstallPermission) {
+          emitIsland({ message: "请先允许安装未知来源应用后重试", tone: "warning", durationMs: 3200 });
+        } else {
+          emitIsland({ message: res.error || "下载更新失败，尝试浏览器打开", tone: "warning" });
+          window.open(releaseUrl, "_blank", "noopener,noreferrer");
+        }
+      } finally {
+        setUpdatingApk(false);
+      }
+      return;
+    }
+    window.open(releaseUrl, "_blank", "noopener,noreferrer");
+  };
+
   const handleLogout = async () => {
     try {
       await api.logout();
@@ -273,6 +516,28 @@ export function SettingsPage() {
   const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
   const lastSynced = getLastSyncedAt();
   const deviceId = getOrCreateDeviceId();
+
+  const localVersion = appInfo?.versionName || "0.2.0";
+  const latestAppVersion =
+    health?.latest_app_version ||
+    health?.data?.latest_app_version ||
+    diagnostics?.app_release?.latest_app_version ||
+    runtimeSettings?.app_release?.latest_app_version ||
+    "";
+  const minAppVersion =
+    health?.min_app_version ||
+    health?.data?.min_app_version ||
+    diagnostics?.app_release?.min_app_version ||
+    runtimeSettings?.app_release?.min_app_version ||
+    "";
+  const releaseUrl =
+    health?.release_url ||
+    health?.data?.release_url ||
+    diagnostics?.app_release?.release_url ||
+    runtimeSettings?.app_release?.release_url ||
+    "";
+  const hasUpdate = Boolean(latestAppVersion && compareSemver(latestAppVersion, localVersion) > 0);
+  const forceUpdate = Boolean(minAppVersion && compareSemver(minAppVersion, localVersion) > 0);
 
   return (
     <div className="space-y-4 md:space-y-5 max-w-3xl mx-auto">
@@ -506,6 +771,385 @@ export function SettingsPage() {
         </div>
       </section>
 
+      {/* 2.5 Risk Thresholds */}
+      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sliders className="w-4 h-4 text-gray-700 dark:text-gray-300" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white">风控阈值参数</h2>
+          </div>
+          <span className="text-[11px] font-mono text-gray-400">
+            连续失败 {riskData?.consecutive_failures ?? 0}/{riskData?.max_consecutive_failures ?? "-"}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveRiskLimits} className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">单笔上限 (U)</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={riskForm.max_single_order_usd}
+                onChange={(e) => setRiskForm((p) => ({ ...p, max_single_order_usd: e.target.value }))}
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">单币上限 (U)</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={riskForm.max_symbol_notional_usd}
+                onChange={(e) =>
+                  setRiskForm((p) => ({ ...p, max_symbol_notional_usd: e.target.value }))
+                }
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">总敞口上限 (U)</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={riskForm.max_total_notional_usd}
+                onChange={(e) =>
+                  setRiskForm((p) => ({ ...p, max_total_notional_usd: e.target.value }))
+                }
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">日亏上限 (U)</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={riskForm.max_daily_loss_usd}
+                onChange={(e) => setRiskForm((p) => ({ ...p, max_daily_loss_usd: e.target.value }))}
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">硬滑点 (%)</span>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={riskForm.max_hard_slippage_pct}
+                onChange={(e) =>
+                  setRiskForm((p) => ({ ...p, max_hard_slippage_pct: e.target.value }))
+                }
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">连续失败熔断</span>
+              <input
+                type="number"
+                step="1"
+                min="1"
+                value={riskForm.max_consecutive_failures}
+                onChange={(e) =>
+                  setRiskForm((p) => ({ ...p, max_consecutive_failures: e.target.value }))
+                }
+                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
+              />
+            </label>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={updateRiskMutation.isPending}
+              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold transition-colors disabled:opacity-50"
+            >
+              {updateRiskMutation.isPending ? "保存中..." : "保存风控参数"}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* 2.6 Alert Rules & Quiet Hours */}
+      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-gray-700 dark:text-gray-300" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white">提醒规则与免打扰</h2>
+          </div>
+          <MachinedToggle
+            size="sm"
+            checked={alertPrefsForm.telegram_enabled}
+            onChange={() =>
+              setAlertPrefsForm((p) => ({ ...p, telegram_enabled: !p.telegram_enabled }))
+            }
+            ariaLabel="切换 Telegram 推送总开关"
+            title={alertPrefsForm.telegram_enabled ? "Telegram 推送开启" : "Telegram 推送已关闭"}
+          />
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div className="space-y-1.5">
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">最低推送级别</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {(
+                [
+                  { key: "info", label: "全部提示" },
+                  { key: "warning", label: "仅告警+" },
+                  { key: "critical", label: "仅紧急" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setAlertPrefsForm((p) => ({ ...p, min_severity: opt.key }))}
+                  className={`py-2 rounded-xl border font-semibold transition-colors ${
+                    alertPrefsForm.min_severity === opt.key
+                      ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                      : "bg-surface-subtle text-gray-600 dark:text-gray-300 border-surface-border hover:bg-surface-hover"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+              分类静音标签（点击切换）
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {ALERT_CATEGORIES.map((cat) => {
+                const muted = alertPrefsForm.muted_categories.includes(cat.key);
+                return (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    onClick={() => toggleMutedCategory(cat.key)}
+                    className={`px-3 py-1.5 rounded-full border font-semibold transition-colors ${
+                      muted
+                        ? "bg-[#fef1f2] text-[#e11d48] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30 line-through"
+                        : "bg-surface-subtle text-gray-700 dark:text-gray-200 border-surface-border hover:bg-surface-hover"
+                    }`}
+                  >
+                    {muted ? `已静音 · ${cat.label}` : cat.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-gray-900 dark:text-white">夜间免打扰</span>
+              <MachinedToggle
+                size="sm"
+                checked={alertPrefsForm.quiet_hours_enabled}
+                onChange={() =>
+                  setAlertPrefsForm((p) => ({
+                    ...p,
+                    quiet_hours_enabled: !p.quiet_hours_enabled,
+                  }))
+                }
+                ariaLabel="切换夜间免打扰"
+              />
+            </div>
+
+            {alertPrefsForm.quiet_hours_enabled && (
+              <div className="space-y-2.5 pt-2 border-t border-surface-border">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+                      开始小时 (0-23)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={alertPrefsForm.quiet_start_hour}
+                      onChange={(e) =>
+                        setAlertPrefsForm((p) => ({
+                          ...p,
+                          quiet_start_hour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+                      结束小时 (0-23)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={alertPrefsForm.quiet_end_hour}
+                      onChange={(e) =>
+                        setAlertPrefsForm((p) => ({
+                          ...p,
+                          quiet_end_hour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border font-mono"
+                    />
+                  </label>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-gray-600 dark:text-gray-300">
+                    紧急告警穿透免打扰
+                  </span>
+                  <MachinedToggle
+                    size="sm"
+                    checked={alertPrefsForm.quiet_allow_critical}
+                    onChange={() =>
+                      setAlertPrefsForm((p) => ({
+                        ...p,
+                        quiet_allow_critical: !p.quiet_allow_critical,
+                      }))
+                    }
+                    ariaLabel="紧急告警穿透免打扰"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-gray-400">
+              Telegram 总开关：{alertPrefsForm.telegram_enabled ? "开启" : "已关闭"}
+            </span>
+            <button
+              type="button"
+              disabled={updateSettingsMutation.isPending}
+              onClick={() => updateSettingsMutation.mutate({ alerts: alertPrefsForm })}
+              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold transition-colors disabled:opacity-50"
+            >
+              {updateSettingsMutation.isPending ? "保存中..." : "保存提醒规则"}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* 2.7 System Diagnostics & R2 Backup */}
+      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-gray-700 dark:text-gray-300" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white">系统诊断与 R2 备份</h2>
+          </div>
+          <button
+            type="button"
+            disabled={fetchingDiagnostics}
+            onClick={() => void refetchDiagnostics()}
+            className="p-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300"
+            aria-label="刷新系统诊断"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${fetchingDiagnostics ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[11px] text-gray-400 block">运行时长</span>
+            <span className="font-mono font-bold text-gray-900 dark:text-white">
+              {diagnostics ? formatUptime(diagnostics.uptime_sec) : "-"}
+            </span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[11px] text-gray-400 block">OKX WS</span>
+            <span
+              className={`font-semibold ${
+                diagnostics?.okx_ws?.connected
+                  ? "text-[#008a52] dark:text-[#00c076]"
+                  : "text-gray-500 dark:text-gray-400"
+              }`}
+            >
+              {diagnostics?.okx_ws
+                ? diagnostics.okx_ws.connected
+                  ? `在线 (${diagnostics.okx_ws.subscribed_count})`
+                  : "未连接"
+                : "-"}
+            </span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[11px] text-gray-400 block">R2 备份</span>
+            <span className="font-mono font-semibold text-gray-900 dark:text-white">
+              {diagnostics?.r2_backup?.enabled
+                ? `已同步 ${diagnostics.r2_backup.sync_count} 次`
+                : "未启用"}
+            </span>
+          </div>
+        </div>
+
+        {diagnostics?.db_counts && (
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-[11px] font-mono">
+            {[
+              { label: "提醒", val: diagnostics.db_counts.app_notifications },
+              { label: "事件", val: diagnostics.db_counts.position_events },
+              { label: "跟单仓", val: diagnostics.db_counts.copy_trade_positions },
+              { label: "待补", val: diagnostics.db_counts.outbox_pending },
+              { label: "死信", val: diagnostics.db_counts.outbox_dead },
+              { label: "会话", val: diagnostics.db_counts.active_sessions },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className="rounded-lg bg-surface-subtle border border-surface-border px-2 py-1.5 text-center"
+              >
+                <div className="text-[10px] text-gray-400">{item.label}</div>
+                <div className="font-bold text-gray-900 dark:text-white">{item.val}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {diagnostics?.r2_backup?.last_sync_at && (
+          <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
+            上次备份：{formatGMT8DateTime(diagnostics.r2_backup.last_sync_at)} ·{" "}
+            {formatBytes(diagnostics.r2_backup.last_sync_bytes)}
+          </div>
+        )}
+
+        {diagnostics?.r2_backup?.last_error && (
+          <div className="rounded-xl bg-[#fef1f2] dark:bg-[#f6465d]/12 border border-[#fed4d8] dark:border-[#f6465d]/30 px-3 py-2 text-[11px] font-mono text-[#e11d48] dark:text-[#f6465d] break-all">
+            R2 错误: {diagnostics.r2_backup.last_error}
+          </div>
+        )}
+
+        {native && diagSummary && (
+          <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
+            本机日志：{diagSummary.logLines} 行 · 崩溃记录：{diagSummary.crashCount}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={manualBackupMutation.isPending}
+            onClick={() => manualBackupMutation.mutate()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
+          >
+            <CloudUpload className={`w-3.5 h-3.5 ${manualBackupMutation.isPending ? "animate-pulse" : ""}`} />
+            <span>{manualBackupMutation.isPending ? "同步中..." : "立即同步 R2"}</span>
+          </button>
+
+          {native && (
+            <button
+              type="button"
+              disabled={exportingDiag}
+              onClick={() => void handleExportDiagnostics()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors disabled:opacity-50"
+            >
+              <FileDown className="w-3.5 h-3.5" />
+              <span>{exportingDiag ? "导出中..." : "导出诊断日志"}</span>
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* 3. Security & Privacy */}
       <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
         <div className="flex items-center gap-2">
@@ -692,6 +1336,60 @@ export function SettingsPage() {
             </span>
           </div>
         </div>
+      </section>
+
+      {/* 5.5 App Update Check */}
+      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm p-4 sm:p-5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Download className="w-4 h-4 text-gray-700 dark:text-gray-300" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white">应用更新检查</h2>
+          </div>
+          {forceUpdate ? (
+            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold">
+              需要更新
+            </span>
+          ) : hasUpdate ? (
+            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold">
+              发现新版本
+            </span>
+          ) : (
+            <span className="px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-bold">
+              已是最新
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 text-xs font-mono">
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block font-sans">当前版本</span>
+            <span className="font-bold text-gray-900 dark:text-white">v{localVersion}</span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block font-sans">最新版本</span>
+            <span className="font-bold text-gray-900 dark:text-white">
+              {latestAppVersion ? `v${latestAppVersion}` : "-"}
+            </span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block font-sans">最低要求</span>
+            <span className="font-bold text-gray-900 dark:text-white">
+              {minAppVersion ? `v${minAppVersion}` : "-"}
+            </span>
+          </div>
+        </div>
+
+        {releaseUrl && (
+          <button
+            type="button"
+            disabled={updatingApk}
+            onClick={() => void handleAppUpdate(releaseUrl)}
+            className="w-full py-2.5 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+          >
+            <Download className={`w-3.5 h-3.5 ${updatingApk ? "animate-bounce" : ""}`} />
+            <span>{updatingApk ? "正在启动下载..." : "前往 Release / 下载更新"}</span>
+          </button>
+        )}
       </section>
 
       {/* 6. Logout */}
