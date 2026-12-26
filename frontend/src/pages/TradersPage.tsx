@@ -11,7 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Trader, TraderCreatePayload } from "@/types";
-import { formatGMT8DateTime, formatGMT8Time } from "@/lib/date";
+import { formatGMT8DateTime } from "@/lib/date";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
@@ -144,14 +144,14 @@ export function TradersPage() {
         </button>
       </div>
 
-      {/* Mobile Cards */}
-      <div className="md:hidden space-y-3">
+      {/* Unified Responsive Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {isLoading ? (
-          <div className="bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
             加载交易员中...
           </div>
         ) : traders.length === 0 ? (
-          <div className="bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
+          <div className="md:col-span-2 bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
             暂无监控记录，点击上方按钮新增。
           </div>
         ) : (
@@ -161,22 +161,28 @@ export function TradersPage() {
               className="bg-surface rounded-xl border border-surface-border p-4 shadow-sm space-y-3"
             >
               <div className="flex items-start justify-between gap-2">
-                <div>
+                <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs font-bold text-gray-400">#{t.id}</span>
-                    <span className="text-base font-bold text-gray-900 dark:text-white">
+                    <span className="text-base font-bold text-gray-900 dark:text-white truncate">
                       {t.nick_name || (
                         <span className="text-gray-400 italic font-normal">未命名交易员</span>
                       )}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5 mt-1">
+                  <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                     <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-surface-hover text-gray-600 dark:text-gray-300 border border-surface-border">
                       {t.exchange}
                     </span>
                     <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400 break-all select-all">
                       {t.unique_code}
                     </span>
+                    <CopyActionButton
+                      text={t.unique_code}
+                      iconOnly
+                      title="复制交易员代码"
+                      successMessage="已复制交易员代码"
+                    />
                   </div>
                 </div>
 
@@ -198,10 +204,10 @@ export function TradersPage() {
                   </span>
                 </div>
                 <div>
-                  <span className="text-gray-400 block text-[11px]">最新心跳 (GMT+8)</span>
+                  <span className="text-gray-400 block text-[11px]">最后心跳 (GMT+8)</span>
                   <span className="font-mono text-gray-600 dark:text-gray-400 flex items-center gap-1">
-                    <Clock className="w-3 h-3 text-gray-400" />
-                    {formatGMT8Time(t.last_polled_at)}
+                    <Clock className="w-3 h-3 text-gray-400 shrink-0" />
+                    <span className="truncate">{formatGMT8DateTime(t.last_polled_at, "待触发")}</span>
                   </span>
                 </div>
               </div>
@@ -210,7 +216,7 @@ export function TradersPage() {
                 <button
                   onClick={() => syncMutation.mutate(t.id)}
                   disabled={syncMutation.isPending}
-                  title="立即同步"
+                  title="立即触发单次同步"
                   aria-label="立即同步"
                   className="p-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-200 transition-colors"
                 >
@@ -230,103 +236,6 @@ export function TradersPage() {
             </div>
           ))
         )}
-      </div>
-
-      {/* Desktop Table */}
-      <div className="hidden md:block bg-surface rounded-xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-surface-subtle text-gray-500 dark:text-gray-400 text-xs font-semibold uppercase tracking-wider border-b border-surface-border">
-              <tr>
-                <th className="p-4">ID</th>
-                <th className="p-4">交易员 / 别名</th>
-                <th className="p-4">交易所</th>
-                <th className="p-4">OKX UniqueCode / ID</th>
-                <th className="p-4">轮询周期</th>
-                <th className="p-4">活跃监控</th>
-                <th className="p-4">最后心跳 (GMT+8)</th>
-                <th className="p-4 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-surface-border">
-              {isLoading ? (
-                <tr>
-                  <td colSpan={8} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    加载中...
-                  </td>
-                </tr>
-              ) : traders.length === 0 ? (
-                <tr>
-                  <td colSpan={8} className="p-8 text-center text-gray-500 dark:text-gray-400">
-                    暂无监控记录，点击右上角新增。
-                  </td>
-                </tr>
-              ) : (
-                traders.map((t) => (
-                  <tr key={t.id} className="hover:bg-surface-hover/70 transition-colors">
-                    <td className="p-4 font-mono text-gray-500 dark:text-gray-400 font-semibold">
-                      #{t.id}
-                    </td>
-                    <td className="p-4 font-bold text-gray-900 dark:text-white">
-                      {t.nick_name || <span className="text-gray-400 italic">未命名</span>}
-                    </td>
-                    <td className="p-4">
-                      <span className="px-2 py-0.5 rounded text-[11px] font-mono uppercase bg-surface-hover text-gray-700 dark:text-gray-300 border border-surface-border font-medium">
-                        {t.exchange}
-                      </span>
-                    </td>
-                    <td className="p-4 font-mono text-gray-700 dark:text-gray-300 font-medium">
-                      <div className="inline-flex items-center gap-1.5">
-                        <span>{t.unique_code}</span>
-                        <CopyActionButton
-                          text={t.unique_code}
-                          iconOnly
-                          title="复制交易员代码"
-                          successMessage="已复制交易员代码"
-                        />
-                      </div>
-                    </td>
-                    <td className="p-4 font-mono text-gray-600 dark:text-gray-400">
-                      {t.poll_interval} 秒
-                    </td>
-                    <td className="p-4">
-                      <MachinedToggle
-                        size="sm"
-                        checked={t.is_active}
-                        disabled={updateMutation.isPending}
-                        onChange={() => updateMutation.mutate({ id: t.id, is_active: !t.is_active })}
-                        title={t.is_active ? "监控中（点击暂停）" : "已暂停（点击开启）"}
-                        ariaLabel={t.is_active ? "暂停监控" : "开启监控"}
-                      />
-                    </td>
-                    <td className="p-4 text-xs font-mono text-gray-500 dark:text-gray-400">
-                      {formatGMT8DateTime(t.last_polled_at, "待触发")}
-                    </td>
-                    <td className="p-4 text-right space-x-1">
-                      <button
-                        onClick={() => syncMutation.mutate(t.id)}
-                        disabled={syncMutation.isPending}
-                        title="立即触发单次同步"
-                        className="p-1.5 rounded-lg hover:bg-surface-hover text-gray-600 dark:text-gray-400 hover:text-black dark:hover:text-white transition-colors"
-                      >
-                        <RefreshCw
-                          className={`w-4 h-4 ${syncMutation.isPending ? "animate-spin" : ""}`}
-                        />
-                      </button>
-                      <button
-                        onClick={() => setPendingDeleteTrader(t)}
-                        title="移除监控"
-                        className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-[#f6465d]/15 text-gray-400 hover:text-red-600 dark:hover:text-[#f6465d] transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
       </div>
 
       <BottomSheet
