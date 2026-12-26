@@ -18,7 +18,6 @@ import {
   RefreshCw,
   Server,
   Shield,
-  Sliders,
   Smartphone,
   Trash2,
   Wifi,
@@ -55,6 +54,7 @@ import {
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { AlertPreferences } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
+import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 
@@ -161,6 +161,7 @@ export function SettingsPage() {
     ok: boolean;
     latencyMs: number;
     serverVersion?: string;
+    publicIp?: string | null;
     error?: string;
   } | null>(null);
   const [pinging, setPinging] = useState(false);
@@ -178,16 +179,6 @@ export function SettingsPage() {
   const [exportingDiag, setExportingDiag] = useState(false);
   const [updatingApk, setUpdatingApk] = useState(false);
   const [confirmLogoutOthers, setConfirmLogoutOthers] = useState(false);
-
-  // Risk limits form
-  const [riskForm, setRiskForm] = useState({
-    max_single_order_usd: "",
-    max_symbol_notional_usd: "",
-    max_total_notional_usd: "",
-    max_daily_loss_usd: "",
-    max_hard_slippage_pct: "",
-    max_consecutive_failures: "",
-  });
 
   // Alert preferences form
   const [alertPrefsForm, setAlertPrefsForm] = useState<AlertPreferences>({
@@ -228,36 +219,6 @@ export function SettingsPage() {
     retry: false,
   });
 
-  const { data: riskData, refetch: refetchRisk } = useQuery({
-    queryKey: ["copytradeRisk"],
-    queryFn: api.getRiskStatus,
-    retry: false,
-  });
-
-  useEffect(() => {
-    if (!riskData) return;
-    setRiskForm({
-      max_single_order_usd:
-        riskData.max_single_order_usd !== undefined ? String(riskData.max_single_order_usd) : "",
-      max_symbol_notional_usd:
-        riskData.max_symbol_notional_usd !== undefined
-          ? String(riskData.max_symbol_notional_usd)
-          : "",
-      max_total_notional_usd:
-        riskData.max_total_notional_usd !== undefined
-          ? String(riskData.max_total_notional_usd)
-          : "",
-      max_daily_loss_usd:
-        riskData.max_daily_loss_usd !== undefined ? String(riskData.max_daily_loss_usd) : "",
-      max_hard_slippage_pct:
-        riskData.max_hard_slippage_pct !== undefined ? String(riskData.max_hard_slippage_pct) : "",
-      max_consecutive_failures:
-        riskData.max_consecutive_failures !== undefined
-          ? String(riskData.max_consecutive_failures)
-          : "",
-    });
-  }, [riskData]);
-
   const { data: runtimeSettings, refetch: refetchRuntimeSettings } = useQuery({
     queryKey: ["runtimeSettings"],
     queryFn: api.getRuntimeSettings,
@@ -284,17 +245,6 @@ export function SettingsPage() {
     queryKey: ["systemDiagnostics"],
     queryFn: api.getSystemDiagnostics,
     retry: false,
-  });
-
-  const updateRiskMutation = useMutation({
-    mutationFn: api.updateRiskLimits,
-    onSuccess: async () => {
-      emitIsland({ message: "风控阈值已保存并生效", tone: "success" });
-      await refetchRisk();
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `风控保存失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
   });
 
   const updateSettingsMutation = useMutation({
@@ -399,6 +349,7 @@ export function SettingsPage() {
       ok: res.ok,
       latencyMs: res.latencyMs,
       serverVersion: res.data?.server_version,
+      publicIp: res.publicIp ?? res.data?.public_ip ?? res.data?.data?.public_ip ?? null,
       error: res.error,
     });
   };
@@ -468,25 +419,6 @@ export function SettingsPage() {
       emitIsland({ message: "已处于电池优化白名单", tone: "success" });
     }
     void loadNativeState();
-  };
-
-  const handleSaveRiskLimits = (e: React.FormEvent) => {
-    e.preventDefault();
-    const num = (v: string) => {
-      const parsed = Number(v);
-      return v.trim() !== "" && Number.isFinite(parsed) ? parsed : undefined;
-    };
-    updateRiskMutation.mutate({
-      max_single_order_usd: num(riskForm.max_single_order_usd),
-      max_symbol_notional_usd: num(riskForm.max_symbol_notional_usd),
-      max_total_notional_usd: num(riskForm.max_total_notional_usd),
-      max_daily_loss_usd: num(riskForm.max_daily_loss_usd),
-      max_hard_slippage_pct: num(riskForm.max_hard_slippage_pct),
-      max_consecutive_failures:
-        num(riskForm.max_consecutive_failures) !== undefined
-          ? Math.round(num(riskForm.max_consecutive_failures)!)
-          : undefined,
-    });
   };
 
   const toggleMutedCategory = (cat: string) => {
@@ -658,25 +590,43 @@ export function SettingsPage() {
 
           {pingResult && (
             <div
-              className={`rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
+              className={`rounded-xl border px-3 py-2 text-xs space-y-1.5 ${
                 pingResult.ok
                   ? "bg-[#eafaf3] border-[#a3e9cb] text-[#008a52] dark:bg-[#00c076]/12 dark:border-[#00c076]/30 dark:text-[#00c076]"
                   : "bg-[#fef1f2] border-[#fed4d8] text-[#e11d48] dark:bg-[#f6465d]/12 dark:border-[#f6465d]/30 dark:text-[#f6465d]"
               }`}
             >
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                {pingResult.ok ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <XCircle className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span>
-                  {pingResult.ok
-                    ? `连通正常${pingResult.serverVersion ? ` · v${pingResult.serverVersion}` : ""}`
-                    : `连接失败: ${pingResult.error}`}
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  {pingResult.ok ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {pingResult.ok
+                      ? `连通正常${pingResult.serverVersion ? ` · v${pingResult.serverVersion}` : ""}`
+                      : `连接失败: ${pingResult.error}`}
+                  </span>
                 </span>
-              </span>
-              <span className="font-mono font-bold shrink-0">{pingResult.latencyMs} ms</span>
+                <span className="font-mono font-bold shrink-0">{pingResult.latencyMs} ms</span>
+              </div>
+              {pingResult.ok && (
+                <div className="pt-1.5 border-t border-[#a3e9cb]/70 dark:border-[#00c076]/25 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-mono truncate">
+                    公网 IP: <strong>{pingResult.publicIp || "暂未获取到"}</strong>
+                  </span>
+                  {pingResult.publicIp && (
+                    <CopyActionButton
+                      text={pingResult.publicIp}
+                      label="复制"
+                      successMessage="已复制服务器公网 IP"
+                      title="复制公网 IP"
+                      className="px-2 py-0.5 rounded-md border border-[#a3e9cb] dark:border-[#00c076]/35 bg-white/70 dark:bg-black/25 text-[10px] font-semibold shrink-0"
+                    />
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -841,108 +791,6 @@ export function SettingsPage() {
             <span>{testAppAlertMutation.isPending ? "发送中..." : "测试本机提醒"}</span>
           </button>
         </div>
-      </SettingsSection>
-
-      {/* 2.5 Risk Thresholds */}
-      <SettingsSection
-        icon={<Sliders className="w-4 h-4" />}
-        title="风控阈值参数"
-        open={Boolean(openSections.risk)}
-        onToggle={() => toggleSection("risk")}
-        badge={
-          <span className="text-[10px] font-mono text-gray-400">
-            连败 {riskData?.consecutive_failures ?? 0}/{riskData?.max_consecutive_failures ?? "-"}
-          </span>
-        }
-      >
-
-        <form onSubmit={handleSaveRiskLimits} className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">单笔上限 (U)</span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={riskForm.max_single_order_usd}
-                onChange={(e) => setRiskForm((p) => ({ ...p, max_single_order_usd: e.target.value }))}
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">单币上限 (U)</span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={riskForm.max_symbol_notional_usd}
-                onChange={(e) =>
-                  setRiskForm((p) => ({ ...p, max_symbol_notional_usd: e.target.value }))
-                }
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">总敞口上限 (U)</span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={riskForm.max_total_notional_usd}
-                onChange={(e) =>
-                  setRiskForm((p) => ({ ...p, max_total_notional_usd: e.target.value }))
-                }
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">日亏上限 (U)</span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={riskForm.max_daily_loss_usd}
-                onChange={(e) => setRiskForm((p) => ({ ...p, max_daily_loss_usd: e.target.value }))}
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">硬滑点 (%)</span>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={riskForm.max_hard_slippage_pct}
-                onChange={(e) =>
-                  setRiskForm((p) => ({ ...p, max_hard_slippage_pct: e.target.value }))
-                }
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">连续失败熔断</span>
-              <input
-                type="number"
-                step="1"
-                min="1"
-                value={riskForm.max_consecutive_failures}
-                onChange={(e) =>
-                  setRiskForm((p) => ({ ...p, max_consecutive_failures: e.target.value }))
-                }
-                className="w-full px-2.5 py-2 rounded-xl bg-surface-subtle border border-surface-border font-mono focus:outline-none focus:border-black dark:focus:border-white"
-              />
-            </label>
-          </div>
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              disabled={updateRiskMutation.isPending}
-              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold transition-colors disabled:opacity-50"
-            >
-              {updateRiskMutation.isPending ? "保存中..." : "保存风控参数"}
-            </button>
-          </div>
-        </form>
       </SettingsSection>
 
       {/* 2.6 Alert Rules & Quiet Hours */}
@@ -1367,29 +1215,53 @@ export function SettingsPage() {
         )}
       </SettingsSection>
 
-      {/* 5. Version Info */}
+      {/* 5. Version & Update Check */}
       <SettingsSection
         icon={<Info className="w-4 h-4" />}
-        title="版本"
+        title="版本与更新"
         open={Boolean(openSections.version)}
         onToggle={() => toggleSection("version")}
         badge={
-          <span className="text-[10px] font-mono text-gray-400">v{localVersion}</span>
+          forceUpdate ? (
+            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold">
+              需要更新
+            </span>
+          ) : hasUpdate ? (
+            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold">
+              v{latestAppVersion} 可更新
+            </span>
+          ) : (
+            <span className="text-[10px] font-mono text-gray-400">
+              v{localVersion} · 最新
+            </span>
+          )
         }
       >
         <div className="grid grid-cols-2 gap-2.5 text-xs">
-          <div>
-            <span className="text-[11px] text-gray-400 block">客户端版本</span>
-            <span className="font-mono font-semibold text-gray-900 dark:text-white">
-              v{appInfo?.versionName || "0.2.0"}
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block">客户端版本</span>
+            <span className="font-mono font-bold text-gray-900 dark:text-white">
+              v{localVersion}
               {appInfo?.versionCode ? ` (${appInfo.versionCode})` : ""}
             </span>
           </div>
-          <div>
-            <span className="text-[11px] text-gray-400 block">服务端版本</span>
-            <span className="font-mono font-semibold text-gray-900 dark:text-white">
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block">服务端版本</span>
+            <span className="font-mono font-bold text-gray-900 dark:text-white">
               {health?.server_version ? `v${health.server_version}` : "-"}
               {health?.api_version ? ` · API ${health.api_version}` : ""}
+            </span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block">最新版本</span>
+            <span className="font-mono font-bold text-gray-900 dark:text-white">
+              {latestAppVersion ? `v${latestAppVersion}` : "-"}
+            </span>
+          </div>
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
+            <span className="text-[10px] text-gray-400 block">最低要求</span>
+            <span className="font-mono font-bold text-gray-900 dark:text-white">
+              {minAppVersion ? `v${minAppVersion}` : "-"}
             </span>
           </div>
           <div>
@@ -1403,49 +1275,6 @@ export function SettingsPage() {
             <span className="font-mono text-gray-600 dark:text-gray-300 flex items-center gap-1">
               <Activity className="w-3 h-3 text-gray-400" />
               {lastSynced ? formatGMT8DateTime(lastSynced) : "暂无"}
-            </span>
-          </div>
-        </div>
-      </SettingsSection>
-
-      {/* 5.5 App Update Check */}
-      <SettingsSection
-        icon={<Download className="w-4 h-4" />}
-        title="应用更新检查"
-        open={Boolean(openSections.update)}
-        onToggle={() => toggleSection("update")}
-        badge={
-          forceUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold">
-              需要更新
-            </span>
-          ) : hasUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold">
-              发现新版本
-            </span>
-          ) : (
-            <span className="px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-bold">
-              已是最新
-            </span>
-          )
-        }
-      >
-
-        <div className="grid grid-cols-3 gap-2 text-xs font-mono">
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[10px] text-gray-400 block font-sans">当前版本</span>
-            <span className="font-bold text-gray-900 dark:text-white">v{localVersion}</span>
-          </div>
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[10px] text-gray-400 block font-sans">最新版本</span>
-            <span className="font-bold text-gray-900 dark:text-white">
-              {latestAppVersion ? `v${latestAppVersion}` : "-"}
-            </span>
-          </div>
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[10px] text-gray-400 block font-sans">最低要求</span>
-            <span className="font-bold text-gray-900 dark:text-white">
-              {minAppVersion ? `v${minAppVersion}` : "-"}
             </span>
           </div>
         </div>

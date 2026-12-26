@@ -258,7 +258,15 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 export const api = {
   checkHealth: () => request<HealthResponse>("/health"),
 
-  pingHealthUrl: async (baseUrl: string): Promise<{ ok: boolean; latencyMs: number; data?: HealthResponse; error?: string }> => {
+  pingHealthUrl: async (
+    baseUrl: string
+  ): Promise<{
+    ok: boolean;
+    latencyMs: number;
+    publicIp?: string | null;
+    data?: HealthResponse;
+    error?: string;
+  }> => {
     const cleaned = baseUrl.trim().replace(/\/+$/, "");
     const url = cleaned ? `${cleaned}/health` : "/health";
     const started = performance.now();
@@ -275,7 +283,27 @@ export const api = {
         return { ok: false, latencyMs, error: `HTTP ${res.status}` };
       }
       const data = (await res.json()) as HealthResponse;
-      return { ok: true, latencyMs, data };
+      let publicIp = data.public_ip || data.data?.public_ip || null;
+      if (!publicIp) {
+        const ipController = new AbortController();
+        const ipTimer = window.setTimeout(() => ipController.abort(), 4_000);
+        try {
+          const ipRes = await fetch(`${url}?refresh_ip=1`, {
+            method: "GET",
+            signal: ipController.signal,
+            headers: buildDeviceHeaders(),
+          });
+          if (ipRes.ok) {
+            const ipData = (await ipRes.json()) as HealthResponse;
+            publicIp = ipData.public_ip || ipData.data?.public_ip || null;
+          }
+        } catch {
+          // ignore secondary IP lookup errors so latency result stays clean
+        } finally {
+          window.clearTimeout(ipTimer);
+        }
+      }
+      return { ok: true, latencyMs, publicIp, data };
     } catch (err: any) {
       const latencyMs = Math.round(performance.now() - started);
       return {
@@ -354,6 +382,17 @@ export const api = {
     request<{ acked: boolean; id: number }>(`/api/v1/alerts/${id}/ack`, {
       method: "POST",
     }),
+
+  deleteAppAlert: (id: number) =>
+    request<{ deleted: boolean; id: number }>(`/api/v1/alerts/${id}`, {
+      method: "DELETE",
+    }),
+
+  clearAppAlerts: (readOnly = false) =>
+    request<{ deleted_count: number }>(
+      `/api/v1/alerts${readOnly ? "?read_only=true" : ""}`,
+      { method: "DELETE" }
+    ),
 
   getTraders: (params?: { is_active?: boolean; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();

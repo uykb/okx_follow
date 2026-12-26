@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures::{stream, Stream};
@@ -270,6 +270,36 @@ async fn ack_alert(
     }))))
 }
 
+async fn delete_alert(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let deleted = state.notifier.delete_app_alert(id).await?;
+    if !deleted {
+        return Err(AppError::not_found("提醒不存在"));
+    }
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "deleted": true,
+        "id": id,
+    }))))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClearAlertsQuery {
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+async fn clear_alerts(
+    State(state): State<AppState>,
+    Query(q): Query<ClearAlertsQuery>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let deleted_count = state.notifier.clear_app_alerts(q.read_only).await?;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "deleted_count": deleted_count,
+    }))))
+}
+
 async fn test_app_alert(
     State(state): State<AppState>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
@@ -284,9 +314,10 @@ async fn test_app_alert(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/notifications", get(list_notifications))
-        .route("/alerts", get(list_alerts))
+        .route("/alerts", get(list_alerts).delete(clear_alerts))
         .route("/alerts/stream", get(stream_alerts))
         .route("/alerts/read", post(mark_alerts_read))
+        .route("/alerts/:id", delete(delete_alert))
         .route("/alerts/:id/ack", post(ack_alert))
         .route("/alerts/test", post(test_app_alert))
 }

@@ -712,6 +712,33 @@ impl AppNotifier {
         Ok(res.rows_affected() > 0)
     }
 
+    pub async fn delete_app_alert(&self, id: i64) -> Result<bool, AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(false);
+        };
+        let res = sqlx::query("DELETE FROM app_notifications WHERE id = ?1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn clear_app_alerts(&self, read_only: bool) -> Result<u64, AppError> {
+        let Some(ref pool) = self.pool else {
+            return Ok(0);
+        };
+        let res = if read_only {
+            sqlx::query("DELETE FROM app_notifications WHERE read_at IS NOT NULL")
+                .execute(pool)
+                .await?
+        } else {
+            sqlx::query("DELETE FROM app_notifications")
+                .execute(pool)
+                .await?
+        };
+        Ok(res.rows_affected())
+    }
+
     pub async fn send_app_test_alert(&self) -> AppNotification {
         let body = format!(
             "本机提醒通道已就绪，可实时接收交易与风控通知。\n时间: {} (GMT+8)",

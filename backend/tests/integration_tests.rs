@@ -3813,6 +3813,10 @@ async fn test_p0_health_capabilities_and_cors_headers() {
     settings.r2_endpoint.clear();
     let pool = create_pool(&db_path).await.unwrap();
     let state = AppState::build(pool, settings);
+    {
+        let mut ip_cache = state.public_ip_cache.write().await;
+        *ip_cache = (Utc::now().timestamp(), Some("203.0.113.42".to_string()));
+    }
     let app = build_router(state);
 
     let health_resp = app
@@ -3829,7 +3833,9 @@ async fn test_p0_health_capabilities_and_cors_headers() {
     let body = health_resp.into_body().collect().await.unwrap().to_bytes();
     let json_val: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json_val["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json_val["public_ip"], "203.0.113.42");
     assert_eq!(json_val["data"]["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json_val["data"]["public_ip"], "203.0.113.42");
     assert_eq!(json_val["data"]["capabilities"]["r2_enabled"], false);
     assert_eq!(json_val["data"]["capabilities"]["copytrade_enabled"], true);
 
@@ -4064,6 +4070,107 @@ async fn test_p0_alerts_route_unread_read_ack_and_sse_last_event_id() {
         a_sig.id
     );
     assert!(text.contains("\"/alerts\""));
+}
+
+#[tokio::test]
+async fn test_delete_and_clear_app_alerts() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "test-admin-password".to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    let state = AppState::build(pool, settings);
+
+    let a1 = state.notifier.publish_app_alert("system", "info", "T1", "B1").await;
+    let a2 = state.notifier.publish_app_alert("martin", "warning", "T2", "B2").await;
+    let _a3 = state.notifier.publish_app_alert("risk", "critical", "T3", "B3").await;
+    state.notifier.mark_app_alerts_read(Some(a2.id)).await.unwrap();
+
+    let app = build_router(state);
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let login_json: Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+
+    // Delete single alert
+    let del_one = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/alerts/{}", a1.id))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_one.status(), StatusCode::OK);
+
+    // Deleting missing alert returns 404
+    let del_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/alerts/999999")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+    // Clear read-only deletes a2, preserves unread a3
+    let clear_read = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/alerts?read_only=true")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_read.status(), StatusCode::OK);
+    let cr_json: Value =
+        serde_json::from_slice(&clear_read.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(cr_json["data"]["deleted_count"], 1);
+
+    // Clear all removes remaining a3
+    let clear_all = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_all.status(), StatusCode::OK);
+    let ca_json: Value =
+        serde_json::from_slice(&clear_all.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ca_json["data"]["deleted_count"], 1);
 }
 
 #[tokio::test]

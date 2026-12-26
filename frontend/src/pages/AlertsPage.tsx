@@ -10,11 +10,13 @@ import {
   Info,
   RefreshCw,
   ShieldAlert,
+  Trash2,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
+import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 
 type CategoryKey = "all" | "martin" | "risk" | "copytrade" | "signal" | "system";
@@ -81,6 +83,7 @@ export function AlertsPage() {
   const queryClient = useQueryClient();
   const appActive = useAppActive();
   const [category, setCategory] = useState<CategoryKey>("all");
+  const [clearSheetOpen, setClearSheetOpen] = useState(false);
 
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["appAlerts"],
@@ -114,8 +117,47 @@ export function AlertsPage() {
     },
   });
 
+  const deleteMutation = useMutation({
+    mutationFn: (id: number) => api.deleteAppAlert(id),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["appAlerts"] }),
+        queryClient.invalidateQueries({ queryKey: ["appSnapshot"] }),
+      ]);
+      emitIsland({ message: "已删除该条提醒", tone: "success", durationMs: 1600 });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `删除失败: ${err.message}`, tone: "error" });
+    },
+  });
+
+  const clearMutation = useMutation({
+    mutationFn: (readOnly: boolean) => api.clearAppAlerts(readOnly),
+    onSuccess: async (res, readOnly) => {
+      setClearSheetOpen(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["appAlerts"] }),
+        queryClient.invalidateQueries({ queryKey: ["appSnapshot"] }),
+      ]);
+      emitIsland({
+        message:
+          res.deleted_count > 0
+            ? `已清理 ${res.deleted_count} 条${readOnly ? "已读" : ""}提醒`
+            : readOnly
+            ? "当前没有已读提醒可清理"
+            : "当前没有提醒可清空",
+        tone: "success",
+        durationMs: 2000,
+      });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `清理失败: ${err.message}`, tone: "error" });
+    },
+  });
+
   const allItems = data?.items || [];
   const unreadCount = data?.unread_count ?? allItems.filter((item) => !item.read_at).length;
+  const readCount = allItems.filter((item) => Boolean(item.read_at)).length;
 
   const filteredItems = useMemo(() => {
     if (category === "all") return allItems;
@@ -152,13 +194,10 @@ export function AlertsPage() {
                 </span>
               )}
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">
-              马丁、风控、跟单、信号与系统统一收件箱
-            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             disabled={isFetching}
@@ -168,6 +207,15 @@ export function AlertsPage() {
             title="刷新提醒"
           >
             <RefreshCw className={`w-4 h-4 ${isFetching ? "animate-spin" : ""}`} />
+          </button>
+          <button
+            type="button"
+            disabled={clearMutation.isPending || allItems.length === 0}
+            onClick={() => setClearSheetOpen(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-red-50 hover:border-red-200 hover:text-[#e11d48] dark:hover:bg-[#f6465d]/15 dark:hover:border-[#f6465d]/30 dark:hover:text-[#f6465d] text-gray-700 dark:text-gray-200 text-xs font-semibold transition-colors disabled:opacity-40"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>清理</span>
           </button>
           <button
             type="button"
@@ -283,9 +331,24 @@ export function AlertsPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1 text-[11px] font-mono text-gray-400 shrink-0">
-                    <Clock className="w-3 h-3" />
-                    <span>{formatGMT8DateTime(item.created_at)}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1 text-[11px] font-mono text-gray-400">
+                      <Clock className="w-3 h-3" />
+                      <span>{formatGMT8DateTime(item.created_at)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deleteMutation.isPending}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        deleteMutation.mutate(item.id);
+                      }}
+                      className="p-1 rounded-lg text-gray-400 hover:text-[#e11d48] dark:hover:text-[#f6465d] hover:bg-red-50 dark:hover:bg-[#f6465d]/12 transition-colors disabled:opacity-40"
+                      aria-label="删除该条提醒"
+                      title="删除"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
 
@@ -334,6 +397,44 @@ export function AlertsPage() {
           })
         )}
       </div>
+
+      <BottomSheet
+        open={clearSheetOpen}
+        onClose={() => setClearSheetOpen(false)}
+        title="清理提醒消息"
+        subtitle={`当前共 ${allItems.length} 条（已读 ${readCount} 条 · 未读 ${unreadCount} 条）`}
+        disabled={clearMutation.isPending}
+        maxWidthClass="sm:max-w-sm"
+      >
+        <div className="space-y-2.5 pt-1">
+          <button
+            type="button"
+            disabled={clearMutation.isPending || readCount === 0}
+            onClick={() => clearMutation.mutate(true)}
+            className="w-full py-2.5 px-4 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-900 dark:text-white text-xs font-bold flex items-center justify-between transition-colors disabled:opacity-40"
+          >
+            <span>清理已读提醒</span>
+            <span className="font-mono text-gray-500 dark:text-gray-400">{readCount} 条</span>
+          </button>
+          <button
+            type="button"
+            disabled={clearMutation.isPending || allItems.length === 0}
+            onClick={() => clearMutation.mutate(false)}
+            className="w-full py-2.5 px-4 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white text-xs font-bold flex items-center justify-between transition-colors disabled:opacity-40"
+          >
+            <span>清空全部提醒</span>
+            <span className="font-mono text-white/85">{allItems.length} 条</span>
+          </button>
+          <button
+            type="button"
+            disabled={clearMutation.isPending}
+            onClick={() => setClearSheetOpen(false)}
+            className="w-full py-2.5 rounded-xl bg-surface-hover text-gray-600 dark:text-gray-300 text-xs font-semibold transition-colors disabled:opacity-40"
+          >
+            取消
+          </button>
+        </div>
+      </BottomSheet>
     </div>
   );
 }

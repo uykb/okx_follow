@@ -60,6 +60,7 @@ pub struct AppState {
     pub login_limiter: Arc<LoginRateLimiter>,
     pub live_binance_cache: Arc<tokio::sync::RwLock<(i64, LiveBinanceSnapshot)>>,
     pub live_binance_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub public_ip_cache: Arc<tokio::sync::RwLock<(i64, Option<String>)>>,
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
 }
@@ -142,6 +143,7 @@ impl AppState {
                 LiveBinanceSnapshot::default(),
             ))),
             live_binance_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            public_ip_cache: Arc::new(tokio::sync::RwLock::new((0, None))),
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
         }

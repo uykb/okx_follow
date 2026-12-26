@@ -186,6 +186,13 @@ async fn main() {
 
     let app = build_router(state.clone());
 
+    {
+        let ip_state = state.clone();
+        tokio::spawn(async move {
+            let _ = okx_sentinel_backend::api::resolve_server_public_ip(&ip_state, true).await;
+        });
+    }
+
     let addr: SocketAddr = format!("{}:{}", settings.server_host, settings.server_port)
         .parse()
         .expect("Invalid SERVER_HOST / SERVER_PORT");

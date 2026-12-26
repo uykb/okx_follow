@@ -437,12 +437,14 @@ export interface HealthResponse {
   status: string;
   api_version?: string;
   server_version?: string;
+  public_ip?: string | null;
   min_app_version?: string;
   latest_app_version?: string;
   release_url?: string;
   data?: {
     capabilities?: HealthCapabilities;
     r2_backup?: R2BackupStatus;
+    public_ip?: string | null;
     min_app_version?: string;
     latest_app_version?: string;
     release_url?: string;

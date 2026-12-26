@@ -6,13 +6,17 @@ pub mod positions;
 pub mod system;
 pub mod traders;
 
+use std::{net::IpAddr, time::Duration};
+
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderName, HeaderValue, Method},
     middleware,
     routing::get,
     Json, Router,
 };
+use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::{
     compression::{
@@ -35,10 +39,69 @@ async fn root_status(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn health_check(State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    #[serde(default)]
+    refresh_ip: bool,
+}
+
+pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> Option<String> {
+    let now_ts = Utc::now().timestamp();
+    {
+        let guard = state.public_ip_cache.read().await;
+        if let Some(ref ip) = guard.1 {
+            let age = now_ts - guard.0;
+            if (!force_refresh && age < 300) || (force_refresh && age < 15) {
+                return Some(ip.clone());
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(2500))
+        .build()
+        .ok()?;
+
+    let mut resolved: Option<String> = None;
+    for endpoint in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
+        if let Ok(resp) = client.get(endpoint).send().await {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    let trimmed = text.trim();
+                    if trimmed.parse::<IpAddr>().is_ok() {
+                        resolved = Some(trimmed.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref ip) = resolved {
+        let mut guard = state.public_ip_cache.write().await;
+        *guard = (now_ts, Some(ip.clone()));
+    } else {
+        let guard = state.public_ip_cache.read().await;
+        if guard.1.is_some() {
+            return guard.1.clone();
+        }
+    }
+
+    resolved
+}
+
+async fn health_check(
+    State(state): State<AppState>,
+    Query(q): Query<HealthQuery>,
+) -> Json<Value> {
     let r2_status = state.r2_backup.status().await;
     let release = system::load_effective_app_release(&state.pool, &state.settings).await;
     let server_version = env!("CARGO_PKG_VERSION");
+    let public_ip = if q.refresh_ip {
+        resolve_server_public_ip(&state, true).await
+    } else {
+        state.public_ip_cache.read().await.1.clone()
+    };
     let capabilities = json!({
         "r2_enabled": state.settings.r2_enabled(),
         "copytrade_enabled": state.settings.binance_copy_trade_enabled,
@@ -48,6 +111,7 @@ async fn health_check(State(state): State<AppState>) -> Json<Value> {
         "msg": "success",
         "status": "ok",
         "server_version": server_version,
+        "public_ip": public_ip,
         "min_app_version": release.min_app_version,
         "latest_app_version": release.latest_app_version,
         "release_url": release.release_url,
@@ -57,6 +121,7 @@ async fn health_check(State(state): State<AppState>) -> Json<Value> {
             "env": state.settings.app_env,
             "api_version": "1",
             "server_version": server_version,
+            "public_ip": public_ip,
             "min_app_version": release.min_app_version,
             "latest_app_version": release.latest_app_version,
             "release_url": release.release_url,
