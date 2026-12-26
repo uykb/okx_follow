@@ -10,9 +10,12 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
@@ -77,6 +80,8 @@ public class AlertForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        NativeLogBuffer.init(getApplicationContext());
+        NativeLogBuffer.log(TAG, "onCreate");
         createNotificationChannels();
         registerNetworkMonitor();
     }
@@ -84,6 +89,7 @@ public class AlertForegroundService extends Service {
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            NativeLogBuffer.log(TAG, "onStartCommand: ACTION_STOP");
             stopWorkerAndSelf();
             return START_NOT_STICKY;
         }
@@ -95,12 +101,19 @@ public class AlertForegroundService extends Service {
         String token = SecureTokenStore.getToken(this);
 
         if (!enabled || apiBase.isEmpty() || token == null || token.isEmpty()) {
+            NativeLogBuffer.log(
+                    TAG,
+                    "onStartCommand: stopped (enabled=" + enabled
+                            + ", hasApiBase=" + !apiBase.isEmpty()
+                            + ", hasToken=" + (token != null && !token.isEmpty()) + ")"
+            );
             stopWorkerAndSelf();
             return START_NOT_STICKY;
         }
 
         sRunning = true;
         stopRequested = false;
+        NativeLogBuffer.log(TAG, "onStartCommand: started (startId=" + startId + ")");
         ensureWorkerStarted();
         return START_STICKY;
     }
@@ -108,6 +121,7 @@ public class AlertForegroundService extends Service {
     @Override
     public void onTimeout(int startId, int fgsType) {
         Log.w(TAG, "Foreground service timeout reached (startId=" + startId + ", fgsType=" + fgsType + ")");
+        NativeLogBuffer.log(TAG, "onTimeout: startId=" + startId + ", fgsType=" + fgsType);
         sLastError = "Android 后台服务达到系统时长上限，已安全停止";
         stopWorkerAndSelf();
     }
@@ -121,6 +135,7 @@ public class AlertForegroundService extends Service {
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(@NonNull Network network) {
+                NativeLogBuffer.log(TAG, "network: available");
                 synchronized (networkWaitLock) {
                     networkAvailable = true;
                     networkWaitLock.notifyAll();
@@ -130,6 +145,7 @@ public class AlertForegroundService extends Service {
             @Override
             public void onLost(@NonNull Network network) {
                 boolean connected = isNetworkConnected();
+                NativeLogBuffer.log(TAG, "network: lost (connected=" + connected + ")");
                 synchronized (networkWaitLock) {
                     networkAvailable = connected;
                 }
@@ -143,6 +159,7 @@ public class AlertForegroundService extends Service {
             networkCallbackRegistered = true;
         } catch (Exception ex) {
             Log.w(TAG, "Failed to register network callback: " + ex.getMessage());
+            NativeLogBuffer.log(TAG, "network: registerCallback failed: " + ex.getMessage());
             networkCallbackRegistered = false;
         }
     }
@@ -184,6 +201,7 @@ public class AlertForegroundService extends Service {
     }
 
     private void stopWorkerAndSelf() {
+        NativeLogBuffer.log(TAG, "stopWorkerAndSelf");
         stopRequested = true;
         sRunning = false;
         synchronized (networkWaitLock) {
@@ -212,6 +230,7 @@ public class AlertForegroundService extends Service {
         int attempt = 0;
         while (!stopRequested) {
             if (!networkAvailable && !isNetworkConnected()) {
+                NativeLogBuffer.log(TAG, "sse: waiting for network");
                 synchronized (networkWaitLock) {
                     while (!stopRequested && !networkAvailable) {
                         sLastError = "等待网络连接恢复";
@@ -230,6 +249,7 @@ public class AlertForegroundService extends Service {
                 if (stopRequested) {
                     break;
                 }
+                NativeLogBuffer.log(TAG, "sse: network restored");
                 attempt = 0;
             }
 
@@ -239,12 +259,14 @@ public class AlertForegroundService extends Service {
             long lastId = SecureTokenStore.getLastAlertId(this);
 
             if (!enabled || apiBase.isEmpty() || token == null || token.isEmpty()) {
+                NativeLogBuffer.log(TAG, "sse: exiting loop due to missing credentials or disabled");
                 break;
             }
 
             HttpURLConnection conn = null;
             try {
                 String streamUrl = apiBase + "/api/v1/alerts/stream?since_id=" + lastId + "&limit=20";
+                NativeLogBuffer.log(TAG, "sse: connecting (since_id=" + lastId + ", attempt=" + attempt + ")");
                 conn = (HttpURLConnection) new URL(streamUrl).openConnection();
                 activeConnection = conn;
                 conn.setRequestMethod("GET");
@@ -263,17 +285,20 @@ public class AlertForegroundService extends Service {
                 sLastHttpCode = code;
                 if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
                     Log.w(TAG, "Alert SSE returned 401; clearing token and stopping service until next login");
+                    NativeLogBuffer.log(TAG, "sse: HTTP 401 Unauthorized, clearing token");
                     sLastError = "HTTP 401 Unauthorized";
                     SecureTokenStore.clearToken(this);
                     break;
                 }
                 if (code != HttpURLConnection.HTTP_OK) {
                     sLastError = "HTTP " + code;
+                    NativeLogBuffer.log(TAG, "sse: unexpected HTTP " + code);
                     throw new IllegalStateException("Unexpected HTTP status: " + code);
                 }
 
                 sLastError = "";
                 attempt = 0;
+                NativeLogBuffer.log(TAG, "sse: connected (HTTP 200)");
                 try (BufferedReader reader = new BufferedReader(
                         new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
                 )) {
@@ -305,12 +330,16 @@ public class AlertForegroundService extends Service {
                             dataBuf.append(chunk);
                         }
                     }
+                    if (!stopRequested) {
+                        NativeLogBuffer.log(TAG, "sse: disconnected (EOF)");
+                    }
                 }
             } catch (Exception ex) {
                 if (!stopRequested) {
                     String msg = ex.getMessage();
                     sLastError = (msg != null && !msg.isEmpty()) ? msg : ex.getClass().getSimpleName();
                     Log.w(TAG, "Alert SSE disconnected: " + sLastError);
+                    NativeLogBuffer.log(TAG, "sse: disconnected: " + sLastError);
                 }
             } finally {
                 if (activeConnection == conn) {
@@ -510,6 +539,12 @@ public class AlertForegroundService extends Service {
                 NotificationManager.IMPORTANCE_HIGH
         );
         criticalChannel.setDescription("熔断、轮询异常、下单失败等高优先级告警");
+        AudioAttributes alarmAudioAttributes = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+        Uri alarmSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        criticalChannel.setSound(alarmSound, alarmAudioAttributes);
         criticalChannel.enableVibration(true);
         criticalChannel.setVibrationPattern(new long[]{0L, 350L, 150L, 350L, 150L, 500L});
         criticalChannel.enableLights(true);
@@ -519,6 +554,7 @@ public class AlertForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        NativeLogBuffer.log(TAG, "onDestroy");
         stopRequested = true;
         sRunning = false;
         unregisterNetworkMonitor();

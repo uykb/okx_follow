@@ -21,6 +21,7 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        NativeLogBuffer.installCrashHandler(getApplicationContext());
         registerPlugin(AlertBridgePlugin.class);
         super.onCreate(savedInstanceState);
 
