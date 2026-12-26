@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="martin"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_martin_short"
+        android:shortcutLongLabel="@string/shortcut_martin_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uykb.okxsentinel"
+            android:targetClass="com.uykb.okxsentinel.MainActivity"
+            android:data="com.uykb.okxsentinel://martin" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="copytrade"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_copytrade_short"
+        android:shortcutLongLabel="@string/shortcut_copytrade_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uykb.okxsentinel"
+            android:targetClass="com.uykb.okxsentinel.MainActivity"
+            android:data="com.uykb.okxsentinel://copytrade" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="alerts"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_alerts_short"
+        android:shortcutLongLabel="@string/shortcut_alerts_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uykb.okxsentinel"
+            android:targetClass="com.uykb.okxsentinel.MainActivity"
+            android:data="com.uykb.okxsentinel://alerts" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="settings"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_settings_short"
+        android:shortcutLongLabel="@string/shortcut_settings_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.uykb.okxsentinel"
+            android:targetClass="com.uykb.okxsentinel.MainActivity"
+            android:data="com.uykb.okxsentinel://settings" />
+    </shortcut>
+</shortcuts>

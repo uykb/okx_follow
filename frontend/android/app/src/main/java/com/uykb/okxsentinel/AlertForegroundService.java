@@ -399,22 +399,26 @@ public class AlertForegroundService extends Service {
         }
     }
 
-    private String resolveAlertRoute(JSONObject obj) {
-        String explicitRoute = obj.optString("route", "").trim();
+    static String resolveAlertRoute(String route, String category) {
+        String explicitRoute = route != null ? route.trim() : "";
         if (explicitRoute.startsWith("/") && !explicitRoute.startsWith("//")) {
             return explicitRoute;
         }
-        String category = obj.optString("category", "").trim().toLowerCase(Locale.ROOT);
-        if ("martin".equals(category)) {
+        String normalizedCategory = category != null ? category.trim().toLowerCase(Locale.ROOT) : "";
+        if ("martin".equals(normalizedCategory)) {
             return "/martin";
         }
-        if ("copytrade".equals(category) || "risk".equals(category)) {
+        if ("copytrade".equals(normalizedCategory) || "risk".equals(normalizedCategory)) {
             return "/copytrade";
         }
-        if ("signal".equals(category)) {
+        if ("signal".equals(normalizedCategory)) {
             return "/positions";
         }
         return "/alerts";
+    }
+
+    private String resolveAlertRoute(JSONObject obj) {
+        return resolveAlertRoute(obj.optString("route", ""), obj.optString("category", ""));
     }
 
     private void postAlertNotification(long id, String severity, String title, String body, String route) {
@@ -443,7 +447,7 @@ public class AlertForegroundService extends Service {
         );
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
-                .setSmallIcon(android.R.drawable.ic_popup_reminder)
+                .setSmallIcon(R.drawable.ic_stat_sentinel)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
@@ -481,7 +485,7 @@ public class AlertForegroundService extends Service {
         );
 
         return new NotificationCompat.Builder(this, CHANNEL_SERVICE)
-                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                .setSmallIcon(R.drawable.ic_stat_sentinel_sync)
                 .setContentTitle("OKX Sentinel")
                 .setContentText(text)
                 .setOngoing(true)

@@ -4,4 +4,12 @@
     <string name="title_activity_main">OKX Sentinel</string>
     <string name="package_name">com.uykb.okxsentinel</string>
     <string name="custom_url_scheme">com.uykb.okxsentinel</string>
+    <string name="shortcut_martin_short">马丁策略</string>
+    <string name="shortcut_martin_long">打开马丁策略</string>
+    <string name="shortcut_copytrade_short">自动跟单</string>
+    <string name="shortcut_copytrade_long">打开自动跟单</string>
+    <string name="shortcut_alerts_short">提醒中心</string>
+    <string name="shortcut_alerts_long">打开提醒中心</string>
+    <string name="shortcut_settings_short">应用设置</string>
+    <string name="shortcut_settings_long">打开应用设置</string>
 </resources>

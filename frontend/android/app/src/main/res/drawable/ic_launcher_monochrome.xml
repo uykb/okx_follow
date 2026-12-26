@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Adaptive monochrome shield within 66dp center safe zone (radius <= 33dp from 54,54) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M54,26L33,35v17c0,14.2 9,23.6 21,28c12,-4.4 21,-13.8 21,-28V35L54,26z"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.2" />
+    <!-- Pulse waveform -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M40,54h6l4,-10.5l6,19.5l4,-9h8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.0" />
+</vector>
