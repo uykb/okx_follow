@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Grid3x3,
   Layers,
-  RefreshCw,
   TrendingUp,
 } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -447,14 +446,6 @@ export function DashboardPage() {
             )}
           </div>
         </div>
-      </div>
-
-      <div className="bg-surface rounded-2xl border border-surface-border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
-        <div className="flex items-center gap-2">
-          <RefreshCw className="w-3.5 h-3.5 text-[#00c076] shrink-0" />
-          <span>OKX 频控防护: 4rq/2s 滑动窗口 · SQLite WAL 模式</span>
-        </div>
-        <span className="font-mono">GMT+8 (Asia/Shanghai)</span>
       </div>
     </div>
   );

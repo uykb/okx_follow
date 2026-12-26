@@ -16,8 +16,6 @@ import {
 } from "klinecharts";
 import { api, openAuthorizedSseStream } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
-import { registerBackHandler } from "@/lib/backStack";
-import { setScreenOrientation } from "@/lib/native";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
@@ -27,19 +25,12 @@ import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import {
   AlertTriangle,
   CandlestickChart,
-  Crosshair,
   Grid3x3,
-  Lock,
-  Maximize2,
-  Minimize2,
   PauseCircle,
   PlayCircle,
   PowerOff,
   RefreshCw,
   ShieldCheck,
-  Unlock,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 
 type MartinConfirmAction = "pause" | "resume" | "emergency_close";
@@ -302,11 +293,7 @@ export function MartinPage() {
     timestamp?: number;
     isCrosshair?: boolean;
   } | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [streamLive, setStreamLive] = useState(false);
-  const [showMa, setShowMa] = useState(false);
-  const [showVol, setShowVol] = useState(true);
-  const [chartGestureLock, setChartGestureLock] = useState(false);
   const latestBarRef = useRef<{
     open: number;
     high: number;
@@ -444,62 +431,10 @@ export function MartinPage() {
     };
   }, []);
 
-  // Sync MA / VOL indicators dynamically on mobile toggles
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    if (showMa) {
-      chart.createIndicator("MA", true, { id: "candle_pane" });
-    } else {
-      chart.removeIndicator("candle_pane", "MA");
-    }
-  }, [showMa]);
-
-  useEffect(() => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    if (showVol) {
-      chart.createIndicator("VOL", false, { id: "vol_pane", height: 48 });
-    } else {
-      chart.removeIndicator("vol_pane", "VOL");
-    }
-  }, [showVol]);
-
   // Theme sync without recreating chart or losing scroll/zoom
   useEffect(() => {
     chartRef.current?.setStyles(buildChartStyles(theme));
   }, [theme]);
-
-  // Fullscreen landscape orientation + Android back handler
-  useEffect(() => {
-    if (!isFullscreen) return;
-    void setScreenOrientation("landscape");
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-
-    const unregisterBack = registerBackHandler(() => {
-      setIsFullscreen(false);
-      return true;
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setIsFullscreen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-
-    const resizeTimer = window.setTimeout(() => chartRef.current?.resize(), 180);
-
-    return () => {
-      window.clearTimeout(resizeTimer);
-      window.removeEventListener("keydown", onKeyDown);
-      unregisterBack();
-      document.body.style.overflow = prevOverflow;
-      void setScreenOrientation("unspecified");
-      window.setTimeout(() => chartRef.current?.resize(), 180);
-    };
-  }, [isFullscreen]);
 
   // Load 200 historical bars when interval changes or user manually refreshes
   useEffect(() => {
@@ -1009,14 +944,10 @@ export function MartinPage() {
       {/* Candlestick Chart */}
       <div
         data-no-ptr="true"
-        className={
-          isFullscreen
-            ? "fixed inset-0 z-[70] bg-surface flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
-            : "bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden"
-        }
+        className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden"
       >
         <div className="border-b border-surface-border bg-surface-subtle shrink-0">
-          {/* Row 1: Price + mobile chart controls */}
+          {/* Row 1: Price + refresh */}
           <div className="px-3 sm:px-4 pt-2.5 pb-1.5 flex items-center justify-between gap-2 flex-nowrap">
             <div className="flex items-center gap-1.5 min-w-0 shrink-0">
               <CandlestickChart
@@ -1054,93 +985,23 @@ export function MartinPage() {
               )}
             </div>
 
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowMa((v) => !v)}
-                className={`px-1.5 py-1 rounded-md text-[10px] font-mono font-bold border transition-colors ${
-                  showMa
-                    ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                    : "bg-surface text-gray-500 dark:text-gray-400 border-surface-border"
-                }`}
-              >
-                MA
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowVol((v) => !v)}
-                className={`px-1.5 py-1 rounded-md text-[10px] font-mono font-bold border transition-colors ${
-                  showVol
-                    ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                    : "bg-surface text-gray-500 dark:text-gray-400 border-surface-border"
-                }`}
-              >
-                VOL
-              </button>
-              <button
-                type="button"
-                onClick={() => chartRef.current?.zoomAtCoordinate(-0.25, undefined, 160)}
-                aria-label="缩小 K 线"
-                title="缩小"
-                className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-surface-border bg-surface text-gray-600 dark:text-gray-300 active:bg-surface-hover"
-              >
-                <ZoomOut className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => chartRef.current?.zoomAtCoordinate(0.25, undefined, 160)}
-                aria-label="放大 K 线"
-                title="放大"
-                className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-surface-border bg-surface text-gray-600 dark:text-gray-300 active:bg-surface-hover"
-              >
-                <ZoomIn className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => chartRef.current?.scrollToRealTime(200)}
-                aria-label="回到最新"
-                title="回到最新"
-                className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-surface-border bg-surface text-gray-600 dark:text-gray-300 active:bg-surface-hover"
-              >
-                <Crosshair className="w-3.5 h-3.5" />
-              </button>
-              {!isFullscreen && (
-                <button
-                  type="button"
-                  onClick={() => setChartGestureLock((v) => !v)}
-                  aria-label={chartGestureLock ? "解锁页面滚动" : "锁定自由看图"}
-                  title={chartGestureLock ? "已锁定自由缩放（点此恢复上下滑页）" : "点此锁定自由缩放/十字查价"}
-                  className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition-colors ${
-                    chartGestureLock
-                      ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:border-amber-500/40"
-                      : "bg-surface text-gray-500 dark:text-gray-400 border-surface-border"
-                  }`}
-                >
-                  {chartGestureLock ? (
-                    <Lock className="w-3.5 h-3.5" />
-                  ) : (
-                    <Unlock className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setIsFullscreen((v) => !v)}
-                title={isFullscreen ? "退出横屏全屏" : "横屏全屏 K 线"}
-                aria-label={isFullscreen ? "退出横屏全屏" : "横屏全屏 K 线"}
-                className="inline-flex items-center justify-center w-7 h-7 rounded-md border border-surface-border bg-surface text-gray-700 dark:text-gray-200 active:bg-surface-hover"
-              >
-                {isFullscreen ? (
-                  <Minimize2 className="w-3.5 h-3.5" />
-                ) : (
-                  <Maximize2 className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                await refetchKlines();
+                emitIsland({ message: `已刷新 ${interval} K 线`, tone: "info", durationMs: 1500 });
+              }}
+              disabled={fetchingKlines}
+              title="刷新 K 线"
+              aria-label="刷新 K 线"
+              className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
+            </button>
           </div>
 
-          {/* Row 2: Interval selector + refresh */}
-          <div className="px-3 sm:px-4 pb-2 flex items-center justify-between gap-2">
+          {/* Row 2: Interval selector */}
+          <div className="px-3 sm:px-4 pb-2 flex items-center">
             <div
               ref={intervalSpring.containerRef}
               className="relative inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-surface border border-surface-border overflow-x-auto"
@@ -1168,19 +1029,6 @@ export function MartinPage() {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                await refetchKlines();
-                emitIsland({ message: `已刷新 ${interval} K 线`, tone: "info", durationMs: 1500 });
-              }}
-              disabled={fetchingKlines}
-              title="刷新 K 线"
-              aria-label="刷新 K 线"
-              className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
-            </button>
           </div>
         </div>
         {ohlcBar && (
@@ -1237,10 +1085,8 @@ export function MartinPage() {
         )}
         <div
           data-no-ptr="true"
-          className={`relative w-full overscroll-contain ${
-            isFullscreen ? "flex-1 min-h-0" : "h-[310px] sm:h-[380px]"
-          }`}
-          style={{ touchAction: isFullscreen || chartGestureLock ? "none" : "pan-y" }}
+          className="relative w-full overscroll-contain h-[310px] sm:h-[380px]"
+          style={{ touchAction: "pan-y" }}
         >
           <div ref={chartContainerRef} className="w-full h-full" />
           {fetchingKlines && (!klines || klines.length === 0) && (
