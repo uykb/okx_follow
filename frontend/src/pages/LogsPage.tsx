@@ -1,19 +1,19 @@
 import { useMemo, useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   Bell,
+  ChevronRight,
   Clock,
   Flag,
   RefreshCw,
-  Send,
   Zap,
 } from "lucide-react";
 import { formatGMT8DateTime } from "@/lib/date";
-import { emitIsland } from "@/components/motion/DynamicIsland";
 import { GlassPopover } from "@/components/motion/GlassPopover";
 
 function renderEventBadge(eventType: string, posSide: string) {
@@ -81,26 +81,6 @@ export function LogsPage() {
     refetchInterval: 3000,
   });
 
-  const testMutation = useMutation({
-    mutationFn: api.testTelegram,
-    onSuccess: (res) => {
-      emitIsland({ message: res.message || "测试消息已发送", tone: "success", durationMs: 2600 });
-    },
-    onError: (err: any) => {
-      emitIsland({ message: `测试失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const testAppAlertMutation = useMutation({
-    mutationFn: api.testAppAlert,
-    onSuccess: (res) => {
-      emitIsland({ message: res.message || "已发送本机测试提醒", tone: "success", durationMs: 2600 });
-    },
-    onError: (err: any) => {
-      emitIsland({ message: `本机提醒失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
   const allEvents = logsData?.items || [];
   const sentCount = useMemo(
     () => allEvents.filter((ev) => ev.notify_status === "SENT").length,
@@ -149,25 +129,14 @@ export function LogsPage() {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => testAppAlertMutation.mutate()}
-            disabled={testAppAlertMutation.isPending}
-            className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-surface hover:bg-surface-hover text-gray-800 dark:text-gray-100 border border-surface-border rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 disabled:opacity-50"
-          >
-            <Bell className={`w-3.5 h-3.5 ${testAppAlertMutation.isPending ? "animate-pulse" : ""}`} />
-            <span>{testAppAlertMutation.isPending ? "发送中..." : "测试本机提醒"}</span>
-          </button>
-
-          <button
-            onClick={() => testMutation.mutate()}
-            disabled={testMutation.isPending}
-            className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95 disabled:opacity-50"
-          >
-            <Send className={`w-3.5 h-3.5 ${testMutation.isPending ? "animate-pulse" : ""}`} />
-            <span>{testMutation.isPending ? "发送中..." : "测试 TG"}</span>
-          </button>
-        </div>
+        <Link
+          to="/alerts"
+          className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-surface hover:bg-surface-hover text-gray-800 dark:text-gray-100 border border-surface-border rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95"
+        >
+          <Bell className="w-3.5 h-3.5" />
+          <span>应用提醒中心</span>
+          <ChevronRight className="w-3.5 h-3.5 text-gray-400" />
+        </Link>
       </div>
 
       {/* Mobile Cards */}

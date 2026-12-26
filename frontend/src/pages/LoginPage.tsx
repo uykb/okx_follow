@@ -165,7 +165,7 @@ export function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="请输入管理员口令..."
-                autoFocus
+                autoFocus={!nativeMode}
                 className="w-full pl-10 pr-10 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 transition-all font-mono"
               />
               <button

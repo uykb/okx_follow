@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   BrowserRouter,
   HashRouter,
@@ -9,52 +9,126 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
+import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App as CapApp } from "@capacitor/app";
-import { api } from "@/lib/api";
+import { Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
+import { api, ApiError } from "@/lib/api";
+import { handleBackStack } from "@/lib/backStack";
+import { formatGMT8Time } from "@/lib/date";
 import {
+  authenticateBiometric,
+  consumePendingRoute,
   getNativeAlertsEnabled,
+  getSecurityPrefs,
   getStoredApiBase,
   getStoredAuthToken,
   isNativeApp,
+  onNativeDeepLink,
   startNativeAlertService,
   stopNativeAlertService,
 } from "@/lib/native";
+import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
+import { queryClient } from "@/lib/queryClient";
 import { ThemeProvider } from "@/lib/theme";
 import { NavBar } from "@/components/NavBar";
 import { SignalsShell } from "@/components/SignalsShell";
-import { DynamicIsland } from "@/components/motion/DynamicIsland";
+import { DynamicIsland, emitIsland } from "@/components/motion/DynamicIsland";
 import { LoginPage } from "@/pages/LoginPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { TradersPage } from "@/pages/TradersPage";
 import { PositionsPage } from "@/pages/PositionsPage";
 import { CopyTradePage } from "@/pages/CopyTradePage";
 import { LogsPage } from "@/pages/LogsPage";
+import { AlertsPage } from "@/pages/AlertsPage";
+import { SettingsPage } from "@/pages/SettingsPage";
 
 const MartinPage = lazy(() =>
   import("@/pages/MartinPage").then((m) => ({ default: m.MartinPage }))
 );
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 1000,
-      retry: 1,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
+const BIOMETRIC_BG_THRESHOLD_MS = 60_000;
+
+function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+function normalizeDeepLinkRoute(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) return trimmed;
+  try {
+    const u = new URL(trimmed);
+    const path = u.hash?.startsWith("#/") ? u.hash.slice(1) : u.pathname;
+    return path.startsWith("/") ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+function OfflineBanner({
+  message,
+  onRetry,
+  isRetrying,
+}: {
+  message: string;
+  onRetry: () => void;
+  isRetrying: boolean;
+}) {
+  const lastSynced = getLastSyncedAt();
+  return (
+    <div className="mb-3 sm:mb-4 rounded-xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/95 dark:bg-amber-500/12 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200 shadow-xs">
+      <div className="flex items-center gap-2 min-w-0">
+        <WifiOff className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <div className="min-w-0">
+          <div className="font-semibold truncate">{message}</div>
+          {lastSynced && (
+            <div className="text-[11px] font-mono opacity-80">
+              显示缓存 · 上次同步 {formatGMT8Time(lastSynced, "--:--:--")}
+            </div>
+          )}
+        </div>
+      </div>
+      <button
+        type="button"
+        disabled={isRetrying}
+        onClick={onRetry}
+        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition-colors disabled:opacity-50"
+      >
+        <RefreshCw className={`w-3 h-3 ${isRetrying ? "animate-spin" : ""}`} />
+        <span>重试</span>
+      </button>
+    </div>
+  );
+}
 
 function AuthGuard() {
   const location = useLocation();
-  const { data, isLoading, isError } = useQuery({
+  const hasToken = Boolean(getStoredAuthToken());
+  const { data, error, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ["auth", "me"],
     queryFn: api.checkAuth,
-    retry: false,
+    retry: (failureCount, err) => {
+      if (isUnauthorizedError(err)) return false;
+      return failureCount < 1;
+    },
     staleTime: 60_000,
+    refetchOnReconnect: true,
   });
 
   if (isLoading) {
+    // If we have a native token and cached data, keep UI responsive instead of blanking out
+    if (hasToken && getLastSyncedAt()) {
+      return (
+        <>
+          <OfflineBanner
+            message="正在连接服务器并校验会话..."
+            onRetry={() => void refetch()}
+            isRetrying={isFetching}
+          />
+          <Outlet />
+        </>
+      );
+    }
     return (
       <div className="min-h-[60vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
         正在校验访问权限...
@@ -62,7 +136,38 @@ function AuthGuard() {
     );
   }
 
-  if (isError || !data?.authenticated) {
+  if (isError) {
+    if (isUnauthorizedError(error)) {
+      const from =
+        location.pathname !== "/" ? `?from=${encodeURIComponent(location.pathname)}` : "";
+      return <Navigate to={`/login${from}`} replace />;
+    }
+
+    // Network / timeout / 5xx waking error: do NOT kick valid users back to /login
+    if (hasToken || !isNativeApp()) {
+      const msg =
+        error instanceof ApiError && error.status && error.status >= 500
+          ? `后端服务唤醒中或异常 (HTTP ${error.status})`
+          : error instanceof Error && error.message
+          ? error.message
+          : "暂时无法连接服务器";
+      return (
+        <>
+          <OfflineBanner
+            message={msg}
+            onRetry={() => void refetch()}
+            isRetrying={isFetching}
+          />
+          <Outlet />
+        </>
+      );
+    }
+
+    const from = location.pathname !== "/" ? `?from=${encodeURIComponent(location.pathname)}` : "";
+    return <Navigate to={`/login${from}`} replace />;
+  }
+
+  if (!data?.authenticated) {
     const from = location.pathname !== "/" ? `?from=${encodeURIComponent(location.pathname)}` : "";
     return <Navigate to={`/login${from}`} replace />;
   }
@@ -70,22 +175,89 @@ function AuthGuard() {
   return <Outlet />;
 }
 
+function BiometricLockOverlay({
+  onUnlock,
+  busy,
+  error,
+}: {
+  onUnlock: () => void;
+  busy: boolean;
+  error: string | null;
+}) {
+  return (
+    <div className="fixed inset-0 z-[100] bg-background/95 backdrop-blur-xl flex flex-col items-center justify-center px-6 text-center">
+      <div className="glass-panel rounded-3xl p-8 w-full max-w-xs flex flex-col items-center space-y-5">
+        <div className="w-16 h-16 rounded-2xl bg-black dark:bg-white text-white dark:text-black flex items-center justify-center shadow-lg">
+          <ShieldCheck className="w-8 h-8" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="text-lg font-extrabold text-gray-900 dark:text-white">应用已锁定</h2>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            请验证生物识别以继续查看 OKX Sentinel
+          </p>
+        </div>
+        {error && (
+          <p className="text-xs text-[#e11d48] dark:text-[#f6465d] bg-[#fef1f2] dark:bg-[#f6465d]/15 border border-[#fed4d8] dark:border-[#f6465d]/30 rounded-xl px-3 py-2 w-full">
+            {error}
+          </p>
+        )}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onUnlock}
+          className="w-full py-2.5 px-4 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+        >
+          <Fingerprint className={`w-4 h-4 ${busy ? "animate-pulse" : ""}`} />
+          <span>{busy ? "验证中..." : "立即解锁"}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function NativeLifecycleBridge() {
   const navigate = useNavigate();
   const location = useLocation();
-  const queryClient = useQueryClient();
+  const qc = useQueryClient();
+  const lastBackPressRef = useRef<number>(0);
+  const bgTimestampRef = useRef<number | null>(null);
+  const locationPathRef = useRef(location.pathname);
+  locationPathRef.current = location.pathname;
+
+  const [locked, setLocked] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const [lockError, setLockError] = useState<string | null>(null);
+  const coldCheckDoneRef = useRef(false);
+
+  const attemptUnlock = useCallback(async () => {
+    setUnlocking(true);
+    setLockError(null);
+    const res = await authenticateBiometric({
+      title: "解锁 OKX Sentinel",
+      subtitle: "验证身份以继续访问",
+    });
+    setUnlocking(false);
+    if (res.authenticated) {
+      setLocked(false);
+      setLockError(null);
+    } else {
+      setLockError(res.reason || "验证未通过，请重试");
+    }
+  }, []);
 
   useEffect(() => {
     const onUnauthorized = () => {
       void stopNativeAlertService();
-      queryClient.clear();
-      if (location.pathname !== "/login") {
+      void clearQueryCache();
+      qc.clear();
+      setLocked(false);
+      if (locationPathRef.current !== "/login") {
         navigate("/login", { replace: true });
       }
     };
     window.addEventListener("okx:unauthorized", onUnauthorized);
     return () => window.removeEventListener("okx:unauthorized", onUnauthorized);
-  }, [location.pathname, navigate, queryClient]);
+  }, [navigate, qc]);
 
   useEffect(() => {
     if (!isNativeApp() || location.pathname === "/login") return;
@@ -104,21 +276,95 @@ function NativeLifecycleBridge() {
     };
   }, [location.pathname]);
 
+  // Cold-start biometric lock check
+  useEffect(() => {
+    if (!isNativeApp() || coldCheckDoneRef.current) return;
+    coldCheckDoneRef.current = true;
+    if (locationPathRef.current === "/login" || !getStoredAuthToken()) return;
+    let cancelled = false;
+    (async () => {
+      const prefs = await getSecurityPrefs();
+      if (!cancelled && prefs.biometricEnabled && prefs.biometricAvailable) {
+        setLocked(true);
+        void attemptUnlock();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [attemptUnlock]);
+
+  // Deep links (cold start pending route + live event listener)
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    let disposed = false;
+
+    const handleRoute = (raw: string) => {
+      const target = normalizeDeepLinkRoute(raw);
+      if (!target || disposed) return;
+      if (target !== locationPathRef.current) {
+        navigate(target);
+      }
+    };
+
+    void consumePendingRoute().then((route) => {
+      if (route) handleRoute(route);
+    });
+
+    const unsubDeepLink = onNativeDeepLink(handleRoute);
+
+    return () => {
+      disposed = true;
+      unsubDeepLink();
+    };
+  }, [navigate]);
+
+  // Hardware back button & app background/foreground lifecycle
   useEffect(() => {
     if (!isNativeApp()) return;
     let disposed = false;
 
     const backSub = CapApp.addListener("backButton", () => {
-      if (location.pathname === "/" || location.pathname === "/login") {
-        void CapApp.exitApp();
+      if (handleBackStack()) {
+        return;
+      }
+      const path = locationPathRef.current;
+      if (path === "/" || path === "/login") {
+        const now = Date.now();
+        if (now - lastBackPressRef.current < 2000) {
+          void CapApp.exitApp();
+        } else {
+          lastBackPressRef.current = now;
+          emitIsland({ message: "再按一次返回键退出应用", tone: "info", durationMs: 1800 });
+        }
       } else {
         navigate(-1);
       }
     });
 
     const stateSub = CapApp.addListener("appStateChange", ({ isActive }) => {
-      if (isActive && !disposed) {
-        void queryClient.invalidateQueries();
+      if (disposed) return;
+      if (!isActive) {
+        bgTimestampRef.current = Date.now();
+        return;
+      }
+
+      const bgAt = bgTimestampRef.current;
+      bgTimestampRef.current = null;
+      void qc.invalidateQueries();
+
+      if (
+        bgAt &&
+        Date.now() - bgAt >= BIOMETRIC_BG_THRESHOLD_MS &&
+        locationPathRef.current !== "/login" &&
+        getStoredAuthToken()
+      ) {
+        void getSecurityPrefs().then((prefs) => {
+          if (!disposed && prefs.biometricEnabled && prefs.biometricAvailable) {
+            setLocked(true);
+            void attemptUnlock();
+          }
+        });
       }
     });
 
@@ -127,7 +373,17 @@ function NativeLifecycleBridge() {
       void backSub.then((h) => h.remove());
       void stateSub.then((h) => h.remove());
     };
-  }, [location.pathname, navigate, queryClient]);
+  }, [attemptUnlock, navigate, qc]);
+
+  if (locked) {
+    return (
+      <BiometricLockOverlay
+        onUnlock={() => void attemptUnlock()}
+        busy={unlocking}
+        error={lockError}
+      />
+    );
+  }
 
   return null;
 }
@@ -155,6 +411,8 @@ export default function App() {
                     <Route path="/logs" element={<LogsPage />} />
                   </Route>
                   <Route path="/copytrade" element={<CopyTradePage />} />
+                  <Route path="/alerts" element={<AlertsPage />} />
+                  <Route path="/settings" element={<SettingsPage />} />
                   <Route
                     path="/martin"
                     element={

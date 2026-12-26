@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import {
@@ -7,10 +7,10 @@ import {
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from "lucide-react";
 import { Trader, TraderCreatePayload } from "@/types";
 import { formatGMT8DateTime, formatGMT8Time } from "@/lib/date";
+import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
@@ -33,20 +33,6 @@ export function TradersPage() {
     queryFn: () => api.getTraders({ page: 1, page_size: 50 }),
     refetchInterval: 3000,
   });
-
-  useEffect(() => {
-    if (!isModalOpen && !pendingDeleteTrader) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (pendingDeleteTrader && !deleteMutation.isPending) {
-        setPendingDeleteTrader(null);
-      } else if (isModalOpen && !createMutation.isPending) {
-        setIsModalOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isModalOpen, pendingDeleteTrader]);
 
   const createMutation = useMutation({
     mutationFn: api.createTrader,
@@ -321,142 +307,120 @@ export function TradersPage() {
         </div>
       </div>
 
-      {isModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-          onClick={() => !createMutation.isPending && setIsModalOpen(false)}
-        >
-          <div
-            className="glass-panel animate-modal-in rounded-2xl max-w-md w-full p-5 md:p-6 space-y-4 max-h-[90vh] overflow-y-auto"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between pb-2 border-b border-surface-border">
-              <h2 className="text-base font-bold text-gray-900 dark:text-white">
-                添加 OKX 监控交易员
-              </h2>
-              <button
-                type="button"
-                disabled={createMutation.isPending}
-                onClick={() => setIsModalOpen(false)}
-                className="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors p-1 disabled:opacity-40"
-              >
-                <X className="w-5 h-5" />
-              </button>
+      <BottomSheet
+        open={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title="添加 OKX 监控交易员"
+        disabled={createMutation.isPending}
+      >
+        <div className="space-y-4">
+          {formError && (
+            <div className="p-3 bg-[#fef1f2] dark:bg-[#f6465d]/15 border border-[#fed4d8] dark:border-[#f6465d]/30 rounded-lg text-[#e11d48] dark:text-[#f6465d] text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{formError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+            <div>
+              <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
+                OKX 交易员代码 / 主页分享链接 <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="支持 uniqueCode、authorId、实盘短链 (oyidl.co) 或 okx:// 链接"
+                value={formData.unique_code}
+                onChange={(e) => setFormData({ ...formData, unique_code: e.target.value })}
+                className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
+              />
             </div>
 
-            {formError && (
-              <div className="p-3 bg-[#fef1f2] dark:bg-[#f6465d]/15 border border-[#fed4d8] dark:border-[#f6465d]/30 rounded-lg text-[#e11d48] dark:text-[#f6465d] text-xs flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{formError}</span>
-              </div>
-            )}
+            <div>
+              <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
+                交易员别名 / 备注昵称 (选填)
+              </label>
+              <input
+                type="text"
+                placeholder="留空则自动从 OKX 拉取官方昵称"
+                value={formData.nick_name}
+                onChange={(e) => setFormData({ ...formData, nick_name: e.target.value })}
+                className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
+              />
+            </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4 text-sm">
-              <div>
-                <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
-                  OKX 交易员代码 / 主页分享链接 <span className="text-red-500">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  placeholder="支持 uniqueCode、authorId、实盘短链 (oyidl.co) 或 okx:// 链接"
-                  value={formData.unique_code}
-                  onChange={(e) => setFormData({ ...formData, unique_code: e.target.value })}
-                  className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-                />
+            <div>
+              <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
+                独立轮询间隔 (2~60 秒)
+              </label>
+              <input
+                type="number"
+                min={2}
+                max={60}
+                value={formData.poll_interval}
+                onChange={(e) =>
+                  setFormData({ ...formData, poll_interval: parseInt(e.target.value) || 3 })
+                }
+                className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs focus:outline-none focus:border-black dark:focus:border-white transition-colors"
+              />
+              <div className="flex items-center gap-1.5 mt-2">
+                {[2, 3, 5, 10].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setFormData({ ...formData, poll_interval: sec })}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors ${
+                      formData.poll_interval === sec
+                        ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                        : "bg-surface-subtle border-surface-border text-gray-600 dark:text-gray-300 hover:bg-surface-hover"
+                    }`}
+                  >
+                    {sec}s
+                  </button>
+                ))}
               </div>
+            </div>
 
-              <div>
-                <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
-                  交易员别名 / 备注昵称 (选填)
-                </label>
-                <input
-                  type="text"
-                  placeholder="留空则自动从 OKX 拉取官方昵称"
-                  value={formData.nick_name}
-                  onChange={(e) => setFormData({ ...formData, nick_name: e.target.value })}
-                  className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-                />
-              </div>
-
-              <div>
-                <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
-                  独立轮询间隔 (2~60 秒)
-                </label>
-                <input
-                  type="number"
-                  min={2}
-                  max={60}
-                  value={formData.poll_interval}
-                  onChange={(e) =>
-                    setFormData({ ...formData, poll_interval: parseInt(e.target.value) || 3 })
-                  }
-                  className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-                />
-                <div className="flex items-center gap-1.5 mt-2">
-                  {[2, 3, 5, 10].map((sec) => (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => setFormData({ ...formData, poll_interval: sec })}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors ${
-                        formData.poll_interval === sec
-                          ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                          : "bg-surface-subtle border-surface-border text-gray-600 dark:text-gray-300 hover:bg-surface-hover"
-                      }`}
-                    >
-                      {sec}s
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end space-x-2 pt-3 border-t border-surface-border">
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-300 font-medium text-xs transition-colors"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={createMutation.isPending}
-                  className="px-4 py-2 rounded-lg bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold text-xs shadow-sm transition-colors disabled:opacity-50"
-                >
-                  {createMutation.isPending ? "校验中..." : "确认添加"}
-                </button>
-              </div>
-            </form>
-          </div>
+            <div className="flex items-center justify-end space-x-2 pt-3 border-t border-surface-border">
+              <button
+                type="button"
+                onClick={() => setIsModalOpen(false)}
+                className="px-4 py-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-300 font-medium text-xs transition-colors"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={createMutation.isPending}
+                className="px-4 py-2 rounded-lg bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold text-xs shadow-sm transition-colors disabled:opacity-50"
+              >
+                {createMutation.isPending ? "校验中..." : "确认添加"}
+              </button>
+            </div>
+          </form>
         </div>
-      )}
+      </BottomSheet>
 
-      {pendingDeleteTrader && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-          onClick={() => !deleteMutation.isPending && setPendingDeleteTrader(null)}
-        >
-          <div
-            className="glass-panel rounded-2xl max-w-sm w-full p-5 space-y-4 animate-modal-in"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <BottomSheet
+        open={Boolean(pendingDeleteTrader)}
+        onClose={() => setPendingDeleteTrader(null)}
+        title="确认移除交易员"
+        disabled={deleteMutation.isPending}
+        maxWidthClass="sm:max-w-sm"
+      >
+        {pendingDeleteTrader && (
+          <div className="space-y-4">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-xl bg-red-50 dark:bg-[#f6465d]/15 text-red-600 dark:text-[#f6465d] flex items-center justify-center shrink-0">
                 <Trash2 className="w-5 h-5" />
               </div>
-              <div className="space-y-1 min-w-0">
-                <h3 className="text-base font-bold text-gray-900 dark:text-white">
-                  确认移除交易员
-                </h3>
-                <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed break-words">
-                  确定移除{" "}
-                  <span className="font-mono font-semibold text-gray-900 dark:text-white">
-                    {pendingDeleteTrader.nick_name || pendingDeleteTrader.unique_code}
-                  </span>{" "}
-                  吗？移除后将立即停止对其 OKX 仓位的轮询监控。
-                </p>
-              </div>
+              <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed break-words">
+                确定移除{" "}
+                <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                  {pendingDeleteTrader.nick_name || pendingDeleteTrader.unique_code}
+                </span>{" "}
+                吗？移除后将立即停止对其 OKX 仓位的轮询监控。
+              </p>
             </div>
 
             {deleteMutation.isError && (
@@ -485,8 +449,8 @@ export function TradersPage() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </BottomSheet>
     </div>
   );
 }
