@@ -11,6 +11,7 @@ use axum::{
 use futures::{stream, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::{QueryBuilder, Sqlite};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
 pub struct ListNotificationsQuery {
     pub trader_id: Option<i64>,
     pub notify_status: Option<String>,
+    pub before_id: Option<i64>,
     #[serde(default = "default_page")]
     pub page: i64,
     #[serde(default = "default_page_size")]
@@ -52,112 +54,37 @@ async fn list_notifications(
         .map(|s| s.trim().to_uppercase())
         .filter(|s| !s.is_empty());
 
-    let (total, rows) = match (q.trader_id, status_up) {
-        (Some(tid), Some(st)) => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*) FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.trader_id = ?1 AND e.notify_status = ?2
-                "#,
-            )
-            .bind(tid)
-            .bind(&st)
-            .fetch_one(&state.pool)
-            .await?;
-            let rows = sqlx::query(
-                r#"
-                SELECT e.* FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.trader_id = ?1 AND e.notify_status = ?2
-                ORDER BY e.id DESC LIMIT ?3 OFFSET ?4
-                "#,
-            )
-            .bind(tid)
-            .bind(&st)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (Some(tid), None) => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*) FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.trader_id = ?1
-                "#,
-            )
-            .bind(tid)
-            .fetch_one(&state.pool)
-            .await?;
-            let rows = sqlx::query(
-                r#"
-                SELECT e.* FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.trader_id = ?1
-                ORDER BY e.id DESC LIMIT ?2 OFFSET ?3
-                "#,
-            )
-            .bind(tid)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (None, Some(st)) => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*) FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.notify_status = ?1
-                "#,
-            )
-            .bind(&st)
-            .fetch_one(&state.pool)
-            .await?;
-            let rows = sqlx::query(
-                r#"
-                SELECT e.* FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND e.notify_status = ?1
-                ORDER BY e.id DESC LIMIT ?2 OFFSET ?3
-                "#,
-            )
-            .bind(&st)
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
-        (None, None) => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                r#"
-                SELECT COUNT(*) FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0
-                "#,
-            )
-            .fetch_one(&state.pool)
-            .await?;
-            let rows = sqlx::query(
-                r#"
-                SELECT e.* FROM position_events e
-                JOIN monitored_traders t ON e.trader_id = t.id
-                WHERE e.is_deleted = 0 AND t.is_deleted = 0
-                ORDER BY e.id DESC LIMIT ?1 OFFSET ?2
-                "#,
-            )
-            .bind(page_size)
-            .bind(offset)
-            .fetch_all(&state.pool)
-            .await?;
-            (cnt, rows)
-        }
+    let mut count_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*) FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0",
+    );
+    if let Some(tid) = q.trader_id {
+        count_qb.push(" AND e.trader_id = ").push_bind(tid);
+    }
+    if let Some(ref st) = status_up {
+        count_qb.push(" AND e.notify_status = ").push_bind(st);
+    }
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
+
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT e.* FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0",
+    );
+    if let Some(tid) = q.trader_id {
+        qb.push(" AND e.trader_id = ").push_bind(tid);
+    }
+    if let Some(ref st) = status_up {
+        qb.push(" AND e.notify_status = ").push_bind(st);
+    }
+    let eff_offset = if let Some(before_id) = q.before_id {
+        qb.push(" AND e.id < ").push_bind(before_id);
+        0
+    } else {
+        offset
     };
+    qb.push(" ORDER BY e.id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind(eff_offset);
+    let rows = qb.build().fetch_all(&state.pool).await?;
 
     let items = rows.iter().map(row_to_event).collect();
     Ok(Json(ResponseEnvelope::ok(PageResult {
@@ -172,6 +99,7 @@ async fn list_notifications(
 pub struct AlertsQuery {
     #[serde(default)]
     pub since_id: i64,
+    pub before_id: Option<i64>,
     #[serde(default = "default_alerts_limit")]
     pub limit: i64,
 }
@@ -184,10 +112,17 @@ async fn list_alerts(
     State(state): State<AppState>,
     Query(q): Query<AlertsQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let (items, latest_id) = state
-        .notifier
-        .list_app_alerts_since(q.since_id, q.limit)
-        .await?;
+    let (items, latest_id) = if let Some(before_id) = q.before_id {
+        state
+            .notifier
+            .list_app_alerts_before(before_id, q.limit)
+            .await?
+    } else {
+        state
+            .notifier
+            .list_app_alerts_since(q.since_id, q.limit)
+            .await?
+    };
     let unread_count = state.notifier.unread_app_alerts_count().await?;
     Ok(Json(ResponseEnvelope::ok(json!({
         "items": items,

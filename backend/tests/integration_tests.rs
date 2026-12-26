@@ -80,6 +80,7 @@ struct FakeBinance {
     cancelled_orders: Mutex<Vec<String>>,
     live_positions: Mutex<HashMap<String, Decimal>>,
     user_trades: Mutex<Vec<Value>>,
+    klines: Mutex<Vec<Value>>,
     next_fill_price: Mutex<Option<Decimal>>,
     fail_position_risk_remaining: Mutex<usize>,
     fail_market_order_remaining: Mutex<usize>,
@@ -150,6 +151,7 @@ impl FakeBinance {
             cancelled_orders: Mutex::new(vec![]),
             live_positions: Mutex::new(HashMap::new()),
             user_trades: Mutex::new(vec![]),
+            klines: Mutex::new(vec![]),
             next_fill_price: Mutex::new(None),
             fail_position_risk_remaining: Mutex::new(0),
             fail_market_order_remaining: Mutex::new(0),
@@ -525,6 +527,21 @@ impl BinanceApi for FakeBinance {
         _limit: usize,
     ) -> BoxFuture<'_, Result<Vec<Value>, String>> {
         Box::pin(async move { Ok(self.user_trades.lock().await.clone()) })
+    }
+
+    fn get_klines(
+        &self,
+        _symbol: &str,
+        _interval: &str,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async move {
+            let mut out = self.klines.lock().await.clone();
+            if out.len() > limit {
+                out.truncate(limit);
+            }
+            Ok(out)
+        })
     }
 
     fn modify_limit_order(
@@ -5084,4 +5101,542 @@ async fn test_p1_outbox_dead_retry_and_dismiss() {
             .unwrap();
     assert_eq!(retry_audits, 1);
     assert_eq!(dismiss_audits, 1);
+}
+
+#[tokio::test]
+async fn test_p2_cursor_pagination_and_kline_etag() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let mut settings = test_settings(&db_path);
+    settings.admin_password = "p2-admin-pass".to_string();
+    settings.viewer_password = "p2-viewer-pass".to_string();
+    let pool = create_pool(&settings.database_url).await.unwrap();
+
+    let fake_binance = Arc::new(FakeBinance::new());
+    *fake_binance.klines.lock().await = vec![
+        json!([1700000000000i64, "20.1", "20.5", "19.9", "20.3", "100.5"]),
+        json!([1700003600000i64, "20.3", "21.0", "20.2", "20.8", "150.2"]),
+    ];
+
+    let mut state = AppState::build(pool.clone(), settings);
+    state.martin = Arc::new(MartinStrategyService::new(
+        pool.clone(),
+        fake_binance.clone(),
+        state.notifier.clone(),
+    ));
+    let app = build_router(state);
+
+    // Login as admin to get Bearer token
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "p2-admin-pass" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+
+    // 1. /api/v1/alerts cursor pagination (before_id + since_id compatibility)
+    let mut alert_ids = Vec::new();
+    for i in 1..=5 {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO app_notifications (category, severity, title, body, route)
+            VALUES ('system', 'info', ?1, ?2, '/health')
+            "#,
+        )
+        .bind(format!("alert-{i}"))
+        .bind(format!("body-{i}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        alert_ids.push(res.last_insert_rowid());
+    }
+
+    let alerts_p1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts?limit=2")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alerts_p1_resp.status(), StatusCode::OK);
+    let alerts_p1: Value = serde_json::from_slice(
+        &alerts_p1_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let p1_ids: Vec<i64> = alerts_p1["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p1_ids, vec![alert_ids[4], alert_ids[3]]);
+
+    let alerts_p2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/alerts?before_id={}&limit=2", p1_ids[1]))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alerts_p2_resp.status(), StatusCode::OK);
+    let alerts_p2: Value = serde_json::from_slice(
+        &alerts_p2_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let p2_ids: Vec<i64> = alerts_p2["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p2_ids, vec![alert_ids[2], alert_ids[1]]);
+    assert_eq!(alerts_p2["data"]["latest_id"].as_i64().unwrap(), alert_ids[4]);
+
+    let alerts_p3_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/alerts?before_id={}&limit=2", p2_ids[1]))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let alerts_p3: Value = serde_json::from_slice(
+        &alerts_p3_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let p3_ids: Vec<i64> = alerts_p3["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p3_ids, vec![alert_ids[0]]);
+
+    // since_id compatibility (ascending)
+    let alerts_since_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/alerts?since_id={}&limit=10", alert_ids[2]))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let alerts_since: Value = serde_json::from_slice(
+        &alerts_since_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let since_ids: Vec<i64> = alerts_since["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(since_ids, vec![alert_ids[3], alert_ids[4]]);
+
+    // 2. /api/v1/notifications cursor pagination (before_id + filter + page compatibility)
+    let trader_res = sqlx::query(
+        "INSERT INTO monitored_traders (user_id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted) VALUES ('default', 'okx', 'T_P2', 'P2Trader', 1, 3, 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let trader_id = trader_res.last_insert_rowid();
+
+    let mut notif_ids = Vec::new();
+    for i in 1..=5 {
+        let status = if i == 3 { "FAILED" } else { "SENT" };
+        let res = sqlx::query(
+            r#"
+            INSERT INTO position_events (
+                user_id, dedup_id, trader_id, sub_pos_id, event_type,
+                inst_id, pos_side, trigger_price, notify_status, is_deleted
+            ) VALUES ('default', ?1, ?2, 'SP_P2', 'OPEN', 'BTC-USDT-SWAP', 'long', '60000', ?3, 0)
+            "#,
+        )
+        .bind(format!("p2_dedup_{i}"))
+        .bind(trader_id)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+        notif_ids.push(res.last_insert_rowid());
+    }
+
+    let n_before_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/notifications?trader_id={trader_id}&before_id={}&page=3&page_size=2",
+                    notif_ids[3]
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(n_before_resp.status(), StatusCode::OK);
+    let n_before: Value = serde_json::from_slice(
+        &n_before_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(n_before["data"]["total"].as_i64().unwrap(), 5);
+    let n_before_ids: Vec<i64> = n_before["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(n_before_ids, vec![notif_ids[2], notif_ids[1]]);
+
+    let n_filtered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/notifications?notify_status=SENT&before_id={}&page_size=2",
+                    notif_ids[4]
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let n_filtered: Value = serde_json::from_slice(
+        &n_filtered_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(n_filtered["data"]["total"].as_i64().unwrap(), 4);
+    let n_filtered_ids: Vec<i64> = n_filtered["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    // notif_ids[2] is FAILED so skipped
+    assert_eq!(n_filtered_ids, vec![notif_ids[3], notif_ids[1]]);
+
+    let n_page_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/notifications?trader_id={trader_id}&page=2&page_size=2"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let n_page: Value = serde_json::from_slice(
+        &n_page_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let n_page_ids: Vec<i64> = n_page["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(n_page_ids, vec![notif_ids[2], notif_ids[1]]);
+
+    // 3. /api/v1/audit-logs cursor pagination (before_id + action/actor + page compatibility)
+    let mut audit_ids = Vec::new();
+    for i in 1..=5 {
+        let action = if i % 2 == 0 {
+            "P2_ACTION_EVEN"
+        } else {
+            "P2_ACTION_ODD"
+        };
+        let res = sqlx::query(
+            r#"
+            INSERT INTO audit_logs (
+                actor, role, ip_addr, action, target_type, target_id, result, created_at
+            ) VALUES ('p2_bot', 'admin', '127.0.0.1', ?1, 'test', ?2, 'SUCCESS', '2026-01-01T00:00:00Z')
+            "#,
+        )
+        .bind(action)
+        .bind(i.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        audit_ids.push(res.last_insert_rowid());
+    }
+
+    let a_before_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/audit-logs?actor=p2_bot&before_id={}&page=4&page_size=2",
+                    audit_ids[3]
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a_before_resp.status(), StatusCode::OK);
+    let a_before: Value = serde_json::from_slice(
+        &a_before_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(a_before["data"]["total"].as_i64().unwrap(), 5);
+    let a_before_ids: Vec<i64> = a_before["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(a_before_ids, vec![audit_ids[2], audit_ids[1]]);
+
+    let a_filtered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/audit-logs?action=P2_ACTION_ODD&actor=p2_bot&before_id={}&page_size=2",
+                    audit_ids[4]
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let a_filtered: Value = serde_json::from_slice(
+        &a_filtered_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(a_filtered["data"]["total"].as_i64().unwrap(), 3);
+    let a_filtered_ids: Vec<i64> = a_filtered["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(a_filtered_ids, vec![audit_ids[2], audit_ids[0]]);
+
+    let a_page_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/audit-logs?actor=p2_bot&page=2&page_size=2")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let a_page: Value = serde_json::from_slice(
+        &a_page_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let a_page_ids: Vec<i64> = a_page["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(a_page_ids, vec![audit_ids[2], audit_ids[1]]);
+
+    // 4. /api/v1/martin/klines ETag + 304 Not Modified (offline mock BinanceApi)
+    let k1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k1_resp.status(), StatusCode::OK);
+    let etag = k1_resp
+        .headers()
+        .get(header::ETAG)
+        .expect("missing ETag header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+    let tag_hex = etag
+        .strip_prefix("W/\"")
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    assert_eq!(tag_hex.len(), 16);
+    assert!(tag_hex.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+        k1_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "private, max-age=2"
+    );
+    let k1_json: Value =
+        serde_json::from_slice(&k1_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(k1_json["data"].as_array().unwrap().len(), 2);
+
+    // Exact weak match -> 304
+    let k_304_exact = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_304_exact.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        k_304_exact
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        etag
+    );
+    assert_eq!(
+        k_304_exact
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "private, max-age=2"
+    );
+    let body_304 = k_304_exact.into_body().collect().await.unwrap().to_bytes();
+    assert!(body_304.is_empty());
+
+    // Quoted strong comparison -> 304
+    let strong_quoted = format!("\"{tag_hex}\"");
+    let k_304_strong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, strong_quoted)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_304_strong.status(), StatusCode::NOT_MODIFIED);
+
+    // Comma-separated If-None-Match list -> 304
+    let list_hdr = format!("W/\"0000000000000000\", {etag}, \"ffffffffffffffff\"");
+    let k_304_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, list_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_304_list.status(), StatusCode::NOT_MODIFIED);
+
+    // Non-matching If-None-Match -> 200
+    let k_miss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, "W/\"deadbeefdeadbeef\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_miss.status(), StatusCode::OK);
+
+    // Changing bars changes ETag -> 200 with new ETag
+    fake_binance.klines.lock().await.push(json!([
+        1700007200000i64,
+        "20.8",
+        "21.5",
+        "20.7",
+        "21.2",
+        "180.0"
+    ]));
+    let k_changed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/klines?interval=1h&limit=20")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_changed.status(), StatusCode::OK);
+    let new_etag = k_changed
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_etag, etag);
 }

@@ -2,14 +2,18 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     extract::{Extension, Query, State},
-    http::HeaderMap,
-    response::sse::{Event, KeepAlive, Sse},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use futures::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -36,10 +40,39 @@ async fn get_martin_state(
     )))
 }
 
+fn normalize_etag_tag(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let no_weak = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+    no_weak
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(no_weak)
+}
+
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let target = normalize_etag_tag(current_etag);
+    for value in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "*" || normalize_etag_tag(trimmed) == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 async fn get_martin_klines(
     State(state): State<AppState>,
     Query(q): Query<KlineQuery>,
-) -> Result<Json<ResponseEnvelope<Vec<Value>>>, AppError> {
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
     let iv = q.interval.as_deref().unwrap_or("1h");
     let lim = q.limit.unwrap_or(200).clamp(1, 1000);
     let bars = state
@@ -47,7 +80,37 @@ async fn get_martin_klines(
         .get_klines(iv, lim)
         .await
         .map_err(AppError::Internal)?;
-    Ok(Json(ResponseEnvelope::ok(bars)))
+
+    let payload_bytes = serde_json::to_vec(&bars)
+        .map_err(|e| AppError::Internal(format!("serialize klines failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&payload_bytes);
+    let digest_hex = hex::encode(hasher.finalize());
+    let etag = format!("W/\"{}\"", &digest_hex[..16]);
+    let etag_val = HeaderValue::from_str(&etag)
+        .map_err(|e| AppError::Internal(format!("invalid etag header: {e}")))?;
+    let cache_control = HeaderValue::from_static("private, max-age=2");
+
+    if if_none_match_matches(&headers, &etag) {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag_val),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+        )
+            .into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::ETAG, etag_val),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        Json(ResponseEnvelope::ok(bars)),
+    )
+        .into_response())
 }
 
 async fn stream_martin_klines(
