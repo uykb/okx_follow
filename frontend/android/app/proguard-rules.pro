@@ -12,10 +12,16 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line numbers and annotations for Capacitor reflection & crash diagnostics.
+-keepattributes SourceFile,LineNumberTable
+-keepattributes Signature,*Annotation*
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep application classes (Activity, Service, Receiver, Plugin, secure store helpers).
+-keep class com.uykb.okxsentinel.** { *; }
+
+# Keep Capacitor plugins and reflective entry points.
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod public void *(com.getcapacitor.PluginCall);
+    @com.getcapacitor.annotation.PermissionCallback public void *(com.getcapacitor.PluginCall);
+}
