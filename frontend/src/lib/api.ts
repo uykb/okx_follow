@@ -1,11 +1,14 @@
 import {
+  AppAlertsResponse,
   AuditLog,
+  AuthSessionItem,
   CopyRuleConfig,
   CopyRuleUpdatePayload,
   CopyTradeOrder,
   CopyTradePendingOrder,
   CopyTradePosition,
   CopyTradeStatus,
+  HealthResponse,
   MartinDashboardState,
   MartinKlineBar,
   MetricsSummary,
@@ -19,6 +22,10 @@ import {
 } from "@/types";
 
 import {
+  getAppPlatform,
+  getCachedAppVersion,
+  getDeviceName,
+  getOrCreateDeviceId,
   getStoredApiBase,
   getStoredAuthToken,
   isNativeApp,
@@ -26,10 +33,33 @@ import {
   stopNativeAlertService,
 } from "@/lib/native";
 
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+export class ApiError extends Error {
+  status?: number;
+  isNetworkError: boolean;
+
+  constructor(message: string, opts?: { status?: number; isNetworkError?: boolean }) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts?.status;
+    this.isNetworkError = Boolean(opts?.isNetworkError);
+  }
+}
+
 export function buildApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const base = getStoredApiBase();
   return base ? `${base}${path}` : path;
+}
+
+function buildDeviceHeaders(): Record<string, string> {
+  return {
+    "X-Device-Id": getOrCreateDeviceId(),
+    "X-Device-Name": getDeviceName(),
+    "X-App-Platform": getAppPlatform(),
+    "X-App-Version": getCachedAppVersion(),
+  };
 }
 
 export async function openAuthorizedSseStream(
@@ -45,6 +75,7 @@ export async function openAuthorizedSseStream(
   const headers: Record<string, string> = {
     Accept: "text/event-stream",
     "Cache-Control": "no-cache",
+    ...buildDeviceHeaders(),
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -60,11 +91,14 @@ export async function openAuthorizedSseStream(
   if (response.status === 401) {
     void setStoredAuthToken(null);
     window.dispatchEvent(new CustomEvent("okx:unauthorized"));
-    throw new Error("未登录或会话已过期");
+    throw new ApiError("未登录或会话已过期", { status: 401, isNetworkError: false });
   }
 
   if (!response.ok || !response.body) {
-    throw new Error(`SSE stream failed with HTTP ${response.status}`);
+    throw new ApiError(`SSE stream failed with HTTP ${response.status}`, {
+      status: response.status,
+      isNetworkError: response.status >= 500,
+    });
   }
 
   opts.onOpen?.();
@@ -117,54 +151,155 @@ export async function openAuthorizedSseStream(
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getStoredAuthToken();
-  const authHeaders: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...buildDeviceHeaders(),
+  };
   if (token) {
-    authHeaders.Authorization = `Bearer ${token}`;
+    headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(buildApiUrl(path), {
-    ...options,
-    credentials: isNativeApp() ? "omit" : "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...authHeaders,
-      ...options?.headers,
-    },
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DEFAULT_TIMEOUT_MS);
 
-  if (response.status === 401 && !path.startsWith("/api/auth/")) {
-    void setStoredAuthToken(null);
-    window.dispatchEvent(new CustomEvent("okx:unauthorized"));
-    throw new Error("未登录或会话已过期");
+  const callerSignal = options?.signal;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
   }
 
-  const json: any = await response.json();
+  let response: Response;
+  try {
+    response = await fetch(buildApiUrl(path), {
+      ...options,
+      signal: controller.signal,
+      credentials: isNativeApp() ? "omit" : "include",
+      headers: {
+        ...headers,
+        ...options?.headers,
+      },
+    });
+  } catch (err: any) {
+    if (timedOut) {
+      throw new ApiError("请求超时，后端可能正在唤醒或网络不稳定", {
+        isNetworkError: true,
+      });
+    }
+    if (callerSignal?.aborted) {
+      throw err;
+    }
+    throw new ApiError(err?.message || "网络连接失败，请检查网络或服务地址", {
+      isNetworkError: true,
+    });
+  } finally {
+    window.clearTimeout(timeoutId);
+    if (callerSignal) {
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    }
+  }
+
+  if (response.status === 401) {
+    if (!path.startsWith("/api/auth/")) {
+      void setStoredAuthToken(null);
+      window.dispatchEvent(new CustomEvent("okx:unauthorized"));
+    }
+    throw new ApiError("未登录或会话已过期", {
+      status: 401,
+      isNetworkError: false,
+    });
+  }
+
+  let json: any;
+  try {
+    json = await response.json();
+  } catch {
+    throw new ApiError(`服务响应异常 (HTTP ${response.status})`, {
+      status: response.status,
+      isNetworkError: response.status >= 500,
+    });
+  }
+
   if (json && json.code === undefined) {
     if (!response.ok) {
-      throw new Error(`Request failed with status ${response.status}`);
+      throw new ApiError(
+        json.detail || json.message || `Request failed with status ${response.status}`,
+        {
+          status: response.status,
+          isNetworkError: response.status >= 500,
+        }
+      );
     }
     return json as T;
   }
 
   if (!response.ok || json.code !== 0) {
-    throw new Error(json.msg || `Request failed with status ${response.status}`);
+    throw new ApiError(json.msg || `Request failed with status ${response.status}`, {
+      status: response.status,
+      isNetworkError: response.status >= 500,
+    });
   }
   return json.data !== undefined ? json.data : (json as T);
 }
 
 export const api = {
-  checkHealth: () => request<{ status: string; api_version?: string }>("/health"),
+  checkHealth: () => request<HealthResponse>("/health"),
 
-  checkAuth: () => request<{ authenticated: boolean }>("/api/auth/me"),
+  pingHealthUrl: async (baseUrl: string): Promise<{ ok: boolean; latencyMs: number; data?: HealthResponse; error?: string }> => {
+    const cleaned = baseUrl.trim().replace(/\/+$/, "");
+    const url = cleaned ? `${cleaned}/health` : "/health";
+    const started = performance.now();
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        signal: controller.signal,
+        headers: buildDeviceHeaders(),
+      });
+      const latencyMs = Math.round(performance.now() - started);
+      if (!res.ok) {
+        return { ok: false, latencyMs, error: `HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as HealthResponse;
+      return { ok: true, latencyMs, data };
+    } catch (err: any) {
+      const latencyMs = Math.round(performance.now() - started);
+      return {
+        ok: false,
+        latencyMs,
+        error: err?.name === "AbortError" ? "请求超时 (10s)" : err?.message || "无法连接服务器",
+      };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+
+  checkAuth: () => request<{ authenticated: boolean; username?: string; role?: string }>("/api/auth/me"),
 
   login: async (password: string) => {
     const data = await request<{
       authenticated: boolean;
+      username?: string;
+      role?: string;
       token?: string;
       expires_at?: string;
     }>("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({
+        password,
+        device_id: getOrCreateDeviceId(),
+        device_name: getDeviceName(),
+        platform: getAppPlatform(),
+        app_version: getCachedAppVersion(),
+      }),
     });
     if (data.token) {
       await setStoredAuthToken(data.token);
@@ -182,6 +317,37 @@ export const api = {
       void stopNativeAlertService();
     }
   },
+
+  getAuthSessions: () => request<{ items: AuthSessionItem[] }>("/api/v1/auth/sessions"),
+
+  revokeAuthSession: (id: number) =>
+    request<{ revoked: boolean; id: number }>(`/api/v1/auth/sessions/${id}`, {
+      method: "DELETE",
+    }),
+
+  logoutAllSessions: (includeCurrent = false) =>
+    request<{ revoked_count: number }>("/api/v1/auth/logout-all", {
+      method: "POST",
+      body: JSON.stringify({ include_current: includeCurrent }),
+    }),
+
+  getAppAlerts: (params?: { since_id?: number; limit?: number }) => {
+    const sp = new URLSearchParams();
+    sp.append("since_id", String(params?.since_id ?? 0));
+    sp.append("limit", String(params?.limit ?? 50));
+    return request<AppAlertsResponse>(`/api/v1/alerts?${sp.toString()}`);
+  },
+
+  markAppAlertsRead: (upToId?: number) =>
+    request<{ updated: number }>("/api/v1/alerts/read", {
+      method: "POST",
+      body: JSON.stringify(upToId !== undefined ? { up_to_id: upToId } : {}),
+    }),
+
+  ackAppAlert: (id: number) =>
+    request<{ acked: boolean; id: number }>(`/api/v1/alerts/${id}/ack`, {
+      method: "POST",
+    }),
 
   getTraders: (params?: { is_active?: boolean; page?: number; page_size?: number }) => {
     const sp = new URLSearchParams();

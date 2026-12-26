@@ -311,3 +311,51 @@ export interface MartinKlineBar {
   close: number;
   volume: number;
 }
+
+export interface HealthCapabilities {
+  telegram_configured: boolean;
+  r2_enabled: boolean;
+  copytrade_enabled: boolean;
+}
+
+export interface HealthResponse {
+  status: string;
+  api_version?: string;
+  server_version?: string;
+  data?: {
+    capabilities?: HealthCapabilities;
+  };
+}
+
+export interface AuthSessionItem {
+  id: number;
+  username: string;
+  role: string;
+  ip_addr: string | null;
+  device_name: string | null;
+  device_id: string | null;
+  platform: string | null;
+  app_version: string | null;
+  created_at: string;
+  last_seen_at: string | null;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface AppAlertItem {
+  id: number;
+  category: string;
+  severity: "info" | "warning" | "critical" | string;
+  title: string;
+  body: string;
+  route: string | null;
+  read_at: string | null;
+  acked_at: string | null;
+  created_at: string;
+}
+
+export interface AppAlertsResponse {
+  items: AppAlertItem[];
+  latest_id: number;
+  unread_count: number;
+}

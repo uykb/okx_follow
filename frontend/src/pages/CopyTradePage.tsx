@@ -15,6 +15,8 @@ import {
   X,
 } from "lucide-react";
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
+import { confirmBiometricIfEnabled } from "@/lib/native";
+import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { RollingNumber } from "@/components/motion/RollingNumber";
@@ -120,7 +122,13 @@ export function CopyTradePage() {
   });
 
   const resetCircuitMutation = useMutation({
-    mutationFn: api.resetRiskCircuit,
+    mutationFn: async () => {
+      const auth = await confirmBiometricIfEnabled("解除自动熔断", "请验证身份以恢复自动跟单");
+      if (!auth.authenticated) {
+        throw new Error(auth.reason || "身份验证未通过");
+      }
+      return api.resetRiskCircuit();
+    },
     onSuccess: async () => {
       setRiskFeedback("已解除自动熔断");
       emitIsland({ message: "已解除自动熔断", tone: "success" });
@@ -151,7 +159,13 @@ export function CopyTradePage() {
   });
 
   const emergencyCloseMutation = useMutation({
-    mutationFn: () => api.emergencyClose(),
+    mutationFn: async () => {
+      const auth = await confirmBiometricIfEnabled("紧急一键全平", "高危操作：请验证身份以撤单并市价全平");
+      if (!auth.authenticated) {
+        throw new Error(auth.reason || "身份验证未通过");
+      }
+      return api.emergencyClose();
+    },
     onSuccess: async (res) => {
       const msg = `紧急平仓完成：成功 ${res.closed.length} 个，失败 ${res.failed.length} 个`;
       setRiskFeedback(msg);
@@ -328,22 +342,6 @@ export function CopyTradePage() {
         (copyRules.symbol_whitelist?.length ?? 0) > 0 ||
         (copyRules.symbol_blacklist?.length ?? 0) > 0)
   );
-
-  const isAnyConfirmPending =
-    pauseMutation.isPending ||
-    resetCircuitMutation.isPending ||
-    emergencyCloseMutation.isPending;
-
-  useEffect(() => {
-    if (!pendingConfirm) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isAnyConfirmPending) {
-        setPendingConfirm(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pendingConfirm, isAnyConfirmPending]);
 
   const isCircuitBroken = Boolean(riskStatus?.circuit_broken || status?.circuit_broken);
   const isManualPaused = Boolean(riskStatus?.manual_paused || status?.manual_paused);
@@ -1340,19 +1338,14 @@ export function CopyTradePage() {
         </>
       )}
 
-      {pendingConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
-          onClick={() => {
-            if (!confirmModalMeta[pendingConfirm].isPending) {
-              setPendingConfirm(null);
-            }
-          }}
-        >
-          <div
-            className="glass-panel animate-modal-in w-full max-w-md rounded-2xl p-5 sm:p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <BottomSheet
+        open={Boolean(pendingConfirm)}
+        onClose={() => setPendingConfirm(null)}
+        title={pendingConfirm ? confirmModalMeta[pendingConfirm].title : undefined}
+        disabled={pendingConfirm ? confirmModalMeta[pendingConfirm].isPending : false}
+      >
+        {pendingConfirm && (
+          <div className="space-y-4">
             <div className="flex items-start gap-3.5">
               <div
                 className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
@@ -1363,14 +1356,9 @@ export function CopyTradePage() {
               >
                 <AlertTriangle className="w-5 h-5" />
               </div>
-              <div className="space-y-1.5 pt-0.5">
-                <h3 className="text-base font-bold text-gray-900 dark:text-white">
-                  {confirmModalMeta[pendingConfirm].title}
-                </h3>
-                <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300">
-                  {confirmModalMeta[pendingConfirm].description}
-                </p>
-              </div>
+              <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 pt-1">
+                {confirmModalMeta[pendingConfirm].description}
+              </p>
             </div>
 
             {confirmModalMeta[pendingConfirm].requireCheckbox && (
@@ -1438,8 +1426,8 @@ export function CopyTradePage() {
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </BottomSheet>
     </div>
   );
 }

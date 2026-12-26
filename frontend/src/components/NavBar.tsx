@@ -1,29 +1,23 @@
-import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import {
-  getNativeAlertsEnabled,
-  isNativeApp,
-  setNativeAlertsEnabled,
-  startNativeAlertService,
-  stopNativeAlertService,
-} from "@/lib/native";
+import { clearQueryCache } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 import {
   Activity,
   Bell,
-  BellOff,
   Bot,
   Grid3x3,
   LayoutDashboard,
   LogOut,
   Moon,
   RefreshCw,
+  Settings,
   Sun,
 } from "lucide-react";
+import { useState } from "react";
 
 export function NavBar() {
   const location = useLocation();
@@ -31,19 +25,8 @@ export function NavBar() {
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [alertsEnabled, setAlertsEnabled] = useState(true);
-  const native = isNativeApp();
 
-  useEffect(() => {
-    if (!native) return;
-    let active = true;
-    getNativeAlertsEnabled().then((val) => {
-      if (active) setAlertsEnabled(val);
-    });
-    return () => {
-      active = false;
-    };
-  }, [native]);
+  const isLogin = location.pathname === "/login";
 
   const { isSuccess } = useQuery({
     queryKey: ["health"],
@@ -57,7 +40,7 @@ export function NavBar() {
     queryFn: api.getCopyTradeStatus,
     staleTime: 10000,
     retry: false,
-    enabled: location.pathname !== "/login",
+    enabled: !isLogin,
   });
 
   const { data: martinState } = useQuery({
@@ -65,8 +48,19 @@ export function NavBar() {
     queryFn: api.getMartinState,
     staleTime: 10000,
     retry: false,
-    enabled: location.pathname !== "/login",
+    enabled: !isLogin,
   });
+
+  const { data: alertsData } = useQuery({
+    queryKey: ["appAlerts"],
+    queryFn: () => api.getAppAlerts({ since_id: 0, limit: 50 }),
+    refetchInterval: 10000,
+    staleTime: 5000,
+    retry: false,
+    enabled: !isLogin,
+  });
+
+  const unreadCount = alertsData?.unread_count ?? 0;
 
   const activeNavHref =
     [
@@ -74,12 +68,13 @@ export function NavBar() {
       { href: "/positions", matchPaths: ["/positions", "/traders", "/logs", "/signals"] },
       { href: "/copytrade", matchPaths: ["/copytrade"] },
       { href: "/martin", matchPaths: ["/martin"] },
+      { href: "/settings", matchPaths: ["/settings"] },
     ].find((item) => item.matchPaths.includes(location.pathname))?.href ?? "";
 
   const desktopSpring = useSpringIndicator<HTMLElement>(activeNavHref);
   const mobileSpring = useSpringIndicator<HTMLElement>(activeNavHref);
 
-  if (location.pathname === "/login") {
+  if (isLogin) {
     return null;
   }
 
@@ -140,6 +135,14 @@ export function NavBar() {
       matchPaths: ["/martin"],
       dot: martinDot,
     },
+    {
+      href: "/settings",
+      desktopLabel: "设置",
+      mobileLabel: "设置",
+      icon: Settings,
+      matchPaths: ["/settings"],
+      dot: null,
+    },
   ];
 
   const isItemActive = (paths: string[]) => paths.includes(location.pathname);
@@ -149,26 +152,6 @@ export function NavBar() {
     await queryClient.invalidateQueries();
     emitIsland({ message: "全局数据已刷新", tone: "success", durationMs: 1800 });
     setTimeout(() => setIsRefreshing(false), 500);
-  };
-
-  const handleToggleAlerts = async () => {
-    const next = !alertsEnabled;
-    await setNativeAlertsEnabled(next);
-    if (next) {
-      const res = await startNativeAlertService();
-      if (res.permissionGranted === false) {
-        setAlertsEnabled(false);
-        await setNativeAlertsEnabled(false);
-        emitIsland({ message: "请在系统设置中允许通知权限", tone: "warning", durationMs: 2600 });
-        return;
-      }
-      setAlertsEnabled(true);
-      emitIsland({ message: "已开启本机实时提醒", tone: "success", durationMs: 1800 });
-    } else {
-      await stopNativeAlertService();
-      setAlertsEnabled(false);
-      emitIsland({ message: "已关闭本机实时提醒", tone: "info", durationMs: 1800 });
-    }
   };
 
   const handleToggleTheme = () => {
@@ -183,6 +166,7 @@ export function NavBar() {
     } catch {
       // ignore logout error
     } finally {
+      await clearQueryCache();
       queryClient.clear();
       navigate("/login");
     }
@@ -250,52 +234,6 @@ export function NavBar() {
           </div>
 
           <div className="flex items-center space-x-2 text-xs">
-            {native && (
-              <button
-                onClick={handleToggleAlerts}
-                className={`p-1.5 rounded-lg border transition-colors flex items-center justify-center ${
-                  alertsEnabled
-                    ? "border-[#a3e9cb] bg-[#eafaf3] text-[#008a52] dark:border-[#00c076]/35 dark:bg-[#00c076]/15 dark:text-[#00c076]"
-                    : "border-surface-border hover:bg-surface-hover text-gray-400 dark:text-gray-500"
-                }`}
-                title={alertsEnabled ? "本机实时提醒已开启（点击关闭）" : "本机实时提醒已关闭（点击开启）"}
-                aria-label="切换本机提醒"
-              >
-                {alertsEnabled ? (
-                  <Bell className="w-3.5 h-3.5" />
-                ) : (
-                  <BellOff className="w-3.5 h-3.5" />
-                )}
-              </button>
-            )}
-
-            <button
-              onClick={handleToggleTheme}
-              className="p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors flex items-center justify-center"
-              title={theme === "dark" ? "切换为浅色风格" : "切换为深色风格"}
-              aria-label="切换主题风格"
-            >
-              {theme === "dark" ? (
-                <Sun className="w-3.5 h-3.5 text-amber-400" />
-              ) : (
-                <Moon className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            <button
-              onClick={handleManualRefresh}
-              disabled={isRefreshing}
-              className="p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors flex items-center justify-center"
-              title="即刻刷新全局数据"
-              aria-label="刷新全局数据"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${
-                  isRefreshing ? "animate-spin text-black dark:text-white" : ""
-                }`}
-              />
-            </button>
-
             <div
               className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono font-bold ${
                 isSuccess
@@ -314,9 +252,54 @@ export function NavBar() {
               <span>{isSuccess ? "LIVE" : "OFFLINE"}</span>
             </div>
 
+            <Link
+              to="/alerts"
+              aria-label={unreadCount > 0 ? `提醒中心（${unreadCount} 条未读）` : "提醒中心"}
+              title="提醒中心"
+              className={`relative p-1.5 rounded-lg border transition-colors flex items-center justify-center ${
+                location.pathname === "/alerts"
+                  ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+                  : "border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white"
+              }`}
+            >
+              <Bell className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              {unreadCount > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-[#f6465d] text-white text-[9px] font-mono font-bold leading-none flex items-center justify-center ring-2 ring-surface">
+                  {unreadCount > 99 ? "99+" : unreadCount}
+                </span>
+              )}
+            </Link>
+
+            <button
+              onClick={handleToggleTheme}
+              className="hidden md:flex p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors items-center justify-center"
+              title={theme === "dark" ? "切换为浅色风格" : "切换为深色风格"}
+              aria-label="切换主题风格"
+            >
+              {theme === "dark" ? (
+                <Sun className="w-3.5 h-3.5 text-amber-400" />
+              ) : (
+                <Moon className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <button
+              onClick={handleManualRefresh}
+              disabled={isRefreshing}
+              className="hidden md:flex p-1.5 rounded-lg border border-surface-border hover:bg-surface-hover text-gray-600 dark:text-gray-300 hover:text-black dark:hover:text-white transition-colors items-center justify-center"
+              title="即刻刷新全局数据"
+              aria-label="刷新全局数据"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  isRefreshing ? "animate-spin text-black dark:text-white" : ""
+                }`}
+              />
+            </button>
+
             <button
               onClick={handleLogout}
-              className="p-1.5 text-gray-500 dark:text-gray-400 hover:text-red-600 dark:hover:text-[#f6465d] hover:bg-red-50 dark:hover:bg-[#f6465d]/10 rounded-lg transition-colors border border-surface-border hover:border-red-200 dark:hover:border-[#f6465d]/30 flex items-center justify-center"
+              className="hidden md:flex p-1.5 text-gray-500 dark:text-gray-400 hover:text-red-600 dark:hover:text-[#f6465d] hover:bg-red-50 dark:hover:bg-[#f6465d]/10 rounded-lg transition-colors border border-surface-border hover:border-red-200 dark:hover:border-[#f6465d]/30 items-center justify-center"
               title="退出认证会话"
               aria-label="退出认证会话"
             >
@@ -326,11 +309,11 @@ export function NavBar() {
         </div>
       </header>
 
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 pointer-events-none px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
+      <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 pointer-events-none px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
         <nav
           ref={mobileSpring.containerRef}
           aria-label="主导航"
-          className="relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid grid-cols-4 gap-1"
+          className="relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid grid-cols-5 gap-0.5"
         >
           {mobileSpring.ready && (
             <span

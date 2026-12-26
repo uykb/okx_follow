@@ -1,21 +1,61 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { Preferences } from "@capacitor/preferences";
 import { StatusBar, Style } from "@capacitor/status-bar";
 
+export interface AlertServiceStatus {
+  enabled: boolean;
+  running: boolean;
+  permissionGranted: boolean;
+  lastAlertId: number;
+  lastHttpCode: number;
+  lastError: string;
+  ignoringBatteryOptimizations: boolean;
+}
+
+export interface SecurityPrefs {
+  biometricAvailable: boolean;
+  biometricEnabled: boolean;
+  privacyScreenEnabled: boolean;
+}
+
+export interface AppInfo {
+  versionName: string;
+  versionCode: number;
+  packageName: string;
+  ignoringBatteryOptimizations: boolean;
+}
+
+export interface BiometricAuthResult {
+  authenticated: boolean;
+  reason?: string;
+}
+
 interface AlertBridgePlugin {
   setSystemBarTheme(options: { dark: boolean }): Promise<{ ok: boolean }>;
+  saveSecureToken(options: { token: string }): Promise<{ ok: boolean }>;
+  getSecureToken(): Promise<{ token: string | null }>;
+  clearSecureToken(): Promise<{ ok: boolean }>;
   startAlertService(options: {
     apiBase: string;
     token: string;
   }): Promise<{ running: boolean; permissionGranted?: boolean }>;
   stopAlertService(): Promise<{ running: boolean }>;
-  getAlertStatus(): Promise<{
-    enabled: boolean;
-    running: boolean;
-    permissionGranted: boolean;
-    lastAlertId: number;
-  }>;
+  getAlertStatus(): Promise<AlertServiceStatus>;
+  setPrivacyScreen(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
+  getSecurityPrefs(): Promise<SecurityPrefs>;
+  setBiometricLock(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
+  authenticateBiometric(options: {
+    title?: string;
+    subtitle?: string;
+  }): Promise<BiometricAuthResult>;
+  getAppInfo(): Promise<AppInfo>;
+  openBatterySettings(): Promise<{ ok: boolean }>;
+  consumePendingRoute(): Promise<{ route: string | null }>;
+  addListener(
+    eventName: "deepLink",
+    listenerFunc: (event: { route: string }) => void
+  ): Promise<PluginListenerHandle>;
 }
 
 const AlertBridge = registerPlugin<AlertBridgePlugin>("AlertBridge");
@@ -23,9 +63,14 @@ const AlertBridge = registerPlugin<AlertBridgePlugin>("AlertBridge");
 const API_BASE_KEY = "okx_api_base";
 const AUTH_TOKEN_KEY = "okx_auth_token";
 const ALERTS_ENABLED_KEY = "okx_native_alerts_enabled";
+const DEVICE_ID_KEY = "okx_device_id";
+
+const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.2.0";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
+let cachedDeviceId: string | null = null;
+let cachedAppVersion: string = WEB_APP_VERSION;
 
 export function isNativeApp(): boolean {
   try {
@@ -35,26 +80,142 @@ export function isNativeApp(): boolean {
   }
 }
 
+export function getAppPlatform(): string {
+  if (!isNativeApp()) return "web";
+  try {
+    return Capacitor.getPlatform() || "android";
+  } catch {
+    return "android";
+  }
+}
+
 export function normalizeApiBase(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
+}
+
+function generateDeviceId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // ignore randomUUID errors
+  }
+  return `dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function getOrCreateDeviceId(): string {
+  if (cachedDeviceId) return cachedDeviceId;
+  const generated = generateDeviceId();
+  cachedDeviceId = generated;
+  if (isNativeApp()) {
+    void Preferences.set({ key: DEVICE_ID_KEY, value: generated }).catch(() => {});
+  } else {
+    try {
+      localStorage.setItem(DEVICE_ID_KEY, generated);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return generated;
+}
+
+export function getDeviceName(): string {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  if (isNativeApp()) {
+    const androidModelMatch = ua.match(/Android\s+[\d.]+;\s*([^;)]+?)(?:\s+Build\/|\))/i);
+    if (androidModelMatch?.[1]) {
+      const model = androidModelMatch[1].replace(/[^\x20-\x7E]/g, "").trim();
+      if (model && model.toLowerCase() !== "wv") {
+        return `${model} (App)`.slice(0, 64);
+      }
+    }
+    return "Android App";
+  }
+  if (/iPhone/i.test(ua)) return "iPhone Web";
+  if (/iPad/i.test(ua)) return "iPad Web";
+  if (/Android/i.test(ua)) return "Android Web";
+  if (/Windows/i.test(ua)) return "Windows Browser";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "macOS Browser";
+  if (/Linux/i.test(ua)) return "Linux Browser";
+  return "Web Browser";
+}
+
+export function getCachedAppVersion(): string {
+  return cachedAppVersion;
 }
 
 export async function hydrateNativeStorage(): Promise<void> {
   const envDefault = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
   try {
     if (isNativeApp()) {
-      const [baseRes, tokenRes] = await Promise.all([
+      const [baseRes, legacyTokenRes, deviceRes] = await Promise.all([
         Preferences.get({ key: API_BASE_KEY }),
         Preferences.get({ key: AUTH_TOKEN_KEY }),
+        Preferences.get({ key: DEVICE_ID_KEY }),
       ]);
       cachedApiBase = normalizeApiBase(baseRes.value || envDefault);
-      cachedAuthToken = tokenRes.value?.trim() || null;
+
+      if (deviceRes.value?.trim()) {
+        cachedDeviceId = deviceRes.value.trim();
+      } else {
+        const created = generateDeviceId();
+        cachedDeviceId = created;
+        await Preferences.set({ key: DEVICE_ID_KEY, value: created }).catch(() => {});
+      }
+
+      // Secure token store is primary on native; transparently migrate legacy Preferences token.
+      const legacyToken = legacyTokenRes.value?.trim() || null;
+      let secureLoaded = false;
+      try {
+        const secureRes = await AlertBridge.getSecureToken();
+        const secureToken = secureRes?.token?.trim() || null;
+        if (secureToken) {
+          cachedAuthToken = secureToken;
+          secureLoaded = true;
+          if (legacyToken) {
+            await Preferences.remove({ key: AUTH_TOKEN_KEY }).catch(() => {});
+          }
+        } else if (legacyToken) {
+          await AlertBridge.saveSecureToken({ token: legacyToken });
+          await Preferences.remove({ key: AUTH_TOKEN_KEY }).catch(() => {});
+          cachedAuthToken = legacyToken;
+          secureLoaded = true;
+        } else {
+          cachedAuthToken = null;
+          secureLoaded = true;
+        }
+      } catch {
+        secureLoaded = false;
+      }
+
+      if (!secureLoaded) {
+        cachedAuthToken = legacyToken;
+      }
+
+      try {
+        const info = await AlertBridge.getAppInfo();
+        if (info?.versionName) {
+          cachedAppVersion = info.versionName;
+        }
+      } catch {
+        // ignore if plugin method unavailable
+      }
       return;
     }
+
     const localBase = localStorage.getItem(API_BASE_KEY);
     const localToken = localStorage.getItem(AUTH_TOKEN_KEY);
+    const localDevice = localStorage.getItem(DEVICE_ID_KEY);
     cachedApiBase = normalizeApiBase(localBase || envDefault);
     cachedAuthToken = localToken?.trim() || null;
+    if (localDevice?.trim()) {
+      cachedDeviceId = localDevice.trim();
+    } else {
+      const created = generateDeviceId();
+      cachedDeviceId = created;
+      localStorage.setItem(DEVICE_ID_KEY, created);
+    }
   } catch {
     cachedApiBase = envDefault;
   }
@@ -95,7 +256,21 @@ export async function setStoredAuthToken(token: string | null): Promise<void> {
   cachedAuthToken = cleaned;
   try {
     if (isNativeApp()) {
-      if (cleaned) {
+      let secureSaved = false;
+      try {
+        if (cleaned) {
+          await AlertBridge.saveSecureToken({ token: cleaned });
+        } else {
+          await AlertBridge.clearSecureToken();
+        }
+        secureSaved = true;
+      } catch {
+        secureSaved = false;
+      }
+
+      if (secureSaved) {
+        await Preferences.remove({ key: AUTH_TOKEN_KEY }).catch(() => {});
+      } else if (cleaned) {
         await Preferences.set({ key: AUTH_TOKEN_KEY, value: cleaned });
       } else {
         await Preferences.remove({ key: AUTH_TOKEN_KEY });
@@ -170,6 +345,165 @@ export async function stopNativeAlertService(): Promise<void> {
   } catch {
     // ignore bridge errors
   }
+}
+
+export async function getAlertServiceStatus(): Promise<AlertServiceStatus> {
+  const fallback: AlertServiceStatus = {
+    enabled: false,
+    running: false,
+    permissionGranted: false,
+    lastAlertId: 0,
+    lastHttpCode: 0,
+    lastError: "",
+    ignoringBatteryOptimizations: false,
+  };
+  if (!isNativeApp()) return fallback;
+  try {
+    const status = await AlertBridge.getAlertStatus();
+    return {
+      ...fallback,
+      ...status,
+    };
+  } catch {
+    return {
+      ...fallback,
+      lastError: "原生提醒服务桥接不可用",
+    };
+  }
+}
+
+export async function getAppInfo(): Promise<AppInfo> {
+  const fallback: AppInfo = {
+    versionName: cachedAppVersion || WEB_APP_VERSION,
+    versionCode: 0,
+    packageName: isNativeApp() ? "com.okx.sentinel" : "web",
+    ignoringBatteryOptimizations: false,
+  };
+  if (!isNativeApp()) return fallback;
+  try {
+    const info = await AlertBridge.getAppInfo();
+    if (info?.versionName) {
+      cachedAppVersion = info.versionName;
+    }
+    return { ...fallback, ...info };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function getSecurityPrefs(): Promise<SecurityPrefs> {
+  const fallback: SecurityPrefs = {
+    biometricAvailable: false,
+    biometricEnabled: false,
+    privacyScreenEnabled: false,
+  };
+  if (!isNativeApp()) return fallback;
+  try {
+    const prefs = await AlertBridge.getSecurityPrefs();
+    return { ...fallback, ...prefs };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function setBiometricLock(enabled: boolean): Promise<{ enabled: boolean }> {
+  if (!isNativeApp()) return { enabled: false };
+  try {
+    return await AlertBridge.setBiometricLock({ enabled });
+  } catch {
+    return { enabled: false };
+  }
+}
+
+export async function setPrivacyScreen(enabled: boolean): Promise<{ enabled: boolean }> {
+  if (!isNativeApp()) return { enabled: false };
+  try {
+    return await AlertBridge.setPrivacyScreen({ enabled });
+  } catch {
+    return { enabled: false };
+  }
+}
+
+export async function authenticateBiometric(options?: {
+  title?: string;
+  subtitle?: string;
+}): Promise<BiometricAuthResult> {
+  if (!isNativeApp()) {
+    return { authenticated: true, reason: "web" };
+  }
+  try {
+    return await AlertBridge.authenticateBiometric({
+      title: options?.title || "身份验证",
+      subtitle: options?.subtitle || "请验证生物识别以继续操作",
+    });
+  } catch (err: any) {
+    return { authenticated: false, reason: err?.message || "生物识别校验失败" };
+  }
+}
+
+export async function confirmBiometricIfEnabled(
+  title: string,
+  subtitle: string
+): Promise<BiometricAuthResult> {
+  if (!isNativeApp()) {
+    return { authenticated: true, reason: "web" };
+  }
+  const prefs = await getSecurityPrefs();
+  if (!prefs.biometricEnabled || !prefs.biometricAvailable) {
+    return { authenticated: true, reason: "disabled" };
+  }
+  return authenticateBiometric({ title, subtitle });
+}
+
+export async function openBatterySettings(): Promise<{ ok: boolean }> {
+  if (!isNativeApp()) return { ok: false };
+  try {
+    return await AlertBridge.openBatterySettings();
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function consumePendingRoute(): Promise<string | null> {
+  if (!isNativeApp()) return null;
+  try {
+    const res = await AlertBridge.consumePendingRoute();
+    const route = res?.route?.trim();
+    return route || null;
+  } catch {
+    return null;
+  }
+}
+
+export function onNativeDeepLink(cb: (route: string) => void): () => void {
+  if (!isNativeApp()) return () => {};
+  let disposed = false;
+  let listenerHandle: PluginListenerHandle | null = null;
+
+  AlertBridge.addListener("deepLink", (event) => {
+    const route = event?.route?.trim();
+    if (!disposed && route) {
+      cb(route);
+    }
+  })
+    .then((handle) => {
+      if (disposed) {
+        void handle.remove();
+      } else {
+        listenerHandle = handle;
+      }
+    })
+    .catch(() => {
+      // ignore if native listener unavailable
+    });
+
+  return () => {
+    disposed = true;
+    if (listenerHandle) {
+      void listenerHandle.remove();
+      listenerHandle = null;
+    }
+  };
 }
 
 export async function triggerHapticImpact(
