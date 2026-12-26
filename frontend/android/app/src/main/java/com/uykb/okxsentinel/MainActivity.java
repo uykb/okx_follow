@@ -1,11 +1,14 @@
 package com.uykb.okxsentinel;
 
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
@@ -27,6 +30,11 @@ public class MainActivity extends BridgeActivity {
 
         Window window = getWindow();
         if (window != null) {
+            if (SecureTokenStore.isPrivacyScreenEnabled(this)) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
             window.getDecorView().setBackgroundColor(bgColor);
             WindowInsetsControllerCompat controller =
                     WindowCompat.getInsetsController(window, window.getDecorView());
@@ -44,11 +52,70 @@ public class MainActivity extends BridgeActivity {
                 Insets insets = windowInsets.getInsets(
                         WindowInsetsCompat.Type.systemBars()
                                 | WindowInsetsCompat.Type.displayCutout()
+                                | WindowInsetsCompat.Type.ime()
                 );
                 view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
                 return WindowInsetsCompat.CONSUMED;
             });
             ViewCompat.requestApplyInsets(contentView);
         }
+
+        handleRouteIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleRouteIntent(intent);
+    }
+
+    private void handleRouteIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        String extraRoute = intent.getStringExtra(AlertForegroundService.EXTRA_ROUTE);
+        if (extraRoute != null && !extraRoute.trim().isEmpty()) {
+            intent.removeExtra(AlertForegroundService.EXTRA_ROUTE);
+            AlertBridgePlugin.deliverPendingRoute(extraRoute);
+            return;
+        }
+
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+            Uri data = intent.getData();
+            String scheme = getString(R.string.custom_url_scheme);
+            if (data != null && data.getScheme() != null && data.getScheme().equalsIgnoreCase(scheme)) {
+                String route = extractDeepLinkRoute(data);
+                intent.setData(null);
+                if (route != null) {
+                    AlertBridgePlugin.deliverPendingRoute(route);
+                }
+            }
+        }
+    }
+
+    private String extractDeepLinkRoute(Uri data) {
+        String host = data.getHost();
+        String path = data.getPath();
+        String query = data.getEncodedQuery();
+
+        StringBuilder route = new StringBuilder();
+        if (host != null && !host.isEmpty()) {
+            route.append('/').append(host);
+        }
+        if (path != null && !path.isEmpty() && !"/".equals(path)) {
+            if (!path.startsWith("/")) {
+                route.append('/');
+            }
+            route.append(path);
+        }
+        if (route.length() == 0) {
+            route.append('/');
+        }
+        if (query != null && !query.isEmpty()) {
+            route.append('?').append(query);
+        }
+        String result = route.toString();
+        return result.startsWith("//") ? null : result;
     }
 }
