@@ -206,6 +206,9 @@ export function SettingsPage() {
   const [leverageCapsInput, setLeverageCapsInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
   const [newAdminPwdInput, setNewAdminPwdInput] = useState("");
+  const [showOkxCreds, setShowOkxCreds] = useState(false);
+  const [showBinanceCreds, setShowBinanceCreds] = useState(false);
+  const [showPasswordEdit, setShowPasswordEdit] = useState(false);
   const [exchangeTestResult, setExchangeTestResult] = useState<ExchangeTestResponse | null>(null);
 
   // Alert preferences form
@@ -334,6 +337,9 @@ export function SettingsPage() {
       setBinanceSecretInput("");
       setCurrentPwdInput("");
       setNewAdminPwdInput("");
+      setShowOkxCreds(false);
+      setShowBinanceCreds(false);
+      setShowPasswordEdit(false);
       if (res.dual_position_mode === true) {
         emitIsland({
           message: "配置已热生效，但检测到币安双向持仓模式 (Hedge)，请改为单向持仓",
@@ -860,86 +866,129 @@ export function SettingsPage() {
         }
       >
         <div className="space-y-3 text-xs">
-          {/* Status summary */}
+          {/* Compact clickable exchange credential chips (tap to expand/edit) */}
           <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[10px] text-gray-400 block">OKX API</span>
-              <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block">
-                {systemConfig?.exchange_okx?.has_credentials
-                  ? systemConfig.exchange_okx.api_key_masked || "已配置"
-                  : "未配置"}
-              </span>
-            </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[10px] text-gray-400 block">币安合约 API</span>
-              <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block">
-                {systemConfig?.exchange_binance?.has_credentials
-                  ? systemConfig.exchange_binance.api_key_masked || "已配置"
-                  : "未配置"}
-              </span>
-            </div>
+            <button
+              type="button"
+              aria-expanded={showOkxCreds}
+              onClick={() => setShowOkxCreds((v) => !v)}
+              className={`rounded-xl border p-2.5 text-left transition-colors flex items-center justify-between gap-2 ${
+                showOkxCreds
+                  ? "bg-surface border-black dark:border-white ring-1 ring-black/10 dark:ring-white/15"
+                  : "bg-surface-subtle border-surface-border hover:bg-surface-hover"
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-7 h-7 rounded-lg bg-black dark:bg-white text-white dark:text-black text-[9px] font-extrabold tracking-tight flex items-center justify-center shrink-0">
+                  OKX
+                </span>
+                <div className="min-w-0">
+                  <span className="text-[10px] text-gray-400 block leading-tight">OKX API</span>
+                  <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
+                    {systemConfig?.exchange_okx?.has_credentials
+                      ? systemConfig.exchange_okx.api_key_masked || "已配置"
+                      : "未配置"}
+                  </span>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
+                  showOkxCreds ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            <button
+              type="button"
+              aria-expanded={showBinanceCreds}
+              onClick={() => setShowBinanceCreds((v) => !v)}
+              className={`rounded-xl border p-2.5 text-left transition-colors flex items-center justify-between gap-2 ${
+                showBinanceCreds
+                  ? "bg-surface border-black dark:border-white ring-1 ring-black/10 dark:ring-white/15"
+                  : "bg-surface-subtle border-surface-border hover:bg-surface-hover"
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-7 h-7 rounded-lg bg-[#f0b90b] text-black text-[9px] font-extrabold tracking-tight flex items-center justify-center shrink-0">
+                  BN
+                </span>
+                <div className="min-w-0">
+                  <span className="text-[10px] text-gray-400 block leading-tight">币安合约</span>
+                  <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
+                    {systemConfig?.exchange_binance?.has_credentials
+                      ? systemConfig.exchange_binance.api_key_masked || "已配置"
+                      : "未配置"}
+                  </span>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
+                  showBinanceCreds ? "rotate-180" : ""
+                }`}
+              />
+            </button>
           </div>
 
-          <p className="text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
-            以下配置保存在 R2 明文 <code className="font-mono">app.db</code> 的 <code className="font-mono">runtime_configs</code> 表，修改后立即热生效并同步 R2（密钥留空表示保持原值）。
-          </p>
-
-          {/* OKX credentials */}
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2">
-            <div className="font-semibold text-gray-900 dark:text-white">OKX 凭证（仅需只读）</div>
-            <input
-              type="text"
-              value={okxApiKeyInput}
-              onChange={(e) => setOkxApiKeyInput(e.target.value)}
-              placeholder={
-                systemConfig?.exchange_okx?.has_credentials
-                  ? "OKX API Key（留空保持原值）"
-                  : "OKX API Key"
-              }
-              className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-            />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {/* OKX credentials (hidden until icon/card tapped) */}
+          {showOkxCreds && (
+            <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2 animate-fade-in">
+              <div className="font-semibold text-gray-900 dark:text-white">OKX 凭证（仅需只读）</div>
               <input
-                type="password"
-                value={okxSecretInput}
-                onChange={(e) => setOkxSecretInput(e.target.value)}
-                placeholder="Secret Key（留空保持原值）"
+                type="text"
+                value={okxApiKeyInput}
+                onChange={(e) => setOkxApiKeyInput(e.target.value)}
+                placeholder={
+                  systemConfig?.exchange_okx?.has_credentials
+                    ? "OKX API Key（留空保持原值）"
+                    : "OKX API Key"
+                }
+                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  value={okxSecretInput}
+                  onChange={(e) => setOkxSecretInput(e.target.value)}
+                  placeholder="Secret Key（留空保持原值）"
+                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+                />
+                <input
+                  type="password"
+                  value={okxPassphraseInput}
+                  onChange={(e) => setOkxPassphraseInput(e.target.value)}
+                  placeholder="Passphrase（留空保持原值）"
+                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Binance credentials (hidden until icon/card tapped) */}
+          {showBinanceCreds && (
+            <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2 animate-fade-in">
+              <div className="font-semibold text-gray-900 dark:text-white">
+                币安合约凭证（禁开提现 + 绑白名单 IP）
+              </div>
+              <input
+                type="text"
+                value={binanceApiKeyInput}
+                onChange={(e) => setBinanceApiKeyInput(e.target.value)}
+                placeholder={
+                  systemConfig?.exchange_binance?.has_credentials
+                    ? "Binance API Key（留空保持原值）"
+                    : "Binance API Key"
+                }
                 className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
               />
               <input
                 type="password"
-                value={okxPassphraseInput}
-                onChange={(e) => setOkxPassphraseInput(e.target.value)}
-                placeholder="Passphrase（留空保持原值）"
+                value={binanceSecretInput}
+                onChange={(e) => setBinanceSecretInput(e.target.value)}
+                placeholder="Binance Secret Key（留空保持原值）"
                 className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
               />
             </div>
-          </div>
-
-          {/* Binance credentials */}
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2">
-            <div className="font-semibold text-gray-900 dark:text-white">
-              币安合约凭证（禁开提现 + 绑白名单 IP）
-            </div>
-            <input
-              type="text"
-              value={binanceApiKeyInput}
-              onChange={(e) => setBinanceApiKeyInput(e.target.value)}
-              placeholder={
-                systemConfig?.exchange_binance?.has_credentials
-                  ? "Binance API Key（留空保持原值）"
-                  : "Binance API Key"
-              }
-              className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-            />
-            <input
-              type="password"
-              value={binanceSecretInput}
-              onChange={(e) => setBinanceSecretInput(e.target.value)}
-              placeholder="Binance Secret Key（留空保持原值）"
-              className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-            />
-          </div>
+          )}
 
           {/* Core copytrade strategy */}
           <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2.5">
@@ -1005,27 +1054,39 @@ export function SettingsPage() {
             </label>
           </div>
 
-          {/* Admin password change */}
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2">
-            <div className="font-semibold text-gray-900 dark:text-white">
-              修改管理员密码（可选，PBKDF2 哈希入库）
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input
-                type="password"
-                value={currentPwdInput}
-                onChange={(e) => setCurrentPwdInput(e.target.value)}
-                placeholder="当前管理员密码"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+          {/* Admin password change (collapsed by default) */}
+          <div className="rounded-xl bg-surface-subtle border border-surface-border overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={showPasswordEdit}
+              onClick={() => setShowPasswordEdit((v) => !v)}
+              className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-hover transition-colors"
+            >
+              <span className="font-semibold text-gray-900 dark:text-white">修改管理员密码</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
+                  showPasswordEdit ? "rotate-180" : ""
+                }`}
               />
-              <input
-                type="password"
-                value={newAdminPwdInput}
-                onChange={(e) => setNewAdminPwdInput(e.target.value)}
-                placeholder="新密码（至少 8 位）"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-            </div>
+            </button>
+            {showPasswordEdit && (
+              <div className="px-3 pb-3 pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2 border-t border-surface-border/70 animate-fade-in">
+                <input
+                  type="password"
+                  value={currentPwdInput}
+                  onChange={(e) => setCurrentPwdInput(e.target.value)}
+                  placeholder="当前管理员密码"
+                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+                />
+                <input
+                  type="password"
+                  value={newAdminPwdInput}
+                  onChange={(e) => setNewAdminPwdInput(e.target.value)}
+                  placeholder="新密码（至少 8 位）"
+                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
+                />
+              </div>
+            )}
           </div>
 
           {exchangeTestResult && (

@@ -46,11 +46,6 @@ export function LoginPage() {
   const [checkingServer, setCheckingServer] = useState(false);
   const [setupCode, setSetupCode] = useState("");
   const [newAdminPassword, setNewAdminPassword] = useState("");
-  const [okxKey, setOkxKey] = useState("");
-  const [okxSecret, setOkxSecret] = useState("");
-  const [okxPassphrase, setOkxPassphrase] = useState("");
-  const [bnKey, setBnKey] = useState("");
-  const [bnSecret, setBnSecret] = useState("");
 
   const probeServerMode = useCallback(async (urlInput: string) => {
     const cleaned = normalizeApiBase(urlInput);
@@ -113,11 +108,6 @@ export function LoginPage() {
         await api.bootstrap({
           setup_code: setupCode.trim(),
           admin_password: newAdminPassword.trim(),
-          okx_api_key: okxKey.trim() || undefined,
-          okx_secret_key: okxSecret.trim() || undefined,
-          okx_passphrase: okxPassphrase.trim() || undefined,
-          binance_api_key: bnKey.trim() || undefined,
-          binance_secret_key: bnSecret.trim() || undefined,
         });
         queryClient.setQueryData(["auth", "me"], { authenticated: true });
         navigate(from, { replace: true });
@@ -207,7 +197,7 @@ export function LoginPage() {
               <span>检测到全新数据库，请先完成初始化（仅需一次）</span>
             </div>
             <p className="leading-relaxed">
-              请在 Koyeb 启动日志中查找 <code className="font-mono font-bold">setup_code</code>，并设置管理员登录密码。交易所 API 可留空，稍后在设置页录入。
+              请在 Koyeb 启动日志中查找 <code className="font-mono font-bold">setup_code</code>，并设置管理员登录密码。
             </p>
             {serverPublicIp && (
               <div className="pt-1 border-t border-amber-200/70 dark:border-amber-500/25 flex items-center justify-between gap-2">
@@ -310,49 +300,6 @@ export function LoginPage() {
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
-                </div>
-              </div>
-
-              <div className="pt-2 border-t border-surface-border space-y-2">
-                <p className="text-[11px] font-semibold text-gray-500 dark:text-gray-400">
-                  可选：立即填入交易所 API（也可初始化后在设置页录入）
-                </p>
-                <div className="grid grid-cols-1 gap-2">
-                  <input
-                    type="text"
-                    value={okxKey}
-                    onChange={(e) => setOkxKey(e.target.value)}
-                    placeholder="OKX API Key（可选）"
-                    className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-xl text-xs font-mono text-gray-900 dark:text-white"
-                  />
-                  <input
-                    type="password"
-                    value={okxSecret}
-                    onChange={(e) => setOkxSecret(e.target.value)}
-                    placeholder="OKX Secret Key（可选）"
-                    className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-xl text-xs font-mono text-gray-900 dark:text-white"
-                  />
-                  <input
-                    type="password"
-                    value={okxPassphrase}
-                    onChange={(e) => setOkxPassphrase(e.target.value)}
-                    placeholder="OKX Passphrase（可选）"
-                    className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-xl text-xs font-mono text-gray-900 dark:text-white"
-                  />
-                  <input
-                    type="text"
-                    value={bnKey}
-                    onChange={(e) => setBnKey(e.target.value)}
-                    placeholder="币安合约 API Key（可选，严禁提现权限）"
-                    className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-xl text-xs font-mono text-gray-900 dark:text-white"
-                  />
-                  <input
-                    type="password"
-                    value={bnSecret}
-                    onChange={(e) => setBnSecret(e.target.value)}
-                    placeholder="币安合约 Secret Key（可选）"
-                    className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-xl text-xs font-mono text-gray-900 dark:text-white"
-                  />
                 </div>
               </div>
             </div>
