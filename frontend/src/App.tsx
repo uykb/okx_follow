@@ -18,6 +18,8 @@ import { formatGMT8Time } from "@/lib/date";
 import {
   authenticateBiometric,
   consumePendingRoute,
+  getAppInfo,
+  getAutoCheckUpdateEnabled,
   getNativeAlertsEnabled,
   getSecurityPrefs,
   getStoredApiBase,
@@ -229,6 +231,7 @@ function NativeLifecycleBridge() {
   const [unlocking, setUnlocking] = useState(false);
   const [lockError, setLockError] = useState<string | null>(null);
   const coldCheckDoneRef = useRef(false);
+  const updateCheckDoneRef = useRef(false);
 
   const attemptUnlock = useCallback(async () => {
     setUnlocking(true);
@@ -274,6 +277,52 @@ function NativeLifecycleBridge() {
     })();
     return () => {
       cancelled = true;
+    };
+  }, [location.pathname]);
+
+  // Cold-start silent update check (native only, respects toggle)
+  useEffect(() => {
+    if (!isNativeApp() || updateCheckDoneRef.current) return;
+    if (location.pathname === "/login" || !getStoredAuthToken()) return;
+    updateCheckDoneRef.current = true;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const autoCheck = await getAutoCheckUpdateEnabled();
+        if (!autoCheck || cancelled) return;
+        const [localInfo, remote] = await Promise.all([
+          getAppInfo(),
+          api.checkAppUpdate(false),
+        ]);
+        if (cancelled || !remote?.version) return;
+        const parse = (v: string) =>
+          v
+            .replace(/^v/i, "")
+            .split("-")[0]
+            .split(".")
+            .map((n) => parseInt(n, 10) || 0);
+        const pa = parse(remote.version);
+        const pb = parse(localInfo.versionName || "0.2.0");
+        const len = Math.max(pa.length, pb.length);
+        let diff = 0;
+        for (let i = 0; i < len; i += 1) {
+          diff = (pa[i] || 0) - (pb[i] || 0);
+          if (diff !== 0) break;
+        }
+        if (diff > 0) {
+          emitIsland({
+            message: `发现新版本 v${remote.version}，前往设置页一键更新`,
+            tone: "info",
+            durationMs: 4500,
+          });
+        }
+      } catch {
+        // silent background check
+      }
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [location.pathname]);
 

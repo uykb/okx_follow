@@ -6,7 +6,7 @@
 
 - **高可靠信号采集与共享推送**：OKX REST 按交易员加锁轮询（活跃持仓 `>= 2` 突返空列表时 `1.5s` 二次复核防误平）+ OKX Public WS 实时价缓存（`25s` 鲜度、`45s` 僵尸重连）；后端共享 K 线中心与 `ETag`/`304` 协商缓存，全站响应启用 **gzip 压缩（自动排除 `text/event-stream` SSE）**。
 - **跟单规则、风控与补偿队列**：`copy_rules` 方向/黑白名单过滤（`REDUCE`/`CLOSE` 豁免）；有利价市价全跟、不利价市价+限价拆单；4 层防漏平（错误传播、`dedup_id` 防冲突、平仓重试、孤儿仓位与 `okx_` 挂单清扫）；支持 `PUT /api/v1/copytrade/risk` 调整风控阈值、人工暂停/连败熔断及 `outbox_jobs` 死信队列 **retry/dismiss**。
-- **`HYPEUSDT` 马丁网格（双向隔离）**：首仓余额 `6%`（下限 `6 USDT`）Maker 挂单超时回退市价，建仓后布置 9 层安全买单与均价 `+0.80%` 全额止盈单；`martin_` 与 `okx_` 前缀严格隔离，私有 WS + REST `userTrades` 成交去重，前端 `klinecharts` 支持全屏横屏与鉴权 SSE 实时更新（切后台自动断连）。
+- **`HYPEUSDT` 马丁网格（双向隔离）**：首仓余额 `6%`（下限 `6 USDT`）Maker 挂单超时回退市价，建仓后布置 9 层安全买单与均价 `+0.80%` 全额止盈单；`martin_` 与 `okx_` 前缀严格隔离，私有 WS + REST `userTrades` 成交去重，前端精简 `klinecharts`（顶部固定 OHLCV 十字查价、`pan-y` 防误触、鉴权 SSE 实时更新与切后台断连）及独立滚动成交/日志列表。
 - **R2 快照与系统运维**：内置 AWS SigV4 同步 SQLite 至 Cloudflare R2（仅监控 Tier-1 关键状态变化，`1s` 防抖、`15s` 巡检、`3600s` 兜底，支持 Fail-Closed 启动校验与优雅停机 `wal_checkpoint(TRUNCATE)`）；提供 `GET /api/v1/system/diagnostics`、手动备份 `POST /api/v1/system/backup` 及运行期设置 `/api/v1/settings`（告警静音、静默时段）。
 - **独立 Android APK（P0/P1/P2）**：Capacitor 7 原生壳（`com.uykb.okxsentinel`）已移除废弃 PWA `sw.js`/`manifest.json`，全页面统一为 **移动端单列 / 平板双列响应式卡片**；原生层集成 **Keystore AES-GCM** 凭证加密、**生物识别锁（Biometric Lock）**、**防截屏（`FLAG_SECURE`）**、**Android 15 FGS `onTimeout` + `BootReceiver` + `NetworkCallback`** 保活恢复、**单色自适应图标与 App Shortcuts**、**应用内 APK 检查更新** 与 **环形缓冲崩溃日志导出**。
 
@@ -33,11 +33,11 @@ OKXgd/
 
 | 路径 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `GET /` · `GET /health` | 公开 | API 状态、版本兼容信息与 `data.r2_backup` 同步状态 |
+| `GET /` · `GET /health` | 公开 | API 状态、版本兼容、`public_ip`（支持 `?refresh_ip=1`）与 `data.r2_backup` |
 | `POST /api/auth/login` · `logout` · `GET /me` | 公开 / 登录 | `SHA-256` 双模会话（Bearer + `HttpOnly` Cookie） |
 | `GET /api/v1/auth/sessions` · `DELETE /:id` · `POST /auth/logout-all` | 已登录 | 多设备活跃会话查询、单设备下线与全部注销 |
 | `GET /api/v1/app/snapshot` | 已登录 | 首页聚合快照（交易员/跟单/马丁/告警计数），降低移动端轮询开销 |
-| `GET /api/v1/alerts` · `POST /read` · `/:id/ack` · `/test` · `GET /stream` | 已登录 | 告警中心、已读/确认、游标分页（`before_id`）与 SSE 延迟补拉恢复 |
+| `GET / DELETE /api/v1/alerts` · `DELETE /:id` · `POST /read` · `/:id/ack` · `/test` · `GET /stream` | 已登录 | 告警中心、单删/清理、已读/确认、游标分页（`before_id`）与 SSE 延迟补拉恢复 |
 | `GET / PUT /api/v1/settings` | 读 / `admin` | 运行期设置：告警静音、静默时段 |
 | `GET /api/v1/system/diagnostics` · `POST /api/v1/system/backup` | `admin` | 系统诊断快照与手动触发 R2 备份 |
 | `GET / POST /api/v1/traders` · `PATCH / DELETE /:id` · `POST /:id/sync` | 读 / `admin` | 监控交易员、轮询周期与手动同步 |

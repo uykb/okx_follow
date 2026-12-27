@@ -420,7 +420,7 @@ async fn get_copytrade_status(
     let risk_cfg = state.risk.get_config().await;
     let ws_status = state.okx_ws.status().await;
 
-    let s = &state.settings;
+    let s = state.config.snapshot();
     Ok(Json(ResponseEnvelope::ok(json!({
         "enabled": s.binance_copy_trade_enabled,
         "manual_paused": risk_cfg.manual_paused,

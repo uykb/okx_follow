@@ -17,6 +17,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::{
+    config_store::{BootMode, BootstrapInput},
     db::{get_datetime, row_to_audit_log},
     error::AppError,
     models::{AuditLog, PageResult, ResponseEnvelope},
@@ -234,6 +235,9 @@ pub async fn require_auth(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
+    if state.config.boot_mode() == BootMode::SetupRequired {
+        return Err(AppError::upstream(503, "系统尚未完成首次初始化，请先在登录页完成设置"));
+    }
     let Some(session) = lookup_valid_session(&state.pool, req.headers()).await else {
         return Err(AppError::unauthorized(
             401,
@@ -301,6 +305,9 @@ async fn login(
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
 ) -> Result<Response, AppError> {
+    if state.config.boot_mode() == BootMode::SetupRequired {
+        return Err(AppError::upstream(503, "系统尚未完成首次初始化，请先完成初始化向导"));
+    }
     let ip = extract_client_ip(&headers);
     if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
         return Err(AppError::rate_limit(format!(
@@ -309,15 +316,7 @@ async fn login(
     }
 
     let trimmed = payload.password.trim();
-    let role_match = if !trimmed.is_empty() && trimmed == state.settings.admin_password.trim() {
-        Some(("admin", "admin"))
-    } else if !state.settings.viewer_password.trim().is_empty()
-        && trimmed == state.settings.viewer_password.trim()
-    {
-        Some(("viewer", "viewer"))
-    } else {
-        None
-    };
+    let role_match = state.config.verify_login_password(trimmed);
 
     let Some((username, role)) = role_match else {
         let fails = state.login_limiter.record_failure(&ip).await;
@@ -341,17 +340,123 @@ async fn login(
     };
 
     state.login_limiter.clear(&ip).await;
+    issue_session_response(
+        &state,
+        &headers,
+        username,
+        role,
+        payload.device_name.as_deref(),
+        payload.device_id.as_deref(),
+        payload.platform.as_deref(),
+        payload.app_version.as_deref(),
+        "LOGIN",
+        "认证成功",
+    )
+    .await
+}
 
+#[derive(Deserialize)]
+pub struct BootstrapPayload {
+    pub setup_code: String,
+    pub admin_password: String,
+    pub viewer_password: Option<String>,
+    pub okx_api_key: Option<String>,
+    pub okx_secret_key: Option<String>,
+    pub okx_passphrase: Option<String>,
+    pub binance_api_key: Option<String>,
+    pub binance_secret_key: Option<String>,
+    pub device_name: Option<String>,
+    pub device_id: Option<String>,
+    pub platform: Option<String>,
+    pub app_version: Option<String>,
+}
+
+async fn bootstrap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<BootstrapPayload>,
+) -> Result<Response, AppError> {
+    let ip = extract_client_ip(&headers);
+    if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
+        return Err(AppError::rate_limit(format!(
+            "验证失败次数过多，请在 {rem_sec} 秒后重试"
+        )));
+    }
+    let res = state
+        .config
+        .complete_bootstrap(
+            &state.pool,
+            BootstrapInput {
+                setup_code: payload.setup_code,
+                admin_password: payload.admin_password,
+                viewer_password: payload.viewer_password,
+                okx_api_key: payload.okx_api_key,
+                okx_secret_key: payload.okx_secret_key,
+                okx_passphrase: payload.okx_passphrase,
+                binance_api_key: payload.binance_api_key,
+                binance_secret_key: payload.binance_secret_key,
+            },
+        )
+        .await;
+    if let Err(err) = res {
+        if matches!(
+            err,
+            AppError::Business {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ) {
+            state.login_limiter.record_failure(&ip).await;
+        }
+        return Err(err);
+    }
+    state.login_limiter.clear(&ip).await;
+    state.binance_client.invalidate_caches().await;
+    if state.r2_backup.is_enabled() {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "bootstrap").await {
+            tracing::warn!(error = %err, "Initial R2 backup after bootstrap failed");
+        }
+    }
+    issue_session_response(
+        &state,
+        &headers,
+        "admin",
+        "admin",
+        payload.device_name.as_deref(),
+        payload.device_id.as_deref(),
+        payload.platform.as_deref(),
+        payload.app_version.as_deref(),
+        "BOOTSTRAP",
+        "首次初始化成功",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn issue_session_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    username: &str,
+    role: &str,
+    body_device_name: Option<&str>,
+    body_device_id: Option<&str>,
+    body_platform: Option<&str>,
+    body_app_version: Option<&str>,
+    audit_action: &str,
+    msg: &str,
+) -> Result<Response, AppError> {
+    let ip = extract_client_ip(headers);
+    let cfg = state.config.snapshot();
     let raw_token = generate_random_token();
     let token_hash = hash_session_token(&raw_token);
     let now = Utc::now();
     let now_str = now.to_rfc3339();
-    let ttl_days = state.settings.session_ttl_days.clamp(1, 90);
+    let ttl_days = cfg.session_ttl_days.clamp(1, 90);
     let expires_at = now + Duration::days(ttl_days);
-    let device_name = resolve_device_meta(payload.device_name.as_deref(), &headers, "x-device-name", 128);
-    let device_id = resolve_device_meta(payload.device_id.as_deref(), &headers, "x-device-id", 128);
-    let platform = resolve_device_meta(payload.platform.as_deref(), &headers, "x-app-platform", 32);
-    let app_version = resolve_device_meta(payload.app_version.as_deref(), &headers, "x-app-version", 32);
+    let device_name = resolve_device_meta(body_device_name, headers, "x-device-name", 128);
+    let device_id = resolve_device_meta(body_device_id, headers, "x-device-id", 128);
+    let platform = resolve_device_meta(body_platform, headers, "x-app-platform", 32);
+    let app_version = resolve_device_meta(body_app_version, headers, "x-app-version", 32);
 
     sqlx::query(
         r#"
@@ -382,7 +487,7 @@ async fn login(
         username,
         role,
         Some(&ip),
-        "LOGIN",
+        audit_action,
         "auth",
         None,
         None,
@@ -391,7 +496,7 @@ async fn login(
     )
     .await;
 
-    let secure_attr = if state.settings.cookie_secure {
+    let secure_attr = if cfg.cookie_secure {
         "; Secure"
     } else {
         ""
@@ -405,7 +510,7 @@ async fn login(
         StatusCode::OK,
         Json(json!({
             "code": 0,
-            "msg": "认证成功",
+            "msg": msg,
             "data": {
                 "authenticated": true,
                 "username": username,
@@ -448,7 +553,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
             .await;
     }
 
-    let secure_attr = if state.settings.cookie_secure {
+    let secure_attr = if state.config.snapshot().cookie_secure {
         "; Secure"
     } else {
         ""
@@ -551,6 +656,7 @@ async fn list_audit_logs(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/login", post(login))
+        .route("/bootstrap", post(bootstrap))
         .route("/logout", post(logout))
         .route("/me", get(me))
 }

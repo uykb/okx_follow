@@ -3524,7 +3524,7 @@ async fn test_r2_backup_roundtrip_fingerprint_and_fail_closed() {
     // Restore from mock R2 and verify critical state survived.
     let outcome = restore_if_missing(&settings, &db_path).await;
     match outcome {
-        RestoreOutcome::Restored { bytes, sha256 } => {
+        RestoreOutcome::Restored { bytes, sha256, .. } => {
             assert!(bytes >= 4096);
             assert_eq!(sha256.len(), 64);
         }
@@ -5709,4 +5709,626 @@ async fn test_p2_cursor_pagination_and_kline_etag() {
         .unwrap()
         .to_string();
     assert_ne!(new_etag, etag);
+}
+
+#[test]
+fn test_sentinel_boot_pack_parse_crc_and_override() {
+    use okx_sentinel_backend::config::{
+        pack_sentinel_boot, parse_sentinel_boot, SentinelBootPayload, Settings,
+    };
+
+    let payload = SentinelBootPayload {
+        ep: "https://acct.r2.cloudflarestorage.com/".to_string(),
+        bk: "okx-sentinel".to_string(),
+        ak: "AK_TEST_123456".to_string(),
+        sk: "SK_SECRET_abcdef".to_string(),
+        reg: "auto".to_string(),
+        obj: "/okx-sentinel/app.db".to_string(),
+        req: true,
+    };
+    let packed = pack_sentinel_boot(&payload).expect("pack succeeds");
+    assert!(packed.starts_with("okxs1:"));
+
+    let parsed = parse_sentinel_boot(&packed).expect("parse succeeds");
+    assert_eq!(parsed.ep, "https://acct.r2.cloudflarestorage.com");
+    assert_eq!(parsed.bk, "okx-sentinel");
+    assert_eq!(parsed.ak, "AK_TEST_123456");
+    assert_eq!(parsed.sk, "SK_SECRET_abcdef");
+    assert_eq!(parsed.obj, "okx-sentinel/app.db");
+    assert!(parsed.req);
+
+    // 1-char tamper must fail CRC32 check
+    let mut chars: Vec<char> = packed.chars().collect();
+    let last_idx = chars.len() - 1;
+    chars[last_idx] = if chars[last_idx] == 'A' { 'B' } else { 'A' };
+    let tampered: String = chars.into_iter().collect();
+    let err = parse_sentinel_boot(&tampered).unwrap_err();
+    assert!(err.contains("checksum invalid"), "unexpected err: {err}");
+
+    // Single R2_BUCKET override applies on top of SENTINEL_BOOT
+    static ENV_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = ENV_MU.lock().unwrap();
+    let prev_boot = std::env::var("SENTINEL_BOOT").ok();
+    let prev_bk = std::env::var("R2_BUCKET").ok();
+    std::env::set_var("SENTINEL_BOOT", &packed);
+    std::env::set_var("R2_BUCKET", "override-bucket");
+    let loaded = Settings::from_env_checked().expect("from_env_checked succeeds");
+    match prev_boot {
+        Some(v) => std::env::set_var("SENTINEL_BOOT", v),
+        None => std::env::remove_var("SENTINEL_BOOT"),
+    }
+    match prev_bk {
+        Some(v) => std::env::set_var("R2_BUCKET", v),
+        None => std::env::remove_var("R2_BUCKET"),
+    }
+    assert_eq!(loaded.r2_boot_source, "sentinel_boot");
+    assert_eq!(loaded.r2_bucket, "override-bucket");
+    assert_eq!(loaded.r2_endpoint, "https://acct.r2.cloudflarestorage.com");
+    assert!(loaded.r2_require_restore);
+}
+
+#[tokio::test]
+async fn test_pbkdf2_hash_verify_and_sql_plain_reset() {
+    use okx_sentinel_backend::config_store::{
+        hash_password, upsert_pretty_config, verify_password, AuthCredentialsConfig, ConfigStore,
+        KEY_AUTH_CREDENTIALS,
+    };
+
+    let h = hash_password("StrongPass!2026").unwrap();
+    assert!(h.starts_with("pbkdf2-sha256$"));
+    assert!(verify_password("StrongPass!2026", &h));
+    assert!(!verify_password("WrongPass", &h));
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("pbkdf2.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    // Simulate a user opening app.db in DB Browser and setting admin_password_plain
+    let creds = AuthCredentialsConfig {
+        admin_password_hash: h,
+        viewer_password_hash: String::new(),
+        admin_password_plain: Some("SqlResetPass!99".to_string()),
+        viewer_password_plain: None,
+    };
+    upsert_pretty_config(&pool, KEY_AUTH_CREDENTIALS, &creds, true, "sqlite_gui")
+        .await
+        .unwrap();
+
+    let mut s = test_settings("sqlite::memory:");
+    s.app_env = "production".to_string();
+    let store = ConfigStore::from_settings(s);
+    let report = store.hydrate_from_db(&pool).await.unwrap();
+    assert!(report.password_reset_applied);
+    assert!(report.mutated);
+    assert_eq!(
+        store.verify_login_password("SqlResetPass!99"),
+        Some(("admin", "admin"))
+    );
+    assert_eq!(store.verify_login_password("StrongPass!2026"), None);
+
+    // Verify plaintext field was stripped in SQLite
+    let raw: String = sqlx::query_scalar("SELECT value_json FROM runtime_configs WHERE key = ?1")
+        .bind(KEY_AUTH_CREDENTIALS)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!raw.contains("SqlResetPass!99"));
+    assert!(!raw.contains("admin_password_plain"));
+}
+
+#[tokio::test]
+async fn test_legacy_env_migration_and_r2_only_reboot() {
+    use okx_sentinel_backend::config_store::{BootMode, ConfigStore};
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_file = tmp_dir.path().join("mig.db");
+    let db_url = format!("sqlite://{}", db_file.to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+
+    // First boot with legacy env vars
+    let mut legacy = test_settings(&db_url);
+    legacy.app_env = "production".to_string();
+    legacy.env_admin_password_explicit = true;
+    legacy.admin_password = "LegacyStrongPassword1!".to_string();
+    legacy.binance_api_key = "BN_KEY_MIG".to_string();
+    legacy.binance_secret_key = "BN_SEC_MIG".to_string();
+    legacy.okx_api_key = "OKX_KEY_MIG".to_string();
+    legacy.okx_secret_key = "OKX_SEC_MIG".to_string();
+    legacy.okx_passphrase = "OKX_PASS_MIG".to_string();
+    legacy.binance_notional_multiplier = 25.0;
+
+    let store1 = ConfigStore::from_settings(legacy);
+    let r1 = store1.hydrate_from_db(&pool).await.unwrap();
+    assert!(r1.migrated_from_env);
+    assert_eq!(r1.boot_mode, Some(BootMode::Ready));
+
+    // Second boot with ZERO exchange/password env vars (only DB remains)
+    let mut bare = test_settings(&db_url);
+    bare.app_env = "production".to_string();
+    bare.env_admin_password_explicit = false;
+    bare.admin_password = "okx2026admin".to_string();
+    bare.binance_api_key.clear();
+    bare.binance_secret_key.clear();
+    bare.okx_api_key.clear();
+    bare.okx_secret_key.clear();
+    bare.okx_passphrase.clear();
+    bare.binance_notional_multiplier = 1.0;
+
+    let store2 = ConfigStore::from_settings(bare);
+    let r2 = store2.hydrate_from_db(&pool).await.unwrap();
+    assert!(!r2.migrated_from_env);
+    assert_eq!(r2.boot_mode, Some(BootMode::Ready));
+    let snap = store2.snapshot();
+    assert_eq!(snap.binance_api_key, "BN_KEY_MIG");
+    assert_eq!(snap.okx_passphrase, "OKX_PASS_MIG");
+    assert_eq!(snap.binance_notional_multiplier, 25.0);
+    assert_eq!(
+        store2.verify_login_password("LegacyStrongPassword1!"),
+        Some(("admin", "admin"))
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
+    use okx_sentinel_backend::{
+        config_store::{BootMode, ConfigStore},
+        services::r2_backup::R2BackupService,
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_file = tmp_dir.path().join("setup.db");
+    let db_url = format!("sqlite://{}", db_file.to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+
+    let mut s = test_settings(&db_url);
+    s.app_env = "production".to_string();
+    s.env_admin_password_explicit = false;
+    s.admin_password = "okx2026admin".to_string();
+    s.r2_endpoint = "http://127.0.0.1:9".to_string();
+    s.r2_bucket = "bkt".to_string();
+    s.r2_access_key_id = "ak".to_string();
+    s.r2_secret_access_key = "sk".to_string();
+
+    let config = Arc::new(ConfigStore::from_settings(s));
+    let report = config.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(report.boot_mode, Some(BootMode::SetupRequired));
+    let setup_code = report.setup_code.expect("setup_code generated");
+
+    // In SetupRequired, R2 upload must refuse cleanly without touching network
+    let r2 = R2BackupService::with_config(pool.clone(), config.clone(), None);
+    assert!(!r2.sync_if_needed(true, "startup").await.unwrap());
+
+    let state = AppState::build_with_config(pool.clone(), config.clone());
+    let app = build_router(state);
+
+    // /health reports setup_required
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let h_json: Value =
+        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(h_json["boot_mode"], "setup_required");
+
+    // Wrong setup code rejected
+    let bad_boot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "setup_code": "WRONG123", "admin_password": "NewAdminPassword!" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_boot.status(), StatusCode::UNAUTHORIZED);
+
+    // Correct setup code initializes once and returns session token
+    let ok_boot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "setup_code": setup_code,
+                        "admin_password": "NewAdminPassword!",
+                        "binance_api_key": "BN_INIT_KEY",
+                        "binance_secret_key": "BN_INIT_SEC"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_boot.status(), StatusCode::OK);
+    let ok_json: Value =
+        serde_json::from_slice(&ok_boot.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(ok_json["data"]["token"].as_str().unwrap().len() > 16);
+    assert_eq!(config.boot_mode(), BootMode::Ready);
+    assert_eq!(config.snapshot().binance_api_key, "BN_INIT_KEY");
+
+    // Repeat bootstrap must fail (one-shot)
+    let second_boot = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/bootstrap")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "setup_code": setup_code, "admin_password": "AnotherPassword!" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_boot.status(), StatusCode::CONFLICT);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_r2_runtime_config_fingerprint_and_if_match_412_conflict_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use okx_sentinel_backend::{
+        config_store::{upsert_pretty_config, ConfigStore},
+        services::{
+            notifier::AppNotifier,
+            r2_backup::{restore_if_missing, R2BackupService, RestoreOutcome},
+        },
+    };
+    use tokio::sync::RwLock;
+
+    #[derive(Clone, Default)]
+    struct EtagS3 {
+        objects: Arc<RwLock<HashMap<String, (Vec<u8>, String, Option<String>)>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    async fn mock_put(
+        AxumState(st): AxumState<EtagS3>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap) {
+        let mut guard = st.objects.write().await;
+        if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+            let current_etag = guard.get(&key).map(|(_, e, _)| e.as_str());
+            if current_etag != Some(if_match) {
+                return (StatusCode::PRECONDITION_FAILED, HeaderMap::new());
+            }
+        }
+        let n = st.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let etag = format!("\"etag-{n}\"");
+        let sha = headers
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        guard.insert(key, (body.to_vec(), etag.clone(), sha));
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert("etag", etag.parse().unwrap());
+        (StatusCode::OK, resp_h)
+    }
+
+    async fn mock_get(
+        AxumState(st): AxumState<EtagS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let guard = st.objects.read().await;
+        match guard.get(&key) {
+            Some((bytes, etag, sha)) => {
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                if let Some(s) = sha {
+                    h.insert("x-amz-meta-sha256", s.parse().unwrap());
+                }
+                (StatusCode::OK, h, bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    let mock_s3 = EtagS3::default();
+    let app = Router::new()
+        .route("/*key", put(mock_put).get(mock_get))
+        .with_state(mock_s3.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_file = tmp_dir.path().join("app.db");
+    let db_path = db_file.to_string_lossy().to_string();
+    let db_url = format!("sqlite://{db_path}");
+
+    let mut s = test_settings(&db_url);
+    s.r2_endpoint = format!("http://{addr}");
+    s.r2_bucket = "bkt".to_string();
+    s.r2_access_key_id = "ak".to_string();
+    s.r2_secret_access_key = "sk".to_string();
+    s.r2_object_key = "okx-sentinel/app.db".to_string();
+
+    let pool = create_pool(&db_url).await.unwrap();
+    let cfg = Arc::new(ConfigStore::from_settings(s.clone()));
+    let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
+    let svc = R2BackupService::with_config(pool.clone(), cfg.clone(), Some(notifier));
+
+    // Initial upload -> etag-1
+    assert!(svc.sync_if_needed(false, "initial").await.unwrap());
+    assert_eq!(svc.status().await.remote_etag.as_deref(), Some("\"etag-1\""));
+
+    // Updating runtime_configs MUST flip Tier-1 fingerprint and upload etag-2
+    upsert_pretty_config(&pool, "custom_note", &json!({ "k": 1 }), false, "admin")
+        .await
+        .unwrap();
+    assert!(svc.sync_if_needed(false, "config").await.unwrap());
+    assert_eq!(svc.status().await.remote_etag.as_deref(), Some("\"etag-2\""));
+
+    // Simulate external manual upload changing remote ETag to "etag-external"
+    mock_s3.objects.write().await.insert(
+        "bkt/okx-sentinel/app.db".to_string(),
+        (b"SQLite format 3\0manual".to_vec(), "\"etag-external\"".to_string(), None),
+    );
+
+    // Next sync MUST fail with 412 conflict and leave remote bytes untouched
+    upsert_pretty_config(&pool, "custom_note", &json!({ "k": 2 }), false, "admin")
+        .await
+        .unwrap();
+    let err = svc.sync_if_needed(false, "poll").await.unwrap_err();
+    assert!(err.contains("412"), "expected 412 message, got: {err}");
+    assert!(svc.status().await.conflict_detected);
+    assert_eq!(
+        mock_s3.objects.read().await.get("bkt/okx-sentinel/app.db").unwrap().1,
+        "\"etag-external\""
+    );
+    // Conflict alert recorded in app_notifications
+    let alert_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM app_notifications WHERE title LIKE '%R2 备份冲突%' OR body LIKE '%412%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(alert_cnt >= 1, "expected conflict alert notification");
+
+    // Explicit manual_force bypasses If-Match and clears conflict flag
+    assert!(svc.sync_if_needed(true, "manual_force").await.unwrap());
+    assert!(!svc.status().await.conflict_detected);
+
+    // Verify restore_if_missing captures ETag
+    pool.close().await;
+    drop(svc);
+    let _ = std::fs::remove_file(&db_file);
+    let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    let _ = std::fs::remove_file(format!("{db_path}-shm"));
+    match restore_if_missing(&s, &db_path).await {
+        RestoreOutcome::Restored { etag, .. } => assert!(etag.is_some()),
+        other => panic!("expected Restored, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_system_config_api_masking_hot_reload_and_password_change() {
+    use okx_sentinel_backend::config_store::ConfigStore;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("syscfg.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut s = test_settings(&db_url);
+    s.app_env = "production".to_string();
+    s.env_admin_password_explicit = true;
+    s.admin_password = "OldAdminPassword1".to_string();
+    s.binance_api_key.clear();
+    s.binance_secret_key.clear();
+
+    let cfg = Arc::new(ConfigStore::from_settings(s));
+    cfg.hydrate_from_db(&pool).await.unwrap();
+
+    let state = AppState::build_with_config(pool.clone(), cfg.clone());
+    assert!(!state.binance.has_credentials());
+    let app = build_router(state.clone());
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "OldAdminPassword1" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+
+    // Update Binance keys, multiplier, and admin password live
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/system/config")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_binance": {
+                            "api_key": "BN_HOT_KEY_1234567890",
+                            "secret_key": "BN_HOT_SECRET_XYZ"
+                        },
+                        "copytrade_strategy": {
+                            "enabled": true,
+                            "target_trader_codes": ["TRADER_LIVE"],
+                            "notional_multiplier": 15.5
+                        },
+                        "password_change": {
+                            "current_password": "OldAdminPassword1",
+                            "new_admin_password": "NewAdminPassword2"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_json: Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        put_json["data"]["exchange_binance"]["api_key_masked"],
+        "BN_H••••7890"
+    );
+    assert!(!put_json.to_string().contains("BN_HOT_SECRET_XYZ"));
+
+    // Hot-reload took effect immediately without restart!
+    assert!(state.binance.has_credentials());
+    assert_eq!(state.config.snapshot().binance_notional_multiplier, 15.5);
+    assert!(state.copytrade.is_trader_target("TRADER_LIVE"));
+
+    // GET never leaks secret values
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/config")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_txt = String::from_utf8(
+        get_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!get_txt.contains("BN_HOT_SECRET_XYZ"));
+    assert!(!get_txt.contains("NewAdminPassword2"));
+    assert!(!get_txt.contains("pbkdf2-sha256"));
+
+    // Old password fails, new password succeeds
+    let old_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "OldAdminPassword1" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+
+    let new_login = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "password": "NewAdminPassword2" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_login.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_app_update_discovery_helpers_and_fallback() {
+    use okx_sentinel_backend::api::system::{
+        is_allowed_github_download_url, parse_github_repo_slug, select_best_apk_asset,
+    };
+
+    assert_eq!(
+        parse_github_repo_slug("https://github.com/uykb/okx_follow/releases/latest"),
+        "uykb/okx_follow"
+    );
+    assert_eq!(
+        parse_github_repo_slug("https://github.com/acme/custom-repo.git"),
+        "acme/custom-repo"
+    );
+    assert_eq!(parse_github_repo_slug("https://example.com/foo"), "uykb/okx_follow");
+
+    assert!(is_allowed_github_download_url(
+        "https://github.com/uykb/okx_follow/releases/download/v0.3.0/app-release.apk"
+    ));
+    assert!(is_allowed_github_download_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/123"
+    ));
+    assert!(!is_allowed_github_download_url(
+        "http://github.com/uykb/okx_follow/releases/download/v0.3.0/app.apk"
+    ));
+    assert!(!is_allowed_github_download_url(
+        "https://evil.example.com/app-release.apk"
+    ));
+    assert!(!is_allowed_github_download_url("https://127.0.0.1/secret"));
+
+    let assets = vec![
+        json!({
+            "name": "okx-sentinel-v0.3.0-debug.apk",
+            "browser_download_url": "https://github.com/uykb/okx_follow/releases/download/v0.3.0/okx-sentinel-v0.3.0-debug.apk",
+            "size": 1000
+        }),
+        json!({
+            "name": "okx-sentinel-v0.3.0-release.apk",
+            "browser_download_url": "https://github.com/uykb/okx_follow/releases/download/v0.3.0/okx-sentinel-v0.3.0-release.apk",
+            "size": 2048
+        }),
+        json!({
+            "name": "okx-sentinel-v0.3.0-release.apk.sha256",
+            "browser_download_url": "https://github.com/uykb/okx_follow/releases/download/v0.3.0/okx-sentinel-v0.3.0-release.apk.sha256",
+            "size": 64
+        }),
+    ];
+    let (name, url, size, sha_url) = select_best_apk_asset(&assets).expect("picks release apk");
+    assert_eq!(name, "okx-sentinel-v0.3.0-release.apk");
+    assert!(url.ends_with("okx-sentinel-v0.3.0-release.apk"));
+    assert_eq!(size, 2048);
+    assert!(sha_url.unwrap().ends_with(".sha256"));
 }

@@ -10,7 +10,11 @@ use sha2::Sha256;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::sleep;
 
-use crate::{collectors::limiter::AsyncRateLimiter, config::Settings};
+use crate::{
+    collectors::limiter::AsyncRateLimiter,
+    config::Settings,
+    config_store::ConfigStore,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -238,9 +242,7 @@ pub fn calculate_order_quantity(
 }
 
 pub struct BinanceFuturesClient {
-    api_key: String,
-    secret_key: String,
-    base_url: String,
+    config: Arc<ConfigStore>,
     client: Client,
     rate_limiter: Arc<AsyncRateLimiter>,
     time_state: Mutex<(i64, i64)>, // (offset_ms, last_synced_epoch_sec)
@@ -252,6 +254,10 @@ pub struct BinanceFuturesClient {
 
 impl BinanceFuturesClient {
     pub fn new(settings: &Settings) -> Self {
+        Self::with_config(Arc::new(ConfigStore::from_settings(settings.clone())))
+    }
+
+    pub fn with_config(config: Arc<ConfigStore>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
@@ -260,9 +266,7 @@ impl BinanceFuturesClient {
             .unwrap_or_else(|_| Client::new());
 
         Self {
-            api_key: settings.binance_api_key.clone(),
-            secret_key: settings.binance_secret_key.clone(),
-            base_url: settings.binance_futures_base_url.clone(),
+            config,
             client,
             rate_limiter: Arc::new(AsyncRateLimiter::new(20, 1.0)),
             time_state: Mutex::new((0, 0)),
@@ -273,6 +277,12 @@ impl BinanceFuturesClient {
         }
     }
 
+    pub async fn invalidate_caches(&self) {
+        *self.time_state.lock().await = (0, 0);
+        *self.exchange_info_cache.write().await = (0, HashMap::new());
+        self.leverage_bracket_cache.write().await.clear();
+    }
+
     pub async fn sync_server_time(&self, force: bool) -> i64 {
         let mut guard = self.time_state.lock().await;
         let now_sec = Utc::now().timestamp();
@@ -280,7 +290,8 @@ impl BinanceFuturesClient {
             return guard.0;
         }
         let local_before = Utc::now().timestamp_millis();
-        let url = format!("{}/fapi/v1/time", self.base_url);
+        let base_url = self.config.snapshot().binance_futures_base_url.clone();
+        let url = format!("{base_url}/fapi/v1/time");
         if let Ok(resp) = self.client.get(&url).send().await {
             let local_after = Utc::now().timestamp_millis();
             if resp.status().is_success() {
@@ -324,8 +335,9 @@ impl BinanceFuturesClient {
             .collect::<Vec<_>>()
             .join("&");
 
+        let secret_key = self.config.snapshot().binance_secret_key.clone();
         let mut mac =
-            HmacSha256::new_from_slice(self.secret_key.as_bytes()).expect("HMAC accepts any key");
+            HmacSha256::new_from_slice(secret_key.as_bytes()).expect("HMAC accepts any key");
         mac.update(query_string.as_bytes());
         let signature = hex::encode(mac.finalize().into_bytes());
         pairs.push(("signature".to_string(), signature));
@@ -347,13 +359,14 @@ impl BinanceFuturesClient {
     }
 
     async fn signed_get(&self, path: &str, params: &[(&str, String)]) -> Result<Value, String> {
-        let url = format!("{}{}", self.base_url, path);
+        let cfg = self.config.snapshot();
+        let url = format!("{}{}", cfg.binance_futures_base_url, path);
         self.rate_limiter.acquire().await;
         let signed = self.sign_params(params).await;
         let mut resp = self
             .client
             .get(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
+            .header("X-MBX-APIKEY", &cfg.binance_api_key)
             .query(&signed)
             .send()
             .await
@@ -370,7 +383,7 @@ impl BinanceFuturesClient {
             resp = self
                 .client
                 .get(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .query(&retry_signed)
                 .send()
                 .await
@@ -389,7 +402,7 @@ impl BinanceFuturesClient {
             let retry_resp = self
                 .client
                 .get(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .query(&retry_signed)
                 .send()
                 .await
@@ -409,13 +422,14 @@ impl BinanceFuturesClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Value, (String, Value)> {
-        let url = format!("{}{}", self.base_url, path);
+        let cfg = self.config.snapshot();
+        let url = format!("{}{}", cfg.binance_futures_base_url, path);
         self.rate_limiter.acquire().await;
         let signed = self.sign_params(params).await;
         let mut resp = self
             .client
             .post(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
+            .header("X-MBX-APIKEY", &cfg.binance_api_key)
             .form(&signed)
             .send()
             .await
@@ -432,7 +446,7 @@ impl BinanceFuturesClient {
             resp = self
                 .client
                 .post(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .form(&retry_signed)
                 .send()
                 .await
@@ -451,7 +465,7 @@ impl BinanceFuturesClient {
             let retry_resp = self
                 .client
                 .post(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .form(&retry_signed)
                 .send()
                 .await
@@ -481,13 +495,14 @@ impl BinanceFuturesClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Value, (String, Value)> {
-        let url = format!("{}{}", self.base_url, path);
+        let cfg = self.config.snapshot();
+        let url = format!("{}{}", cfg.binance_futures_base_url, path);
         self.rate_limiter.acquire().await;
         let signed = self.sign_params(params).await;
         let mut resp = self
             .client
             .delete(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
+            .header("X-MBX-APIKEY", &cfg.binance_api_key)
             .query(&signed)
             .send()
             .await
@@ -504,7 +519,7 @@ impl BinanceFuturesClient {
             resp = self
                 .client
                 .delete(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .query(&retry_signed)
                 .send()
                 .await
@@ -523,7 +538,7 @@ impl BinanceFuturesClient {
             let retry_resp = self
                 .client
                 .delete(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .query(&retry_signed)
                 .send()
                 .await
@@ -553,13 +568,14 @@ impl BinanceFuturesClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Value, (String, Value)> {
-        let url = format!("{}{}", self.base_url, path);
+        let cfg = self.config.snapshot();
+        let url = format!("{}{}", cfg.binance_futures_base_url, path);
         self.rate_limiter.acquire().await;
         let signed = self.sign_params(params).await;
         let mut resp = self
             .client
             .put(&url)
-            .header("X-MBX-APIKEY", &self.api_key)
+            .header("X-MBX-APIKEY", &cfg.binance_api_key)
             .form(&signed)
             .send()
             .await
@@ -576,7 +592,7 @@ impl BinanceFuturesClient {
             resp = self
                 .client
                 .put(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .form(&retry_signed)
                 .send()
                 .await
@@ -595,7 +611,7 @@ impl BinanceFuturesClient {
             let retry_resp = self
                 .client
                 .put(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .form(&retry_signed)
                 .send()
                 .await
@@ -621,7 +637,8 @@ impl BinanceFuturesClient {
     }
 
     pub fn has_credentials(&self) -> bool {
-        !self.api_key.is_empty() && !self.secret_key.is_empty()
+        let cfg = self.config.snapshot();
+        !cfg.binance_api_key.is_empty() && !cfg.binance_secret_key.is_empty()
     }
 
     pub async fn get_account_balance(&self) -> Vec<Value> {
@@ -700,7 +717,8 @@ impl BinanceApi for BinanceFuturesClient {
                 }
             }
 
-            let url = format!("{}/fapi/v1/exchangeInfo", self.base_url);
+            let base_url = self.config.snapshot().binance_futures_base_url.clone();
+            let url = format!("{base_url}/fapi/v1/exchangeInfo");
             if let Ok(resp) = self.client.get(&url).send().await {
                 if resp.status().is_success() {
                     if let Ok(data) = resp.json::<Value>().await {
@@ -775,7 +793,8 @@ impl BinanceApi for BinanceFuturesClient {
     fn get_symbol_price(&self, symbol: &str) -> BoxFuture<'_, Option<Decimal>> {
         let sym = symbol.to_string();
         Box::pin(async move {
-            let url = format!("{}/fapi/v1/ticker/price", self.base_url);
+            let base_url = self.config.snapshot().binance_futures_base_url.clone();
+            let url = format!("{base_url}/fapi/v1/ticker/price");
             let resp = self
                 .client
                 .get(&url)
@@ -1160,7 +1179,8 @@ impl BinanceApi for BinanceFuturesClient {
         let iv = interval.trim().to_string();
         let lim = limit.clamp(1, 1000);
         Box::pin(async move {
-            let url = format!("{}/fapi/v1/klines", self.base_url);
+            let base_url = self.config.snapshot().binance_futures_base_url.clone();
+            let url = format!("{base_url}/fapi/v1/klines");
             let resp = self
                 .client
                 .get(&url)
@@ -1205,7 +1225,8 @@ impl BinanceApi for BinanceFuturesClient {
     fn get_mark_price(&self, symbol: &str) -> BoxFuture<'_, Option<Decimal>> {
         let sym = symbol.trim().to_uppercase();
         Box::pin(async move {
-            let url = format!("{}/fapi/v1/premiumIndex", self.base_url);
+            let base_url = self.config.snapshot().binance_futures_base_url.clone();
+            let url = format!("{base_url}/fapi/v1/premiumIndex");
             let resp = self
                 .client
                 .get(&url)
@@ -1225,15 +1246,16 @@ impl BinanceApi for BinanceFuturesClient {
 
     fn create_listen_key(&self) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move {
-            if !self.has_credentials() {
+            let cfg = self.config.snapshot();
+            if cfg.binance_api_key.is_empty() || cfg.binance_secret_key.is_empty() {
                 return Err("Missing Binance API credentials".to_string());
             }
             self.rate_limiter.acquire().await;
-            let url = format!("{}/fapi/v1/listenKey", self.base_url);
+            let url = format!("{}/fapi/v1/listenKey", cfg.binance_futures_base_url);
             let resp = self
                 .client
                 .post(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1252,15 +1274,16 @@ impl BinanceApi for BinanceFuturesClient {
     fn keepalive_listen_key(&self, listen_key: &str) -> BoxFuture<'_, Result<(), String>> {
         let lk = listen_key.to_string();
         Box::pin(async move {
-            if !self.has_credentials() || lk.is_empty() {
+            let cfg = self.config.snapshot();
+            if cfg.binance_api_key.is_empty() || cfg.binance_secret_key.is_empty() || lk.is_empty() {
                 return Ok(());
             }
             self.rate_limiter.acquire().await;
-            let url = format!("{}/fapi/v1/listenKey", self.base_url);
+            let url = format!("{}/fapi/v1/listenKey", cfg.binance_futures_base_url);
             let resp = self
                 .client
                 .put(&url)
-                .header("X-MBX-APIKEY", &self.api_key)
+                .header("X-MBX-APIKEY", &cfg.binance_api_key)
                 .query(&[("listenKey", &lk)])
                 .send()
                 .await
@@ -1275,6 +1298,11 @@ impl BinanceApi for BinanceFuturesClient {
     }
 
     fn ws_stream_base_url(&self) -> String {
-        "wss://fstream.binance.com/private".to_string()
+        let base = self.config.snapshot().binance_futures_base_url.to_ascii_lowercase();
+        if base.contains("testnet") || base.contains("binancefuture.com") {
+            "wss://stream.binancefuture.com".to_string()
+        } else {
+            "wss://fstream.binance.com/private".to_string()
+        }
     }
 }

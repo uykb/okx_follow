@@ -22,6 +22,7 @@ COPY --from=backend-builder /app/backend/target/release/okx-sentinel-backend /ap
 RUN mkdir -p /app/data
 
 ENV SERVER_HOST=0.0.0.0
+ENV APP_ENV=production
 ENV DATABASE_URL=sqlite:////app/data/app.db
 
 EXPOSE 8000

@@ -1,6 +1,8 @@
 use axum::{
-    extract::{Extension, State},
-    http::HeaderMap,
+    body::Body,
+    extract::{Extension, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -15,7 +17,15 @@ use crate::{
         auth::{extract_client_ip, record_audit_log, AuthSession},
         copytrade::reconcile_with_binance,
     },
-    config::Settings,
+    collectors::{binance::BinanceApi, okx::OKXExchangeAdapter},
+    config::{format_symbol_caps, parse_symbol_caps, Settings},
+    config_store::{
+        hash_password, mask_secret, upsert_pretty_config, AppReleaseRuntimeConfig,
+        AuthCredentialsConfig, ConfigStore, CopyTradeStrategyConfig, ExchangeBinanceConfig,
+        ExchangeOkxConfig, PollingRuntimeConfig, SecurityHttpConfig, KEY_APP_RELEASE,
+        KEY_AUTH_CREDENTIALS, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_OKX,
+        KEY_POLLING, KEY_SECURITY_HTTP,
+    },
     error::AppError,
     models::ResponseEnvelope,
     services::notifier::AlertPreferences,
@@ -64,6 +74,8 @@ impl AppReleaseSettings {
 pub struct PollingSettings {
     pub default_poll_interval: i64,
     pub r2_sync_interval_sec: u64,
+    #[serde(default)]
+    pub r2_max_backup_age_sec: Option<u64>,
 }
 
 impl PollingSettings {
@@ -71,6 +83,7 @@ impl PollingSettings {
         Self {
             default_poll_interval: settings.default_poll_interval,
             r2_sync_interval_sec: settings.r2_sync_interval_sec,
+            r2_max_backup_age_sec: Some(settings.r2_max_backup_age_sec),
         }
     }
 
@@ -80,6 +93,11 @@ impl PollingSettings {
         }
         if !(5..=300).contains(&self.r2_sync_interval_sec) {
             return Err("polling.r2_sync_interval_sec 必须在 5..=300 之间".to_string());
+        }
+        if let Some(age) = self.r2_max_backup_age_sec {
+            if !(60..=86400).contains(&age) {
+                return Err("polling.r2_max_backup_age_sec 必须在 60..=86400 之间".to_string());
+            }
         }
         Ok(())
     }
@@ -109,41 +127,11 @@ async fn load_runtime_config_json(pool: &SqlitePool, key: &str) -> Option<String
     row.try_get("value_json").ok()
 }
 
-async fn upsert_runtime_config(
-    pool: &SqlitePool,
-    key: &str,
-    value: &impl Serialize,
-    updated_by: &str,
-) -> Result<(), AppError> {
-    let value_json = serde_json::to_string(value)
-        .map_err(|e| AppError::Internal(format!("序列化配置失败: {e}")))?;
-    let now_str = Utc::now().to_rfc3339();
-    sqlx::query(
-        r#"
-        INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
-        VALUES (?1, ?2, 0, 1, ?3, ?4)
-        ON CONFLICT(key) DO UPDATE SET
-            value_json = excluded.value_json,
-            is_secret = 0,
-            version = runtime_configs.version + 1,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at
-        "#,
-    )
-    .bind(key)
-    .bind(&value_json)
-    .bind(updated_by)
-    .bind(&now_str)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 pub async fn load_effective_app_release(
     pool: &SqlitePool,
     settings: &Settings,
 ) -> AppReleaseSettings {
-    if let Some(raw) = load_runtime_config_json(pool, "app_release").await {
+    if let Some(raw) = load_runtime_config_json(pool, KEY_APP_RELEASE).await {
         if let Ok(parsed) = serde_json::from_str::<AppReleaseSettings>(&raw) {
             let norm = parsed.normalized();
             if norm.validate().is_ok() {
@@ -155,8 +143,11 @@ pub async fn load_effective_app_release(
 }
 
 async fn load_effective_polling(pool: &SqlitePool, settings: &Settings) -> PollingSettings {
-    if let Some(raw) = load_runtime_config_json(pool, "polling").await {
-        if let Ok(parsed) = serde_json::from_str::<PollingSettings>(&raw) {
+    if let Some(raw) = load_runtime_config_json(pool, KEY_POLLING).await {
+        if let Ok(mut parsed) = serde_json::from_str::<PollingSettings>(&raw) {
+            if parsed.r2_max_backup_age_sec.is_none() {
+                parsed.r2_max_backup_age_sec = Some(settings.r2_max_backup_age_sec);
+            }
             if parsed.validate().is_ok() {
                 return parsed;
             }
@@ -166,9 +157,10 @@ async fn load_effective_polling(pool: &SqlitePool, settings: &Settings) -> Polli
 }
 
 async fn load_runtime_settings(state: &AppState) -> RuntimeSettingsPayload {
+    let cfg = state.config.snapshot();
     let alerts = state.notifier.get_alert_prefs().await;
-    let app_release = load_effective_app_release(&state.pool, &state.settings).await;
-    let polling = load_effective_polling(&state.pool, &state.settings).await;
+    let app_release = load_effective_app_release(&state.pool, &cfg).await;
+    let polling = load_effective_polling(&state.pool, &cfg).await;
     RuntimeSettingsPayload {
         alerts,
         app_release,
@@ -179,6 +171,7 @@ async fn load_runtime_settings(state: &AppState) -> RuntimeSettingsPayload {
 async fn get_app_snapshot(
     State(state): State<AppState>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let cfg = state.config.snapshot();
     let now = Utc::now();
     let live_snap = reconcile_with_binance(&state).await;
 
@@ -235,12 +228,11 @@ async fn get_app_snapshot(
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
-    let dead_outbox_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD'",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
+    let dead_outbox_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD'")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
 
     let r2_backup = state.r2_backup.status().await;
 
@@ -254,7 +246,7 @@ async fn get_app_snapshot(
             "open_positions": traders_open_positions,
         },
         "copytrade": {
-            "enabled": state.settings.binance_copy_trade_enabled,
+            "enabled": cfg.binance_copy_trade_enabled,
             "manual_paused": risk_cfg.manual_paused,
             "circuit_broken": risk_cfg.circuit_broken,
             "open_count": copy_open_count,
@@ -299,7 +291,10 @@ async fn update_settings(
     let prev = load_runtime_settings(&state).await;
     let before = serde_json::to_value(&prev).ok();
 
-    let next_alerts = payload.alerts.unwrap_or_else(|| prev.alerts.clone()).normalized();
+    let next_alerts = payload
+        .alerts
+        .unwrap_or_else(|| prev.alerts.clone())
+        .normalized();
     next_alerts
         .validate()
         .map_err(|e| AppError::bad_request(42200, e))?;
@@ -312,7 +307,14 @@ async fn update_settings(
         .validate()
         .map_err(|e| AppError::bad_request(42200, e))?;
 
-    let next_polling = payload.polling.unwrap_or_else(|| prev.polling.clone());
+    let mut next_polling = payload.polling.unwrap_or_else(|| prev.polling.clone());
+    if next_polling.r2_max_backup_age_sec.is_none() {
+        next_polling.r2_max_backup_age_sec = Some(
+            prev.polling
+                .r2_max_backup_age_sec
+                .unwrap_or_else(|| state.config.snapshot().r2_max_backup_age_sec),
+        );
+    }
     next_polling
         .validate()
         .map_err(|e| AppError::bad_request(42200, e))?;
@@ -322,8 +324,20 @@ async fn update_settings(
         .set_alert_prefs(next_alerts, &session.username)
         .await
         .map_err(|e| AppError::bad_request(42200, e))?;
-    upsert_runtime_config(&state.pool, "app_release", &next_release, &session.username).await?;
-    upsert_runtime_config(&state.pool, "polling", &next_polling, &session.username).await?;
+    let rel_row = AppReleaseRuntimeConfig {
+        min_app_version: next_release.min_app_version.clone(),
+        latest_app_version: next_release.latest_app_version.clone(),
+        release_url: next_release.release_url.clone(),
+    };
+    let poll_row = PollingRuntimeConfig {
+        default_poll_interval: next_polling.default_poll_interval,
+        r2_sync_interval_sec: next_polling.r2_sync_interval_sec,
+        r2_max_backup_age_sec: next_polling.r2_max_backup_age_sec.unwrap_or(3600),
+    };
+    upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &rel_row, false, &session.username).await?;
+    upsert_pretty_config(&state.pool, KEY_POLLING, &poll_row, false, &session.username).await?;
+
+    let _ = state.config.reload_from_db(&state.pool).await;
 
     let updated = RuntimeSettingsPayload {
         alerts: saved_alerts,
@@ -354,12 +368,13 @@ async fn update_settings(
 async fn get_diagnostics(
     State(state): State<AppState>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let cfg = state.config.snapshot();
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let uptime_sec = (now - state.started_at).num_seconds().max(0);
     let r2_backup = state.r2_backup.status().await;
     let okx_ws = state.okx_ws.status().await;
-    let app_release = load_effective_app_release(&state.pool, &state.settings).await;
+    let app_release = load_effective_app_release(&state.pool, &cfg).await;
 
     let app_notifications: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_notifications")
         .fetch_one(&state.pool)
@@ -395,7 +410,7 @@ async fn get_diagnostics(
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "server_version": env!("CARGO_PKG_VERSION"),
-        "app_env": state.settings.app_env,
+        "app_env": cfg.app_env,
         "uptime_sec": uptime_sec,
         "r2_backup": r2_backup,
         "okx_ws": okx_ws,
@@ -411,14 +426,26 @@ async fn get_diagnostics(
     }))))
 }
 
+#[derive(Deserialize, Default)]
+struct ManualBackupQuery {
+    #[serde(default)]
+    force_overwrite: bool,
+}
+
 async fn trigger_manual_backup(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
+    Query(q): Query<ManualBackupQuery>,
     headers: HeaderMap,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let reason = if q.force_overwrite {
+        "manual_force"
+    } else {
+        "manual"
+    };
     let synced = state
         .r2_backup
-        .sync_if_needed(true, "manual")
+        .sync_if_needed(true, reason)
         .await
         .map_err(AppError::Internal)?;
     let r2_backup = state.r2_backup.status().await;
@@ -429,11 +456,15 @@ async fn trigger_manual_backup(
         &session.username,
         &session.role,
         Some(&ip),
-        "MANUAL_R2_BACKUP",
+        if q.force_overwrite {
+            "MANUAL_R2_FORCE_OVERWRITE"
+        } else {
+            "MANUAL_R2_BACKUP"
+        },
         "system",
         Some("r2_backup"),
         None,
-        Some(json!({ "synced": synced })),
+        Some(json!({ "synced": synced, "force_overwrite": q.force_overwrite })),
         "SUCCESS",
     )
     .await;
@@ -444,10 +475,931 @@ async fn trigger_manual_backup(
     }))))
 }
 
+async fn build_system_config_response(state: &AppState) -> Value {
+    let cfg = state.config.snapshot();
+    let r2_status = state.r2_backup.status().await;
+    let has_okx = !cfg.okx_api_key.is_empty()
+        && !cfg.okx_secret_key.is_empty()
+        && !cfg.okx_passphrase.is_empty();
+    let has_binance = !cfg.binance_api_key.is_empty() && !cfg.binance_secret_key.is_empty();
+    let caps_str = format_symbol_caps(&cfg.binance_symbol_leverage_caps);
+
+    json!({
+        "exchange_okx": {
+            "has_credentials": has_okx,
+            "api_key_masked": mask_secret(&cfg.okx_api_key),
+            "base_url": cfg.okx_base_url,
+            "request_timeout": cfg.okx_request_timeout,
+            "rate_limit_calls": cfg.okx_rate_limit_calls,
+            "rate_limit_period": cfg.okx_rate_limit_period,
+            "ws_url": cfg.okx_ws_url,
+            "ws_auto_subscribe": cfg.okx_ws_auto_subscribe,
+        },
+        "exchange_binance": {
+            "has_credentials": has_binance,
+            "api_key_masked": mask_secret(&cfg.binance_api_key),
+            "futures_base_url": cfg.binance_futures_base_url,
+        },
+        "copytrade_strategy": {
+            "enabled": cfg.binance_copy_trade_enabled,
+            "target_trader_codes": cfg.binance_target_trader_codes,
+            "notional_multiplier": cfg.binance_notional_multiplier,
+            "margin_type": cfg.binance_margin_type,
+            "max_slippage_pct": cfg.binance_max_slippage_pct,
+            "max_open_age_sec": cfg.binance_max_open_age_sec,
+            "max_add_multiplier": cfg.binance_max_add_multiplier,
+            "avg_px_drift_warn_pct": cfg.binance_avg_px_drift_warn_pct,
+            "symbol_leverage_caps": cfg.binance_symbol_leverage_caps,
+            "symbol_leverage_caps_text": caps_str,
+            "unfavorable_half_ratio": cfg.copy_unfavorable_half_ratio,
+            "limit_time_in_force": cfg.copy_limit_time_in_force,
+            "limit_max_wait_sec": cfg.copy_limit_max_wait_sec,
+            "limit_move_price_ticks": cfg.copy_limit_move_price_ticks,
+            "limit_expire_fallback_market": cfg.copy_limit_expire_fallback_market,
+            "limit_poll_interval_sec": cfg.copy_limit_poll_interval_sec,
+        },
+        "security_http": {
+            "allowed_origins": cfg.allowed_origins,
+            "cookie_secure": cfg.cookie_secure,
+            "session_ttl_days": cfg.session_ttl_days,
+        },
+        "polling": {
+            "default_poll_interval": cfg.default_poll_interval,
+            "r2_sync_interval_sec": cfg.r2_sync_interval_sec,
+            "r2_max_backup_age_sec": cfg.r2_max_backup_age_sec,
+        },
+        "app_release": {
+            "min_app_version": cfg.min_app_version,
+            "latest_app_version": cfg.latest_app_version,
+            "release_url": cfg.app_release_url,
+        },
+        "auth": {
+            "has_admin_password": state.config.has_admin_password(),
+            "has_viewer_password": state.config.has_viewer_password(),
+        },
+        "r2_boot": {
+            "enabled": cfg.r2_enabled(),
+            "source": cfg.r2_boot_source,
+            "bucket": cfg.r2_bucket,
+            "object_key": cfg.r2_object_key,
+            "require_restore": cfg.r2_require_restore,
+            "conflict_detected": r2_status.conflict_detected,
+        },
+    })
+}
+
+async fn get_system_config(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if session.role != "admin" {
+        return Err(AppError::forbidden("仅管理员可查看系统配置"));
+    }
+    Ok(Json(ResponseEnvelope::ok(
+        build_system_config_response(&state).await,
+    )))
+}
+
+#[derive(Deserialize, Default)]
+struct OkxConfigPatch {
+    api_key: Option<String>,
+    secret_key: Option<String>,
+    passphrase: Option<String>,
+    clear_credentials: Option<bool>,
+    base_url: Option<String>,
+    request_timeout: Option<f64>,
+    rate_limit_calls: Option<usize>,
+    rate_limit_period: Option<f64>,
+    ws_url: Option<String>,
+    ws_auto_subscribe: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct BinanceConfigPatch {
+    api_key: Option<String>,
+    secret_key: Option<String>,
+    clear_credentials: Option<bool>,
+    futures_base_url: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CopyTradeStrategyPatch {
+    enabled: Option<bool>,
+    target_trader_codes: Option<Vec<String>>,
+    notional_multiplier: Option<f64>,
+    margin_type: Option<String>,
+    max_slippage_pct: Option<f64>,
+    max_open_age_sec: Option<i64>,
+    max_add_multiplier: Option<f64>,
+    avg_px_drift_warn_pct: Option<f64>,
+    symbol_leverage_caps: Option<std::collections::HashMap<String, i64>>,
+    symbol_leverage_caps_text: Option<String>,
+    unfavorable_half_ratio: Option<f64>,
+    limit_time_in_force: Option<String>,
+    limit_max_wait_sec: Option<i64>,
+    limit_move_price_ticks: Option<i64>,
+    limit_expire_fallback_market: Option<bool>,
+    limit_poll_interval_sec: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct SecurityHttpPatch {
+    allowed_origins: Option<Vec<String>>,
+    cookie_secure: Option<bool>,
+    session_ttl_days: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct PasswordChangePatch {
+    current_password: Option<String>,
+    new_admin_password: Option<String>,
+    new_viewer_password: Option<String>,
+    clear_viewer_password: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct SystemConfigUpdateDTO {
+    exchange_okx: Option<OkxConfigPatch>,
+    exchange_binance: Option<BinanceConfigPatch>,
+    copytrade_strategy: Option<CopyTradeStrategyPatch>,
+    security_http: Option<SecurityHttpPatch>,
+    polling: Option<PollingSettings>,
+    app_release: Option<AppReleaseSettings>,
+    password_change: Option<PasswordChangePatch>,
+}
+
+fn keep_or_replace(current: &str, incoming: Option<&str>) -> String {
+    match incoming {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                current.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => current.to_string(),
+    }
+}
+
+async fn update_system_config(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Json(payload): Json<SystemConfigUpdateDTO>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if session.role != "admin" {
+        return Err(AppError::forbidden("仅管理员可修改系统配置"));
+    }
+
+    let before = state.config.snapshot();
+    let mut updated_sections: Vec<&str> = Vec::new();
+    let mut binance_changed = false;
+
+    if let Some(patch) = payload.exchange_okx {
+        let mut okx = ExchangeOkxConfig::from_settings(&before);
+        if patch.clear_credentials.unwrap_or(false) {
+            okx.api_key.clear();
+            okx.secret_key.clear();
+            okx.passphrase.clear();
+        } else {
+            okx.api_key = keep_or_replace(&okx.api_key, patch.api_key.as_deref());
+            okx.secret_key = keep_or_replace(&okx.secret_key, patch.secret_key.as_deref());
+            okx.passphrase = keep_or_replace(&okx.passphrase, patch.passphrase.as_deref());
+        }
+        if let Some(v) = patch.base_url {
+            let cleaned = v.trim().trim_end_matches('/');
+            if !cleaned.is_empty() {
+                okx.base_url = cleaned.to_string();
+            }
+        }
+        if let Some(v) = patch.request_timeout {
+            okx.request_timeout = v.clamp(2.0, 60.0);
+        }
+        if let Some(v) = patch.rate_limit_calls {
+            okx.rate_limit_calls = v.clamp(1, 50);
+        }
+        if let Some(v) = patch.rate_limit_period {
+            okx.rate_limit_period = v.clamp(0.2, 60.0);
+        }
+        if let Some(v) = patch.ws_url {
+            let cleaned = v.trim();
+            if !cleaned.is_empty() {
+                okx.ws_url = cleaned.to_string();
+            }
+        }
+        if let Some(v) = patch.ws_auto_subscribe {
+            okx.ws_auto_subscribe = v;
+        }
+        upsert_pretty_config(&state.pool, KEY_EXCHANGE_OKX, &okx, false, &session.username).await?;
+        updated_sections.push(KEY_EXCHANGE_OKX);
+    }
+
+    if let Some(patch) = payload.exchange_binance {
+        let mut bn = ExchangeBinanceConfig::from_settings(&before);
+        if patch.clear_credentials.unwrap_or(false) {
+            bn.api_key.clear();
+            bn.secret_key.clear();
+        } else {
+            bn.api_key = keep_or_replace(&bn.api_key, patch.api_key.as_deref());
+            bn.secret_key = keep_or_replace(&bn.secret_key, patch.secret_key.as_deref());
+        }
+        if let Some(v) = patch.futures_base_url {
+            let cleaned = v.trim().trim_end_matches('/');
+            if !cleaned.is_empty() {
+                bn.futures_base_url = cleaned.to_string();
+            }
+        }
+        upsert_pretty_config(
+            &state.pool,
+            KEY_EXCHANGE_BINANCE,
+            &bn,
+            false,
+            &session.username,
+        )
+        .await?;
+        binance_changed = true;
+        updated_sections.push(KEY_EXCHANGE_BINANCE);
+    }
+
+    if let Some(patch) = payload.copytrade_strategy {
+        let mut st = CopyTradeStrategyConfig::from_settings(&before);
+        if let Some(v) = patch.enabled {
+            st.enabled = v;
+        }
+        if let Some(v) = patch.target_trader_codes {
+            st.target_trader_codes = v;
+        }
+        if let Some(v) = patch.notional_multiplier {
+            st.notional_multiplier = v;
+        }
+        if let Some(v) = patch.margin_type {
+            st.margin_type = v;
+        }
+        if let Some(v) = patch.max_slippage_pct {
+            st.max_slippage_pct = v;
+        }
+        if let Some(v) = patch.max_open_age_sec {
+            st.max_open_age_sec = v;
+        }
+        if let Some(v) = patch.max_add_multiplier {
+            st.max_add_multiplier = v;
+        }
+        if let Some(v) = patch.avg_px_drift_warn_pct {
+            st.avg_px_drift_warn_pct = v;
+        }
+        if let Some(text) = patch.symbol_leverage_caps_text {
+            st.symbol_leverage_caps = parse_symbol_caps(&text);
+        } else if let Some(caps) = patch.symbol_leverage_caps {
+            st.symbol_leverage_caps = caps;
+        }
+        if let Some(v) = patch.unfavorable_half_ratio {
+            st.unfavorable_half_ratio = v;
+        }
+        if let Some(v) = patch.limit_time_in_force {
+            st.limit_time_in_force = v;
+        }
+        if let Some(v) = patch.limit_max_wait_sec {
+            st.limit_max_wait_sec = v;
+        }
+        if let Some(v) = patch.limit_move_price_ticks {
+            st.limit_move_price_ticks = v;
+        }
+        if let Some(v) = patch.limit_expire_fallback_market {
+            st.limit_expire_fallback_market = v;
+        }
+        if let Some(v) = patch.limit_poll_interval_sec {
+            st.limit_poll_interval_sec = v;
+        }
+        let norm = st.normalized();
+        upsert_pretty_config(
+            &state.pool,
+            KEY_COPYTRADE_STRATEGY,
+            &norm,
+            false,
+            &session.username,
+        )
+        .await?;
+        updated_sections.push(KEY_COPYTRADE_STRATEGY);
+    }
+
+    if let Some(patch) = payload.security_http {
+        let mut sec = SecurityHttpConfig::from_settings(&before);
+        if let Some(v) = patch.allowed_origins {
+            sec.allowed_origins = v
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = patch.cookie_secure {
+            sec.cookie_secure = v;
+        }
+        if let Some(v) = patch.session_ttl_days {
+            sec.session_ttl_days = v.clamp(1, 90);
+        }
+        upsert_pretty_config(
+            &state.pool,
+            KEY_SECURITY_HTTP,
+            &sec,
+            false,
+            &session.username,
+        )
+        .await?;
+        updated_sections.push(KEY_SECURITY_HTTP);
+    }
+
+    if let Some(poll) = payload.polling {
+        poll.validate()
+            .map_err(|e| AppError::bad_request(42200, e))?;
+        let row = PollingRuntimeConfig {
+            default_poll_interval: poll.default_poll_interval,
+            r2_sync_interval_sec: poll.r2_sync_interval_sec,
+            r2_max_backup_age_sec: poll
+                .r2_max_backup_age_sec
+                .unwrap_or(before.r2_max_backup_age_sec),
+        };
+        upsert_pretty_config(&state.pool, KEY_POLLING, &row, false, &session.username).await?;
+        updated_sections.push(KEY_POLLING);
+    }
+
+    if let Some(rel) = payload.app_release {
+        let norm = rel.normalized();
+        norm.validate()
+            .map_err(|e| AppError::bad_request(42200, e))?;
+        let row = AppReleaseRuntimeConfig {
+            min_app_version: norm.min_app_version,
+            latest_app_version: norm.latest_app_version,
+            release_url: norm.release_url,
+        };
+        upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &row, false, &session.username).await?;
+        updated_sections.push(KEY_APP_RELEASE);
+    }
+
+    if let Some(pwd) = payload.password_change {
+        let wants_admin = pwd
+            .new_admin_password
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let wants_viewer = pwd
+            .new_viewer_password
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let wants_clear_viewer = pwd.clear_viewer_password.unwrap_or(false);
+
+        if wants_admin || wants_viewer || wants_clear_viewer {
+            let current = pwd.current_password.as_deref().unwrap_or("").trim();
+            if state.config.verify_login_password(current) != Some(("admin", "admin")) {
+                return Err(AppError::unauthorized(40103, "当前管理员密码验证失败"));
+            }
+            let mut creds = state
+                .config
+                .auth_credentials()
+                .unwrap_or_else(|| AuthCredentialsConfig {
+                    admin_password_hash: hash_password(&before.admin_password).unwrap_or_default(),
+                    viewer_password_hash: String::new(),
+                    admin_password_plain: None,
+                    viewer_password_plain: None,
+                });
+            if let Some(new_admin) = pwd.new_admin_password.as_deref().map(str::trim) {
+                if !new_admin.is_empty() {
+                    if new_admin.len() < 8 {
+                        return Err(AppError::bad_request(42200, "新管理员密码长度至少为 8 位"));
+                    }
+                    creds.admin_password_hash =
+                        hash_password(new_admin).map_err(AppError::Internal)?;
+                }
+            }
+            if wants_clear_viewer {
+                creds.viewer_password_hash.clear();
+            } else if let Some(new_viewer) = pwd.new_viewer_password.as_deref().map(str::trim) {
+                if !new_viewer.is_empty() {
+                    if new_viewer.len() < 6 {
+                        return Err(AppError::bad_request(42200, "只读密码长度至少为 6 位"));
+                    }
+                    creds.viewer_password_hash =
+                        hash_password(new_viewer).map_err(AppError::Internal)?;
+                }
+            }
+            creds.admin_password_plain = None;
+            creds.viewer_password_plain = None;
+            upsert_pretty_config(
+                &state.pool,
+                KEY_AUTH_CREDENTIALS,
+                &creds,
+                true,
+                &session.username,
+            )
+            .await?;
+            updated_sections.push(KEY_AUTH_CREDENTIALS);
+        }
+    }
+
+    state
+        .config
+        .reload_from_db(&state.pool)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let mut dual_position_mode: Option<bool> = None;
+    if binance_changed {
+        state.binance_client.invalidate_caches().await;
+        state.live_binance_cache.write().await.0 = 0;
+        if state.binance.has_credentials() {
+            if let Ok(is_dual) = state.binance.check_position_mode_dual().await {
+                dual_position_mode = Some(is_dual);
+            }
+        }
+    }
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "SYSTEM_CONFIG_UPDATE",
+        "runtime_configs",
+        None,
+        None,
+        Some(json!({ "updated_sections": updated_sections, "dual_position_mode": dual_position_mode })),
+        "SUCCESS",
+    )
+    .await;
+
+    let mut r2_warning: Option<String> = None;
+    if state.r2_backup.is_enabled() && !updated_sections.is_empty() {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "config_update").await {
+            r2_warning = Some(err);
+        }
+    }
+
+    let mut resp = build_system_config_response(&state).await;
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert("updated_sections".to_string(), json!(updated_sections));
+        obj.insert("dual_position_mode".to_string(), json!(dual_position_mode));
+        if let Some(w) = r2_warning {
+            obj.insert("r2_sync_warning".to_string(), json!(w));
+        }
+    }
+    Ok(Json(ResponseEnvelope::ok(resp)))
+}
+
+#[derive(Deserialize, Default)]
+struct TestExchangePayload {
+    okx_api_key: Option<String>,
+    okx_secret_key: Option<String>,
+    okx_passphrase: Option<String>,
+    okx_base_url: Option<String>,
+    binance_api_key: Option<String>,
+    binance_secret_key: Option<String>,
+    binance_futures_base_url: Option<String>,
+}
+
+async fn test_exchange_config(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    Json(payload): Json<TestExchangePayload>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if session.role != "admin" {
+        return Err(AppError::forbidden("仅管理员可执行交易所连通性测试"));
+    }
+
+    let mut temp_settings = (*state.config.snapshot()).clone();
+    temp_settings.okx_api_key = keep_or_replace(&temp_settings.okx_api_key, payload.okx_api_key.as_deref());
+    temp_settings.okx_secret_key = keep_or_replace(&temp_settings.okx_secret_key, payload.okx_secret_key.as_deref());
+    temp_settings.okx_passphrase = keep_or_replace(&temp_settings.okx_passphrase, payload.okx_passphrase.as_deref());
+    if let Some(url) = payload.okx_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        temp_settings.okx_base_url = url.trim_end_matches('/').to_string();
+    }
+    temp_settings.binance_api_key =
+        keep_or_replace(&temp_settings.binance_api_key, payload.binance_api_key.as_deref());
+    temp_settings.binance_secret_key = keep_or_replace(
+        &temp_settings.binance_secret_key,
+        payload.binance_secret_key.as_deref(),
+    );
+    if let Some(url) = payload
+        .binance_futures_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        temp_settings.binance_futures_base_url = url.trim_end_matches('/').to_string();
+    }
+
+    let temp_cfg = std::sync::Arc::new(ConfigStore::from_settings(temp_settings.clone()));
+
+    let okx_result = if !temp_settings.okx_api_key.is_empty()
+        && !temp_settings.okx_secret_key.is_empty()
+        && !temp_settings.okx_passphrase.is_empty()
+    {
+        let adapter = OKXExchangeAdapter::with_config(temp_cfg.clone());
+        match adapter.test_credentials().await {
+            Ok(_) => json!({ "ok": true, "message": "OKX API 鉴权通过" }),
+            Err(e) => json!({ "ok": false, "message": e.to_string() }),
+        }
+    } else {
+        json!({ "ok": false, "skipped": true, "message": "未配置完整 OKX API" })
+    };
+
+    let binance_result =
+        if !temp_settings.binance_api_key.is_empty() && !temp_settings.binance_secret_key.is_empty()
+        {
+            let client =
+                crate::collectors::binance::BinanceFuturesClient::with_config(temp_cfg.clone());
+            match client.get_account_summary().await {
+                Ok(acct) => {
+                    let dual = client.check_position_mode_dual().await.unwrap_or(false);
+                    let bal = acct
+                        .get("totalWalletBalance")
+                        .or_else(|| acct.get("walletBalance"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let msg = if dual {
+                        "币安连接成功，但检测到双向持仓 (Hedge Mode)，请切换为单向持仓 (One-way)"
+                    } else {
+                        "币安合约 API 鉴权通过（单向持仓正常）"
+                    };
+                    json!({
+                        "ok": true,
+                        "balance_usdt": bal,
+                        "dual_position_mode": dual,
+                        "message": msg,
+                    })
+                }
+                Err(e) => json!({ "ok": false, "message": e }),
+            }
+        } else {
+            json!({ "ok": false, "skipped": true, "message": "未配置完整币安 API" })
+        };
+
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "okx": okx_result,
+        "binance": binance_result,
+    }))))
+}
+
+pub fn parse_github_repo_slug(release_url: &str) -> String {
+    let trimmed = release_url.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = url.host_str() {
+            if host.eq_ignore_ascii_case("github.com") {
+                let segs: Vec<&str> = url
+                    .path_segments()
+                    .map(|it| it.filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
+                if segs.len() >= 2 {
+                    let owner = segs[0].trim();
+                    let repo = segs[1].trim().trim_end_matches(".git");
+                    if !owner.is_empty() && !repo.is_empty() {
+                        return format!("{owner}/{repo}");
+                    }
+                }
+            }
+        }
+    }
+    "uykb/okx_follow".to_string()
+}
+
+pub fn is_allowed_github_download_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+pub fn select_best_apk_asset(assets: &[Value]) -> Option<(String, String, u64, Option<String>)> {
+    let mut best_release: Option<(String, String, u64)> = None;
+    let mut first_apk: Option<(String, String, u64)> = None;
+
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        if name.is_empty() || url.is_empty() || !name.to_ascii_lowercase().ends_with(".apk") {
+            continue;
+        }
+        if !is_allowed_github_download_url(&url) {
+            continue;
+        }
+        if first_apk.is_none() {
+            first_apk = Some((name.clone(), url.clone(), size));
+        }
+        if name.to_ascii_lowercase().contains("-release.apk") && best_release.is_none() {
+            best_release = Some((name, url, size));
+        }
+    }
+
+    let (apk_name, apk_url, apk_size) = best_release.or(first_apk)?;
+    let expected_sha_name = format!("{apk_name}.sha256");
+    let sha_url = assets.iter().find_map(|a| {
+        let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let u = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if n.eq_ignore_ascii_case(&expected_sha_name) && is_allowed_github_download_url(u) {
+            Some(u.to_string())
+        } else {
+            None
+        }
+    });
+
+    Some((apk_name, apk_url, apk_size, sha_url))
+}
+
+fn extract_sha256_hex(text: &str) -> Option<String> {
+    text.split_whitespace().find_map(|tok| {
+        let cleaned = tok.trim().to_ascii_lowercase();
+        if cleaned.len() == 64 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(cleaned)
+        } else {
+            None
+        }
+    })
+}
+
+async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
+    let now_ts = Utc::now().timestamp();
+    if !force {
+        let guard = state.app_update_cache.read().await;
+        if let Some(ref cached) = guard.1 {
+            if now_ts - guard.0 < 300 {
+                return cached.clone();
+            }
+        }
+    }
+
+    let cfg = state.config.snapshot();
+    let configured = load_effective_app_release(&state.pool, &cfg).await;
+    let repo_slug = parse_github_repo_slug(&configured.release_url);
+    let checked_at = Utc::now().to_rfc3339();
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .user_agent("OKX-Sentinel-Updater/1.0")
+        .build();
+
+    let fallback = |err_msg: Option<String>| -> Value {
+        let direct_apk = configured
+            .release_url
+            .trim()
+            .to_ascii_lowercase()
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .ends_with(".apk");
+        json!({
+            "source": "configured_fallback",
+            "tag_name": format!("v{}", configured.latest_app_version.trim_start_matches('v')),
+            "version": configured.latest_app_version.trim_start_matches('v'),
+            "asset_name": Value::Null,
+            "asset_size_bytes": 0,
+            "apk_url": if direct_apk { json!(configured.release_url) } else { Value::Null },
+            "proxy_download_path": Value::Null,
+            "sha256": Value::Null,
+            "release_url": configured.release_url,
+            "release_notes": "",
+            "published_at": Value::Null,
+            "min_app_version": configured.min_app_version,
+            "checked_at": checked_at,
+            "error": err_msg,
+        })
+    };
+
+    let Ok(client) = client else {
+        return fallback(Some("HTTP 客户端初始化失败".to_string()));
+    };
+
+    let latest_api = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
+    let mut release_json: Option<Value> = None;
+    let mut last_err: Option<String> = None;
+
+    match client
+        .get(&latest_api)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<Value>().await {
+                Ok(v) => release_json = Some(v),
+                Err(e) => last_err = Some(format!("解析 Release 响应失败: {e}")),
+            }
+        }
+        Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
+            let list_api = format!("https://api.github.com/repos/{repo_slug}/releases?per_page=1");
+            match client
+                .get(&list_api)
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(r2) if r2.status().is_success() => {
+                    if let Ok(Value::Array(arr)) = r2.json::<Value>().await {
+                        release_json = arr.into_iter().next();
+                    }
+                }
+                Ok(r2) => last_err = Some(format!("GitHub Releases HTTP {}", r2.status())),
+                Err(e) => last_err = Some(format!("请求 GitHub Releases 失败: {e}")),
+            }
+        }
+        Ok(resp) => last_err = Some(format!("GitHub Release HTTP {}", resp.status())),
+        Err(e) => last_err = Some(format!("连接 GitHub 失败: {e}")),
+    }
+
+    let Some(rel) = release_json else {
+        let fb = fallback(last_err);
+        let mut guard = state.app_update_cache.write().await;
+        *guard = (now_ts, Some(fb.clone()));
+        return fb;
+    };
+
+    let tag_name = rel
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let html_url = rel
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&configured.release_url)
+        .trim()
+        .to_string();
+    let release_notes = rel
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    let published_at = rel
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let assets = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let (asset_name, apk_url, asset_size_bytes, sha256) =
+        if let Some((name, url, size, sha_url_opt)) = select_best_apk_asset(assets) {
+            let mut sha_val: Option<String> = None;
+            if let Some(sha_url) = sha_url_opt {
+                if let Ok(r) = client
+                    .get(&sha_url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(txt) = r.text().await {
+                            sha_val = extract_sha256_hex(&txt);
+                        }
+                    }
+                }
+            }
+            (Some(name), Some(url), size, sha_val)
+        } else {
+            (None, None, 0u64, None)
+        };
+
+    let result = json!({
+        "source": "github_release",
+        "tag_name": tag_name,
+        "version": if version.is_empty() { configured.latest_app_version.trim_start_matches('v').to_string() } else { version },
+        "asset_name": asset_name,
+        "asset_size_bytes": asset_size_bytes,
+        "apk_url": apk_url,
+        "proxy_download_path": if apk_url.is_some() { json!("/api/v1/system/app-update/download") } else { Value::Null },
+        "sha256": sha256,
+        "release_url": html_url,
+        "release_notes": release_notes,
+        "published_at": published_at,
+        "min_app_version": configured.min_app_version,
+        "checked_at": checked_at,
+        "error": Value::Null,
+    });
+
+    let mut guard = state.app_update_cache.write().await;
+    *guard = (now_ts, Some(result.clone()));
+    result
+}
+
+#[derive(Deserialize, Default)]
+struct AppUpdateQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn get_app_update(
+    State(state): State<AppState>,
+    Query(q): Query<AppUpdateQuery>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let info = resolve_latest_app_update(&state, q.force).await;
+    Ok(Json(ResponseEnvelope::ok(info)))
+}
+
+async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Response, AppError> {
+    let mut info = resolve_latest_app_update(&state, false).await;
+    if info.get("apk_url").and_then(|v| v.as_str()).is_none() {
+        info = resolve_latest_app_update(&state, true).await;
+    }
+    let Some(apk_url) = info.get("apk_url").and_then(|v| v.as_str()) else {
+        return Err(AppError::not_found("当前 Release 未找到可下载的 APK 安装包"));
+    };
+    if !is_allowed_github_download_url(apk_url) {
+        return Err(AppError::bad_request(40010, "非法的 APK 下载来源域名"));
+    }
+
+    let raw_name = info
+        .get("asset_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("okx-sentinel-update.apk");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let filename = if safe_name.is_empty() {
+        "okx-sentinel-update.apk".to_string()
+    } else {
+        safe_name
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .user_agent("OKX-Sentinel-Updater/1.0")
+        .build()
+        .map_err(|e| AppError::Internal(format!("HTTP 客户端构建失败: {e}")))?;
+
+    let resp = client
+        .get(apk_url)
+        .send()
+        .await
+        .map_err(|e| AppError::upstream(502, format!("拉取 GitHub APK 失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AppError::upstream(
+            resp.status().as_u16() as i32,
+            format!("GitHub APK 下载返回 HTTP {}", resp.status()),
+        ));
+    }
+
+    let content_length = resp.content_length();
+    let body = Body::from_stream(resp.bytes_stream());
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.android.package-archive")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(len) = content_length {
+        if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+            builder = builder.header(header::CONTENT_LENGTH, hv);
+        }
+    }
+    builder
+        .body(body)
+        .map_err(|e| AppError::Internal(format!("构建下载响应失败: {e}")))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/app/snapshot", get(get_app_snapshot))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/system/diagnostics", get(get_diagnostics))
         .route("/system/backup", post(trigger_manual_backup))
+        .route("/system/app-update", get(get_app_update))
+        .route("/system/app-update/download", get(download_app_update_proxy))
+        .route(
+            "/system/config",
+            get(get_system_config).put(update_system_config),
+        )
+        .route("/system/config/test-exchange", post(test_exchange_config))
 }

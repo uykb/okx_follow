@@ -434,10 +434,14 @@ public class AlertBridgePlugin extends Plugin {
         } catch (PackageManager.NameNotFoundException ignored) {
         }
 
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0]
+                : "arm64-v8a";
         JSObject ret = new JSObject();
         ret.put("versionName", versionName);
         ret.put("versionCode", versionCode);
         ret.put("packageName", pkg);
+        ret.put("abi", abi);
         ret.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations());
         call.resolve(ret);
     }
@@ -578,6 +582,8 @@ public class AlertBridgePlugin extends Plugin {
         String apkUrl = rawUrl != null ? rawUrl.trim() : "";
         String rawSha256 = call.getString("expectedSha256", "");
         String expectedSha256 = rawSha256 != null ? rawSha256.trim().toLowerCase(Locale.US) : "";
+        String rawToken = call.getString("authToken", "");
+        String authToken = rawToken != null ? rawToken.trim() : "";
 
         if (apkUrl.isEmpty()) {
             resolveApkResult(call, false, false, "apkUrl is required");
@@ -635,11 +641,14 @@ public class AlertBridgePlugin extends Plugin {
                 }
 
                 NativeLogBuffer.log(ctx, "ApkUpdater", "Downloading APK update");
-                String actualSha256 = downloadApkFile(apkUrl, tempFile, isDebuggable);
+                emitApkProgress("downloading", 0L, 0L, 0, "正在连接下载源...");
+                String actualSha256 = downloadApkFile(apkUrl, tempFile, isDebuggable, authToken);
+                emitApkProgress("verifying", tempFile.length(), tempFile.length(), 100, "正在校验安装包 SHA-256...");
                 if (!expectedSha256.isEmpty() && !expectedSha256.equals(actualSha256)) {
                     //noinspection ResultOfMethodCallIgnored
                     tempFile.delete();
                     NativeLogBuffer.log(ctx, "ApkUpdater", "SHA-256 mismatch for downloaded APK");
+                    emitApkProgress("error", 0L, 0L, 0, "安装包 SHA-256 校验失败");
                     resolveApkResult(call, false, false, "APK SHA-256 verification failed");
                     return;
                 }
@@ -662,6 +671,7 @@ public class AlertBridgePlugin extends Plugin {
                 installIntent.addFlags(
                         Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK
                 );
+                emitApkProgress("installing", targetFile.length(), targetFile.length(), 100, "系统安装程序已启动。");
                 ctx.startActivity(installIntent);
                 NativeLogBuffer.log(ctx, "ApkUpdater", "Launched system installer");
                 resolveApkResult(call, true, false, null);
@@ -674,6 +684,7 @@ public class AlertBridgePlugin extends Plugin {
                         ? ex.getMessage()
                         : ex.getClass().getSimpleName();
                 NativeLogBuffer.log(ctx, "ApkUpdater", "APK update failed: " + msg);
+                emitApkProgress("error", 0L, 0L, 0, msg);
                 resolveApkResult(call, false, false, msg);
             } finally {
                 APK_DOWNLOAD_IN_PROGRESS.set(false);
@@ -723,13 +734,38 @@ public class AlertBridgePlugin extends Plugin {
         }
     }
 
-    private String downloadApkFile(String initialUrl, File outFile, boolean isDebuggable) throws Exception {
+    private void emitApkProgress(
+            String stage,
+            long downloadedBytes,
+            long totalBytes,
+            int percent,
+            String message
+    ) {
+        JSObject data = new JSObject();
+        data.put("stage", stage);
+        data.put("downloadedBytes", downloadedBytes);
+        data.put("totalBytes", totalBytes);
+        data.put("percent", percent);
+        if (message != null && !message.isEmpty()) {
+            data.put("message", message);
+        }
+        notifyListeners("apkDownloadProgress", data);
+    }
+
+    private String downloadApkFile(
+            String initialUrl,
+            File outFile,
+            boolean isDebuggable,
+            String authToken
+    ) throws Exception {
+        String initialHost = new URL(initialUrl).getHost();
         String currentUrl = initialUrl;
         for (int redirect = 0; redirect <= MAX_APK_REDIRECTS; redirect++) {
             if (!isAllowedApkUrl(currentUrl, isDebuggable)) {
                 throw new IOException("Disallowed redirect URL scheme");
             }
-            HttpURLConnection conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+            URL parsedUrl = new URL(currentUrl);
+            HttpURLConnection conn = (HttpURLConnection) parsedUrl.openConnection();
             try {
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(15000);
@@ -737,6 +773,11 @@ public class AlertBridgePlugin extends Plugin {
                 conn.setInstanceFollowRedirects(false);
                 conn.setUseCaches(false);
                 conn.setDoInput(true);
+                // Attach Bearer token ONLY on the initial host (never leak across redirects to GitHub/CDN)
+                if (authToken != null && !authToken.isEmpty()
+                        && initialHost != null && initialHost.equalsIgnoreCase(parsedUrl.getHost())) {
+                    conn.setRequestProperty("Authorization", "Bearer " + authToken);
+                }
 
                 int code = conn.getResponseCode();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
@@ -748,15 +789,20 @@ public class AlertBridgePlugin extends Plugin {
                     if (location == null || location.trim().isEmpty()) {
                         throw new IOException("Redirect missing Location header");
                     }
-                    currentUrl = new URL(new URL(currentUrl), location.trim()).toString();
+                    currentUrl = new URL(parsedUrl, location.trim()).toString();
                     continue;
                 }
                 if (code < HttpURLConnection.HTTP_OK || code >= HttpURLConnection.HTTP_MULT_CHOICE) {
                     throw new IOException("Unexpected HTTP status: " + code);
                 }
 
+                long contentLength = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                        ? conn.getContentLengthLong()
+                        : conn.getContentLength();
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 long totalBytes = 0L;
+                long lastEmitMs = 0L;
+                int lastEmitPct = -1;
                 byte[] buffer = new byte[16 * 1024];
                 try (InputStream in = new BufferedInputStream(conn.getInputStream());
                      FileOutputStream out = new FileOutputStream(outFile, false)) {
@@ -765,12 +811,23 @@ public class AlertBridgePlugin extends Plugin {
                         out.write(buffer, 0, read);
                         digest.update(buffer, 0, read);
                         totalBytes += read;
+
+                        long now = System.currentTimeMillis();
+                        int pct = contentLength > 0
+                                ? (int) Math.min(100L, (totalBytes * 100L) / contentLength)
+                                : 0;
+                        if (now - lastEmitMs >= 150L || (contentLength > 0 && pct >= lastEmitPct + 2)) {
+                            lastEmitMs = now;
+                            lastEmitPct = pct;
+                            emitApkProgress("downloading", totalBytes, Math.max(contentLength, 0L), pct, null);
+                        }
                     }
                     out.flush();
                 }
                 if (totalBytes <= 0L) {
                     throw new IOException("Downloaded APK is empty");
                 }
+                emitApkProgress("downloading", totalBytes, Math.max(contentLength, totalBytes), 100, null);
                 return bytesToHex(digest.digest());
             } finally {
                 conn.disconnect();

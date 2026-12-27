@@ -1,6 +1,7 @@
 pub mod api;
 pub mod collectors;
 pub mod config;
+pub mod config_store;
 pub mod db;
 pub mod error;
 pub mod models;
@@ -22,6 +23,7 @@ use crate::{
         okx_ws::OkxWsClient,
     },
     config::Settings,
+    config_store::ConfigStore,
     scheduler::Scheduler,
     services::{
         copytrade::CopyTradeService,
@@ -41,10 +43,11 @@ use crate::{
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
-    pub settings: Settings,
+    pub config: Arc<ConfigStore>,
     pub okx: Arc<OKXExchangeAdapter>,
     pub okx_ws: Arc<OkxWsClient>,
     pub binance: Arc<dyn BinanceApi>,
+    pub binance_client: Arc<BinanceFuturesClient>,
     pub notifier: Arc<AppNotifier>,
     pub symbol_locks: Arc<SymbolLockRegistry>,
     pub risk: Arc<RiskEngine>,
@@ -61,15 +64,26 @@ pub struct AppState {
     pub live_binance_cache: Arc<tokio::sync::RwLock<(i64, LiveBinanceSnapshot)>>,
     pub live_binance_sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub public_ip_cache: Arc<tokio::sync::RwLock<(i64, Option<String>)>>,
+    pub app_update_cache: Arc<tokio::sync::RwLock<(i64, Option<Value>)>>,
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
 }
 
 impl AppState {
+    pub fn settings_snapshot(&self) -> Arc<Settings> {
+        self.config.snapshot()
+    }
+
     pub fn build(pool: SqlitePool, settings: Settings) -> Self {
-        let okx = Arc::new(OKXExchangeAdapter::new(&settings));
-        let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), settings.okx_ws_auto_subscribe);
-        let binance: Arc<dyn BinanceApi> = Arc::new(BinanceFuturesClient::new(&settings));
+        let config = Arc::new(ConfigStore::from_settings(settings));
+        Self::build_with_config(pool, config)
+    }
+
+    pub fn build_with_config(pool: SqlitePool, config: Arc<ConfigStore>) -> Self {
+        let okx = Arc::new(OKXExchangeAdapter::with_config(config.clone()));
+        let okx_ws = OkxWsClient::with_config(config.clone());
+        let binance_client = Arc::new(BinanceFuturesClient::with_config(config.clone()));
+        let binance: Arc<dyn BinanceApi> = binance_client.clone();
         let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
         let risk = Arc::new(RiskEngine::new(pool.clone()));
@@ -81,18 +95,22 @@ impl AppState {
             notifier.clone(),
             symbol_locks.clone(),
         ));
-        let pending_service = Arc::new(PendingOrderService::new(
+        let pending_service = Arc::new(PendingOrderService::with_config(
             pool.clone(),
-            settings.clone(),
+            config.clone(),
             binance.clone(),
             notifier.clone(),
             symbol_locks.clone(),
             outbox.clone(),
         ));
-        let r2_backup = Arc::new(R2BackupService::new(pool.clone(), settings.clone()));
-        let copytrade = Arc::new(CopyTradeService::new(
+        let r2_backup = Arc::new(R2BackupService::with_config(
             pool.clone(),
-            settings.clone(),
+            config.clone(),
+            Some(notifier.clone()),
+        ));
+        let copytrade = Arc::new(CopyTradeService::with_config(
+            pool.clone(),
+            config.clone(),
             okx.clone(),
             okx_ws.clone(),
             binance.clone(),
@@ -104,8 +122,9 @@ impl AppState {
             rules.clone(),
             metrics.clone(),
         ));
-        let martin = Arc::new(MartinStrategyService::new(
+        let martin = Arc::new(MartinStrategyService::with_config(
             pool.clone(),
+            config.clone(),
             binance.clone(),
             notifier.clone(),
         ));
@@ -121,10 +140,11 @@ impl AppState {
 
         Self {
             pool,
-            settings,
+            config,
             okx,
             okx_ws,
             binance,
+            binance_client,
             notifier,
             symbol_locks,
             risk,
@@ -144,6 +164,7 @@ impl AppState {
             ))),
             live_binance_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             public_ip_cache: Arc::new(tokio::sync::RwLock::new((0, None))),
+            app_update_cache: Arc::new(tokio::sync::RwLock::new((0, None))),
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
         }

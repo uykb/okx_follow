@@ -1,8 +1,9 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use okx_sentinel_backend::{
     api::build_router,
-    config::Settings,
+    config::{pack_sentinel_boot, parse_sentinel_boot, SentinelBootPayload, Settings},
+    config_store::{hash_password, mask_secret, BootMode, ConfigStore},
     db::{create_pool, force_fail_closed_pause, normalize_sqlite_path},
     services::{
         notifier::{AppNotifier, NotifierBackend},
@@ -10,8 +11,162 @@ use okx_sentinel_backend::{
     },
     AppState,
 };
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+fn try_handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        return None;
+    }
+
+    match args[1].as_str() {
+        "boot" => {
+            Settings::load_dotenv();
+            let sub = args.get(2).map(String::as_str).unwrap_or("");
+            match sub {
+                "pack" => {
+                    let mut ep = std::env::var("R2_ENDPOINT").unwrap_or_default();
+                    let mut bk = std::env::var("R2_BUCKET").unwrap_or_default();
+                    let mut ak = std::env::var("R2_ACCESS_KEY_ID").unwrap_or_default();
+                    let mut sk = std::env::var("R2_SECRET_ACCESS_KEY").unwrap_or_default();
+                    let mut reg = std::env::var("R2_REGION").unwrap_or_else(|_| "auto".to_string());
+                    let mut obj = std::env::var("R2_OBJECT_KEY")
+                        .unwrap_or_else(|_| "okx-sentinel/app.db".to_string());
+                    let mut req = matches!(
+                        std::env::var("R2_REQUIRE_RESTORE")
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "1" | "true" | "yes" | "on"
+                    );
+
+                    let mut i = 3usize;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--endpoint" if i + 1 < args.len() => {
+                                ep = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--bucket" if i + 1 < args.len() => {
+                                bk = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--access-key" if i + 1 < args.len() => {
+                                ak = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--secret-key" if i + 1 < args.len() => {
+                                sk = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--region" if i + 1 < args.len() => {
+                                reg = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--object-key" if i + 1 < args.len() => {
+                                obj = args[i + 1].clone();
+                                i += 2;
+                            }
+                            "--require-restore" => {
+                                req = true;
+                                i += 1;
+                            }
+                            "--no-require-restore" => {
+                                req = false;
+                                i += 1;
+                            }
+                            other => {
+                                eprintln!("Unknown argument: {other}");
+                                return Some(1);
+                            }
+                        }
+                    }
+
+                    let payload = SentinelBootPayload {
+                        ep,
+                        bk,
+                        ak,
+                        sk,
+                        reg,
+                        obj,
+                        req,
+                    };
+                    match pack_sentinel_boot(&payload) {
+                        Ok(packed) => {
+                            println!("SENTINEL_BOOT={packed}");
+                            Some(0)
+                        }
+                        Err(e) => {
+                            eprintln!("Error packing SENTINEL_BOOT: {e}");
+                            Some(1)
+                        }
+                    }
+                }
+                "inspect" => {
+                    let mut show_secret = false;
+                    let mut raw_opt: Option<String> = None;
+                    for a in args.iter().skip(3) {
+                        if a == "--show-secret" {
+                            show_secret = true;
+                        } else if raw_opt.is_none() {
+                            raw_opt = Some(a.clone());
+                        }
+                    }
+                    let raw = raw_opt
+                        .or_else(|| std::env::var("SENTINEL_BOOT").ok())
+                        .unwrap_or_default();
+                    match parse_sentinel_boot(&raw) {
+                        Ok(p) => {
+                            let summary = json!({
+                                "valid": true,
+                                "endpoint": p.ep,
+                                "bucket": p.bk,
+                                "access_key_id": if show_secret { p.ak } else { mask_secret(&p.ak) },
+                                "secret_access_key": if show_secret { p.sk } else { mask_secret(&p.sk) },
+                                "region": p.reg,
+                                "object_key": p.obj,
+                                "require_restore": p.req,
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&summary).unwrap_or_default()
+                            );
+                            Some(0)
+                        }
+                        Err(e) => {
+                            eprintln!("Invalid SENTINEL_BOOT: {e}");
+                            Some(1)
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage:\n  okx-sentinel-backend boot pack [--endpoint URL] [--bucket NAME] [--access-key AK] [--secret-key SK] [--region auto] [--object-key okx-sentinel/app.db] [--require-restore]\n  okx-sentinel-backend boot inspect [SENTINEL_BOOT] [--show-secret]\n  okx-sentinel-backend hash-password <PLAIN>");
+                    Some(1)
+                }
+            }
+        }
+        "hash-password" => {
+            let Some(plain) = args.get(2) else {
+                eprintln!("Usage: okx-sentinel-backend hash-password <PLAIN>");
+                return Some(1);
+            };
+            match hash_password(plain) {
+                Ok(h) => {
+                    println!("{h}");
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("Error hashing password: {e}");
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -42,7 +197,17 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
-    let settings = Settings::from_env();
+    if let Some(exit_code) = try_handle_cli() {
+        std::process::exit(exit_code);
+    }
+
+    let settings = match Settings::from_env_checked() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("FATAL configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(settings.log_level.to_lowercase()));
@@ -55,27 +220,31 @@ async fn main() {
         app = %settings.app_name,
         env = %settings.app_env,
         database_url = %settings.database_url,
+        r2_boot_source = %settings.r2_boot_source,
         "Starting OKX Sentinel Axum backend"
     );
 
-    if settings.app_env.eq_ignore_ascii_case("production")
-        && settings.admin_password == "okx2026admin"
-    {
-        tracing::error!(
-            "Refusing to boot in production with default ADMIN_PASSWORD; set a strong ADMIN_PASSWORD env var"
-        );
-        std::process::exit(1);
-    }
-
     let db_path = normalize_sqlite_path(&settings.database_url);
     let mut restored_on_boot = false;
+    let mut restored_etag: Option<String> = None;
     let mut force_safe_pause_on_boot = false;
     let boot_notifier = AppNotifier::new();
 
     match restore_if_missing(&settings, &db_path).await {
-        RestoreOutcome::Restored { bytes, sha256 } => {
+        RestoreOutcome::Restored {
+            bytes,
+            sha256,
+            etag,
+        } => {
             restored_on_boot = true;
-            tracing::info!(bytes, sha256 = %sha256, db_path = %db_path, "Restored SQLite snapshot from R2");
+            restored_etag = etag.clone();
+            tracing::info!(
+                bytes,
+                sha256 = %sha256,
+                etag = ?etag,
+                db_path = %db_path,
+                "Restored SQLite snapshot from R2"
+            );
         }
         RestoreOutcome::NotFound => {
             if settings.r2_require_restore {
@@ -90,7 +259,10 @@ async fn main() {
                     .await;
                 std::process::exit(1);
             }
-            tracing::info!(key = %settings.r2_object_key, "No existing R2 snapshot found; initializing fresh SQLite database");
+            tracing::info!(
+                key = %settings.r2_object_key,
+                "No existing R2 snapshot found; initializing fresh SQLite database"
+            );
         }
         RestoreOutcome::Failed(err) => {
             tracing::error!(error = %err, "Failed restoring SQLite snapshot from R2");
@@ -110,7 +282,7 @@ async fn main() {
             force_safe_pause_on_boot = true;
         }
         RestoreOutcome::Disabled => {
-            tracing::info!("R2 restore disabled (missing R2_* env vars or in-memory DB)");
+            tracing::info!("R2 restore disabled (missing SENTINEL_BOOT / R2_* env vars or in-memory DB)");
         }
         RestoreOutcome::LocalExists => {
             tracing::info!(db_path = %db_path, "Local SQLite database exists; skipping R2 restore");
@@ -125,11 +297,49 @@ async fn main() {
         force_fail_closed_pause(&pool, "R2 启动恢复失败，已自动暂停跟单与马丁策略").await;
     }
 
-    let state = AppState::build(pool.clone(), settings.clone());
+    let config_store = Arc::new(ConfigStore::from_settings(settings.clone()));
+    let hydrate_report = config_store
+        .hydrate_from_db(&pool)
+        .await
+        .expect("Failed to hydrate runtime configuration from SQLite");
+
+    if hydrate_report.migrated_from_env {
+        tracing::info!(
+            "Migrated legacy env vars into SQLite runtime_configs! You can now remove ADMIN_PASSWORD, OKX_*, BINANCE_*, and strategy env vars from Koyeb and keep only SENTINEL_BOOT."
+        );
+    } else if !hydrate_report.seeded_keys.is_empty() {
+        tracing::info!(
+            keys = ?hydrate_report.seeded_keys,
+            "Seeded missing runtime_configs keys into SQLite"
+        );
+    }
+    if hydrate_report.boot_mode == Some(BootMode::SetupRequired) {
+        if let Some(code) = hydrate_report.setup_code {
+            tracing::warn!(
+                setup_code = %code,
+                "FIRST-RUN SETUP REQUIRED: open the OKX Sentinel APK, enter this setup_code on the login screen to initialize admin password and exchange APIs. Trading is paused until setup completes."
+            );
+        }
+    }
+
+    let state = AppState::build_with_config(pool.clone(), config_store.clone());
     state.notifier.load_persisted_state().await;
     state.r2_backup.mark_restored_on_boot(restored_on_boot).await;
+    state.r2_backup.set_remote_etag(restored_etag).await;
+
+    if (hydrate_report.migrated_from_env
+        || hydrate_report.mutated
+        || hydrate_report.password_reset_applied)
+        && state.r2_backup.is_enabled()
+        && config_store.boot_mode() == BootMode::Ready
+    {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "env_migration").await {
+            tracing::warn!(error = %err, "Failed uploading hydrated runtime_configs snapshot to R2");
+        }
+    }
+
     let active_count = state.scheduler.sync_all_active_traders(&pool).await;
-    tracing::info!(active_count, "Scheduler initialized");
+    tracing::info!(active_count, boot_mode = ?config_store.boot_mode(), "Scheduler initialized");
 
     let bg_cancel = CancellationToken::new();
     state.risk.ensure_initialized().await;
@@ -141,14 +351,16 @@ async fn main() {
     state.outbox.spawn_background(bg_cancel.clone());
     state.martin.spawn_background(bg_cancel.clone());
 
-    if let Ok(true) = state.binance.check_position_mode_dual().await {
-        tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but engine uses BOTH one-way mode!");
-        state
-            .notifier
-            .send_html_message(
-                "🚨 <b>【系统启动风险警告】</b>\n检测到币安账户处于<b>双向持仓模式 (Hedge Mode)</b>，而当前跟单引擎采用单向持仓 (BOTH)，可能导致下单被拒，请及时切换为单向持仓！",
-            )
-            .await;
+    if config_store.boot_mode() == BootMode::Ready && state.binance.has_credentials() {
+        if let Ok(true) = state.binance.check_position_mode_dual().await {
+            tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but engine uses BOTH one-way mode!");
+            state
+                .notifier
+                .send_html_message(
+                    "🚨 <b>【系统启动风险警告】</b>\n检测到币安账户处于<b>双向持仓模式 (Hedge Mode)</b>，而当前跟单引擎采用单向持仓 (BOTH)，可能导致下单被拒，请及时切换为单向持仓！",
+                )
+                .await;
+        }
     }
 
     {
@@ -163,6 +375,9 @@ async fn main() {
                     _ = bg_token.cancelled() => break,
                     _ = interval.tick() => {
                         ticks += 1;
+                        if bg_state.config.boot_mode() != BootMode::Ready {
+                            continue;
+                        }
                         let _ = okx_sentinel_backend::api::copytrade::reconcile_with_binance(&bg_state).await;
                         let closed = bg_state.copytrade.reconcile_orphan_positions().await;
                         if closed > 0 {
@@ -193,7 +408,8 @@ async fn main() {
         });
     }
 
-    let addr: SocketAddr = format!("{}:{}", settings.server_host, settings.server_port)
+    let listen_cfg = config_store.snapshot();
+    let addr: SocketAddr = format!("{}:{}", listen_cfg.server_host, listen_cfg.server_port)
         .parse()
         .expect("Invalid SERVER_HOST / SERVER_PORT");
     tracing::info!(%addr, "HTTP server listening");
@@ -206,6 +422,7 @@ async fn main() {
     let martin_for_shutdown = state.martin.clone();
     let bg_cancel_for_shutdown = bg_cancel.clone();
     let r2_for_shutdown = state.r2_backup.clone();
+    let config_for_shutdown = state.config.clone();
     let pool_for_shutdown = pool.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -218,7 +435,10 @@ async fn main() {
             let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
                 .execute(&pool_for_shutdown)
                 .await;
-            if r2_for_shutdown.is_enabled() {
+            if r2_for_shutdown.is_enabled()
+                && config_for_shutdown.boot_mode() == BootMode::Ready
+                && !r2_for_shutdown.status().await.conflict_detected
+            {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(12),
                     r2_for_shutdown.sync_if_needed(true, "shutdown"),

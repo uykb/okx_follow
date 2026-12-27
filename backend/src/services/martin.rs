@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     collectors::{
         binance::{format_price, format_quantity, BinanceApi, SymbolRules},
-        binance_ws::{spawn_binance_user_stream, UserOrderUpdate},
+        binance_ws::{spawn_binance_user_stream_with_reload, UserOrderUpdate},
     },
     db::{get_decimal, get_opt_datetime},
     services::notifier::{format_gmt8, format_gmt8_now, NotifierBackend},
@@ -207,6 +207,7 @@ impl Default for MartinRuntimeState {
 
 pub struct MartinStrategyService {
     pool: SqlitePool,
+    config: Option<Arc<crate::config_store::ConfigStore>>,
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     state_mu: RwLock<MartinRuntimeState>,
@@ -223,6 +224,25 @@ impl MartinStrategyService {
     ) -> Self {
         Self {
             pool,
+            config: None,
+            binance,
+            notifier,
+            state_mu: RwLock::new(MartinRuntimeState::default()),
+            grid_mu: Mutex::new(()),
+            tp_mu: Mutex::new(()),
+            tp_dirty: AtomicBool::new(false),
+        }
+    }
+
+    pub fn with_config(
+        pool: SqlitePool,
+        config: Arc<crate::config_store::ConfigStore>,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+    ) -> Self {
+        Self {
+            pool,
+            config: Some(config),
             binance,
             notifier,
             state_mu: RwLock::new(MartinRuntimeState::default()),
@@ -1972,11 +1992,25 @@ impl MartinStrategyService {
             svc.sync_fills_from_exchange().await;
 
             let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
-            spawn_binance_user_stream(
+            let (dummy_tx, dummy_rx) = tokio::sync::watch::channel(0u64);
+            let ws_reload_rx = svc
+                .config
+                .as_ref()
+                .map(|c| c.subscribe())
+                .unwrap_or_else(|| dummy_rx.clone());
+            let mut loop_reload_rx = svc
+                .config
+                .as_ref()
+                .map(|c| c.subscribe())
+                .unwrap_or(dummy_rx);
+            let _keep_dummy = dummy_tx;
+
+            spawn_binance_user_stream_with_reload(
                 svc.binance.clone(),
                 MARTIN_SYMBOL.to_string(),
                 tx,
                 cancel.clone(),
+                ws_reload_rx,
             );
 
             let svc_ws = Arc::clone(&svc);
@@ -2005,6 +2039,15 @@ impl MartinStrategyService {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    res = loop_reload_rx.changed() => {
+                        if res.is_ok() {
+                            tracing::info!("MartinStrategyService reloading state after config change");
+                            svc.state_mu.write().await.rules = None;
+                            svc.init_and_sync_state().await;
+                            svc.refresh_cache().await;
+                            svc.sync_fills_from_exchange().await;
+                        }
+                    }
                     _ = price_tick.tick() => {
                         if svc.binance.has_credentials() {
                             if let Some(px) = svc.binance.get_symbol_price(MARTIN_SYMBOL).await {

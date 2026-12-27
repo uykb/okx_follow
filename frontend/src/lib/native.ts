@@ -23,6 +23,7 @@ export interface AppInfo {
   versionName: string;
   versionCode: number;
   packageName: string;
+  abi?: string;
   ignoringBatteryOptimizations: boolean;
 }
 
@@ -46,6 +47,14 @@ export interface ApkInstallResult {
   started: boolean;
   needsInstallPermission?: boolean;
   error?: string;
+}
+
+export interface ApkDownloadProgress {
+  stage: "downloading" | "verifying" | "installing" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message?: string;
 }
 
 export type ScreenOrientationMode = "portrait" | "landscape" | "unspecified";
@@ -82,11 +91,16 @@ interface AlertBridgePlugin {
   downloadAndInstallApk(options: {
     apkUrl: string;
     expectedSha256?: string;
+    authToken?: string;
   }): Promise<ApkInstallResult>;
   setScreenOrientation(options: { mode: ScreenOrientationMode }): Promise<{ ok: boolean }>;
   addListener(
     eventName: "deepLink",
     listenerFunc: (event: { route: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "apkDownloadProgress",
+    listenerFunc: (event: ApkDownloadProgress) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -95,9 +109,10 @@ const AlertBridge = registerPlugin<AlertBridgePlugin>("AlertBridge");
 const API_BASE_KEY = "okx_api_base";
 const AUTH_TOKEN_KEY = "okx_auth_token";
 const ALERTS_ENABLED_KEY = "okx_native_alerts_enabled";
+const AUTO_CHECK_UPDATE_KEY = "okx_auto_check_update";
 const DEVICE_ID_KEY = "okx_device_id";
 
-const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.2.0";
+const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.3.0";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
@@ -586,6 +601,7 @@ export async function exportDiagnostics(): Promise<ExportDiagnosticsResult> {
 export async function downloadAndInstallApk(options: {
   apkUrl: string;
   expectedSha256?: string;
+  authToken?: string;
 }): Promise<ApkInstallResult> {
   if (!isNativeApp()) {
     return { started: false, error: "仅 Android App 支持应用内下载安装" };
@@ -594,6 +610,71 @@ export async function downloadAndInstallApk(options: {
     return await AlertBridge.downloadAndInstallApk(options);
   } catch (err: any) {
     return { started: false, error: err?.message || "启动 APK 下载失败" };
+  }
+}
+
+export function onApkDownloadProgress(cb: (progress: ApkDownloadProgress) => void): () => void {
+  if (!isNativeApp()) return () => {};
+  let disposed = false;
+  let listenerHandle: PluginListenerHandle | null = null;
+
+  AlertBridge.addListener("apkDownloadProgress", (event) => {
+    if (!disposed && event) {
+      cb(event);
+    }
+  })
+    .then((handle) => {
+      if (disposed) {
+        void handle.remove();
+      } else {
+        listenerHandle = handle;
+      }
+    })
+    .catch(() => {
+      // ignore if native listener unavailable
+    });
+
+  return () => {
+    disposed = true;
+    if (listenerHandle) {
+      void listenerHandle.remove();
+      listenerHandle = null;
+    }
+  };
+}
+
+export async function getAutoCheckUpdateEnabled(): Promise<boolean> {
+  if (isNativeApp()) {
+    try {
+      const { value } = await Preferences.get({ key: AUTO_CHECK_UPDATE_KEY });
+      if (value === null || value === undefined || value === "") return true;
+      return value === "1" || value === "true";
+    } catch {
+      return true;
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(AUTO_CHECK_UPDATE_KEY);
+    if (raw === null || raw === "") return true;
+    return raw === "1" || raw === "true";
+  } catch {
+    return true;
+  }
+}
+
+export async function setAutoCheckUpdateEnabled(enabled: boolean): Promise<void> {
+  const str = enabled ? "1" : "0";
+  if (isNativeApp()) {
+    try {
+      await Preferences.set({ key: AUTO_CHECK_UPDATE_KEY, value: str });
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    window.localStorage.setItem(AUTO_CHECK_UPDATE_KEY, str);
+  } catch {
+    // ignore
   }
 }
 

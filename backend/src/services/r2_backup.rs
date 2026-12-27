@@ -17,7 +17,12 @@ use sqlx::{Row, SqlitePool};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Settings, db::normalize_sqlite_path};
+use crate::{
+    config::Settings,
+    config_store::{BootMode, ConfigStore},
+    db::normalize_sqlite_path,
+    services::notifier::NotifierBackend,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -28,7 +33,11 @@ const MIN_SQLITE_BYTES: usize = 4096;
 pub enum RestoreOutcome {
     Disabled,
     LocalExists,
-    Restored { bytes: usize, sha256: String },
+    Restored {
+        bytes: usize,
+        sha256: String,
+        etag: Option<String>,
+    },
     NotFound,
     Failed(String),
 }
@@ -42,14 +51,31 @@ pub struct R2BackupStatus {
     pub last_sync_reason: Option<String>,
     pub last_error: Option<String>,
     pub sync_count: u64,
+    pub conflict_detected: bool,
+    pub remote_etag: Option<String>,
 }
 
 #[derive(Default)]
 struct SyncState {
     last_uploaded_fp: Option<String>,
     last_snapshot_sha256: Option<String>,
+    last_etag: Option<String>,
+    conflict_detected: bool,
     last_upload_instant: Option<Instant>,
     status: R2BackupStatus,
+}
+
+fn normalize_strong_etag(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("etag")?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    let unquoted = raw.trim_matches('"').trim();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(format!("\"{unquoted}\""))
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -263,6 +289,7 @@ pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOu
                         .get("x-amz-meta-sha256")
                         .and_then(|v| v.to_str().ok())
                         .map(|s| s.trim().to_ascii_lowercase());
+                    let etag = normalize_strong_etag(resp.headers());
                     let body = match resp.bytes().await {
                         Ok(b) => b,
                         Err(e) => {
@@ -316,6 +343,7 @@ pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOu
                     return RestoreOutcome::Restored {
                         bytes: body.len(),
                         sha256: actual_sha,
+                        etag,
                     };
                 }
 
@@ -538,12 +566,29 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     );
     hasher.update(ev_line.as_bytes());
 
+    let rc_rows = sqlx::query(
+        "SELECT key, version, updated_at FROM runtime_configs ORDER BY key ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    hasher.update(b"RC:");
+    for r in rc_rows {
+        let line = format!(
+            "{}|{}|{}\n",
+            r.try_get::<String, _>("key").unwrap_or_default(),
+            r.try_get::<i64, _>("version").unwrap_or(0),
+            r.try_get::<String, _>("updated_at").unwrap_or_default(),
+        );
+        hasher.update(line.as_bytes());
+    }
+
     Ok(hex::encode(hasher.finalize()))
 }
 
 pub struct R2BackupService {
     pool: SqlitePool,
-    settings: Settings,
+    config: Arc<ConfigStore>,
+    notifier: Option<Arc<dyn NotifierBackend>>,
     db_path: String,
     client: Client,
     sync_lock: Mutex<()>,
@@ -553,8 +598,17 @@ pub struct R2BackupService {
 
 impl R2BackupService {
     pub fn new(pool: SqlitePool, settings: Settings) -> Self {
-        let db_path = normalize_sqlite_path(&settings.database_url);
-        let enabled = settings.r2_enabled() && db_path != ":memory:";
+        Self::with_config(pool, Arc::new(ConfigStore::from_settings(settings)), None)
+    }
+
+    pub fn with_config(
+        pool: SqlitePool,
+        config: Arc<ConfigStore>,
+        notifier: Option<Arc<dyn NotifierBackend>>,
+    ) -> Self {
+        let snap = config.snapshot();
+        let db_path = normalize_sqlite_path(&snap.database_url);
+        let enabled = snap.r2_enabled() && db_path != ":memory:";
         let initial_state = SyncState {
             status: R2BackupStatus {
                 enabled,
@@ -564,7 +618,8 @@ impl R2BackupService {
         };
         Self {
             pool,
-            settings,
+            config,
+            notifier,
             db_path,
             client: build_http_client(15),
             sync_lock: Mutex::new(()),
@@ -574,7 +629,7 @@ impl R2BackupService {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.settings.r2_enabled() && self.db_path != ":memory:"
+        self.config.snapshot().r2_enabled() && self.db_path != ":memory:"
     }
 
     pub async fn mark_restored_on_boot(&self, restored: bool) {
@@ -582,8 +637,16 @@ impl R2BackupService {
         guard.status.restored_on_boot = restored;
     }
 
+    pub async fn set_remote_etag(&self, etag: Option<String>) {
+        let mut guard = self.state.write().await;
+        guard.last_etag = etag.clone();
+        guard.status.remote_etag = etag;
+    }
+
     pub async fn status(&self) -> R2BackupStatus {
-        self.state.read().await.status.clone()
+        let mut st = self.state.read().await.status.clone();
+        st.enabled = self.is_enabled();
+        st
     }
 
     pub fn trigger_sync(&self) {
@@ -604,22 +667,37 @@ impl R2BackupService {
         if !self.is_enabled() {
             return Ok(false);
         }
+        // Guard against overwriting or seeding R2 with an uninitialized empty database
+        if self.config.boot_mode() != BootMode::Ready {
+            return Ok(false);
+        }
 
+        let cfg = self.config.snapshot();
+        let is_manual_force = reason == "manual_force";
         let _guard = self.sync_lock.lock().await;
 
         let tier1_fp = compute_tier1_fingerprint(&self.pool)
             .await
             .map_err(|e| format!("Failed to compute Tier-1 fingerprint: {e}"))?;
 
-        let (needs_upload, last_sha) = {
+        let (needs_upload, last_sha, current_etag, conflict_active) = {
             let st = self.state.read().await;
             let fp_changed = st.last_uploaded_fp.as_deref() != Some(tier1_fp.as_str());
             let stale = st
                 .last_upload_instant
-                .map(|t| t.elapsed() >= Duration::from_secs(self.settings.r2_max_backup_age_sec))
+                .map(|t| t.elapsed() >= Duration::from_secs(cfg.r2_max_backup_age_sec))
                 .unwrap_or(true);
-            (force || fp_changed || stale, st.last_snapshot_sha256.clone())
+            (
+                force || is_manual_force || fp_changed || stale,
+                st.last_snapshot_sha256.clone(),
+                st.last_etag.clone(),
+                st.conflict_detected,
+            )
         };
+
+        if conflict_active && !is_manual_force {
+            return Err("检测到 R2 数据库存在外部修改冲突 (412)，已停止自动覆写；请重启容器以加载最新库，或手动强制覆盖".to_string());
+        }
 
         if !needs_upload {
             return Ok(false);
@@ -660,17 +738,13 @@ impl R2BackupService {
         }
 
         let snapshot_sha = sha256_hex(&bytes);
-        if !force && last_sha.as_deref() == Some(snapshot_sha.as_str()) {
+        if !force && !is_manual_force && last_sha.as_deref() == Some(snapshot_sha.as_str()) {
             let mut st = self.state.write().await;
             st.last_uploaded_fp = Some(tier1_fp);
             return Ok(false);
         }
 
-        let url = match build_object_url(
-            &self.settings.r2_endpoint,
-            &self.settings.r2_bucket,
-            &self.settings.r2_object_key,
-        ) {
+        let url = match build_object_url(&cfg.r2_endpoint, &cfg.r2_bucket, &cfg.r2_object_key) {
             Ok(u) => u,
             Err(e) => {
                 self.record_error(&e).await;
@@ -683,16 +757,21 @@ impl R2BackupService {
 
         for attempt in 0..3usize {
             let amz_date = current_amz_date();
-            let extra = [
+            let mut extra: Vec<(&str, &str)> = vec![
                 ("content-type", "application/x-sqlite3"),
                 ("x-amz-meta-sha256", snapshot_sha.as_str()),
             ];
+            if !is_manual_force {
+                if let Some(ref etag) = current_etag {
+                    extra.push(("if-match", etag.as_str()));
+                }
+            }
             let mut headers = match build_sigv4_headers(
                 "PUT",
                 &url,
-                &self.settings.r2_region,
-                &self.settings.r2_access_key_id,
-                &self.settings.r2_secret_access_key,
+                &cfg.r2_region,
+                &cfg.r2_access_key_id,
+                &cfg.r2_secret_access_key,
                 &snapshot_sha,
                 &extra,
                 &amz_date,
@@ -714,14 +793,19 @@ impl R2BackupService {
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
+                    let new_etag = normalize_strong_etag(resp.headers()).or(current_etag.clone());
                     let mut st = self.state.write().await;
                     st.last_uploaded_fp = Some(tier1_fp);
                     st.last_snapshot_sha256 = Some(snapshot_sha);
+                    st.last_etag = new_etag.clone();
+                    st.conflict_detected = false;
                     st.last_upload_instant = Some(Instant::now());
                     st.status.last_sync_at = Some(Utc::now().to_rfc3339());
                     st.status.last_sync_bytes = Some(bytes.len());
                     st.status.last_sync_reason = Some(reason.to_string());
                     st.status.last_error = None;
+                    st.status.conflict_detected = false;
+                    st.status.remote_etag = new_etag;
                     st.status.sync_count += 1;
                     tracing::info!(
                         bytes = bytes.len(),
@@ -730,6 +814,25 @@ impl R2BackupService {
                         "Uploaded SQLite snapshot to R2"
                     );
                     return Ok(true);
+                }
+                Ok(resp) if resp.status() == StatusCode::PRECONDITION_FAILED => {
+                    let msg = "检测到 R2 数据库存在外部修改冲突 (HTTP 412)，已停止自动覆写以保护您的手工修改；请重启容器加载最新库，或在设置页手动强制覆盖".to_string();
+                    {
+                        let mut st = self.state.write().await;
+                        st.conflict_detected = true;
+                        st.status.conflict_detected = true;
+                        st.status.last_error = Some(msg.clone());
+                    }
+                    tracing::error!(reason = %reason, "R2 PUT HTTP 412 Precondition Failed — external modification detected, halting auto-overwrite");
+                    if let Some(ref n) = self.notifier {
+                        n.send_alert_with_cooldown(
+                            "r2_etag_conflict",
+                            300,
+                            "🚨 <b>【R2 备份冲突 - 已阻止覆盖】</b>\n检测到 Cloudflare R2 中的 <code>app.db</code> 已被外部手动修改 (HTTP 412)。\n系统已自动停止上传覆盖，保护您的修改不被冲掉；请重启 Koyeb 容器以加载最新数据库，或在设置页手动强制覆盖。",
+                        )
+                        .await;
+                    }
+                    return Err(msg);
                 }
                 Ok(resp) => {
                     let status = resp.status();
@@ -761,17 +864,30 @@ impl R2BackupService {
 
     pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
         if !self.is_enabled() {
-            tracing::info!("R2 backup disabled (missing R2_* env vars or in-memory DB)");
+            tracing::info!("R2 backup disabled (missing R2_* env vars / SENTINEL_BOOT or in-memory DB)");
             return;
         }
         let svc = self.clone();
-        let poll_secs = svc.settings.r2_sync_interval_sec;
+        let mut poll_secs = svc.config.snapshot().r2_sync_interval_sec.clamp(5, 300);
+        let mut reload_rx = svc.config.subscribe();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    res = reload_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let next_secs = svc.config.snapshot().r2_sync_interval_sec.clamp(5, 300);
+                        if next_secs != poll_secs {
+                            poll_secs = next_secs;
+                            interval = tokio::time::interval(Duration::from_secs(poll_secs));
+                            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            tracing::info!(r2_sync_interval_sec = poll_secs, "R2 backup sync interval updated live");
+                        }
+                    }
                     _ = svc.notify.notified() => {
                         tokio::select! {
                             _ = cancel.cancelled() => break,

@@ -275,21 +275,23 @@ impl OKXResponseParser {
 }
 
 pub struct OKXExchangeAdapter {
-    base_url: String,
-    api_key: String,
-    secret_key: String,
-    passphrase: String,
+    config: Arc<crate::config_store::ConfigStore>,
     client: Client,
-    rate_limiter: Arc<AsyncRateLimiter>,
+    rate_limiter_state: std::sync::RwLock<(usize, u64, Arc<AsyncRateLimiter>)>,
     orbit_alias_cache: RwLock<HashMap<String, String>>,
     lead_traders_cache: RwLock<(i64, HashMap<String, LeadTraderInfo>)>,
 }
 
 impl OKXExchangeAdapter {
     pub fn new(settings: &Settings) -> Self {
-        let timeout = Duration::from_secs_f64(settings.okx_request_timeout.max(2.0));
+        Self::with_config(Arc::new(crate::config_store::ConfigStore::from_settings(
+            settings.clone(),
+        )))
+    }
+
+    pub fn with_config(config: Arc<crate::config_store::ConfigStore>) -> Self {
+        let cfg = config.snapshot();
         let client = Client::builder()
-            .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .build()
@@ -301,19 +303,40 @@ impl OKXExchangeAdapter {
             "872859615007289344".to_string(),
         );
 
+        let calls = cfg.okx_rate_limit_calls.max(1);
+        let period_ms = (cfg.okx_rate_limit_period.max(0.2) * 1000.0) as u64;
+        let rl = Arc::new(AsyncRateLimiter::new(calls, cfg.okx_rate_limit_period.max(0.2)));
+
         Self {
-            base_url: settings.okx_base_url.clone(),
-            api_key: settings.okx_api_key.clone(),
-            secret_key: settings.okx_secret_key.clone(),
-            passphrase: settings.okx_passphrase.clone(),
+            config,
             client,
-            rate_limiter: Arc::new(AsyncRateLimiter::new(
-                settings.okx_rate_limit_calls,
-                settings.okx_rate_limit_period,
-            )),
+            rate_limiter_state: std::sync::RwLock::new((calls, period_ms, rl)),
             orbit_alias_cache: RwLock::new(initial_aliases),
             lead_traders_cache: RwLock::new((0, HashMap::new())),
         }
+    }
+
+    fn current_rate_limiter(&self, cfg: &Settings) -> Arc<AsyncRateLimiter> {
+        let calls = cfg.okx_rate_limit_calls.max(1);
+        let period_ms = (cfg.okx_rate_limit_period.max(0.2) * 1000.0) as u64;
+        {
+            let guard = self.rate_limiter_state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == calls && guard.1 == period_ms {
+                return Arc::clone(&guard.2);
+            }
+        }
+        let mut guard = self.rate_limiter_state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != calls || guard.1 != period_ms {
+            let rl = Arc::new(AsyncRateLimiter::new(calls, cfg.okx_rate_limit_period.max(0.2)));
+            *guard = (calls, period_ms, Arc::clone(&rl));
+            rl
+        } else {
+            Arc::clone(&guard.2)
+        }
+    }
+
+    pub async fn test_credentials(&self) -> Result<Value, AppError> {
+        self.request_json("/api/v5/account/config", &[], true).await
     }
 
     pub fn is_orbit_trader(code: &str) -> bool {
@@ -321,21 +344,26 @@ impl OKXExchangeAdapter {
         cleaned.len() >= 15 && cleaned.chars().all(|c| c.is_ascii_digit())
     }
 
-    fn generate_auth_headers(&self, method: &str, request_path: &str) -> Vec<(&'static str, String)> {
-        if self.api_key.is_empty() || self.secret_key.is_empty() || self.passphrase.is_empty() {
+    fn generate_auth_headers(
+        cfg: &Settings,
+        method: &str,
+        request_path: &str,
+    ) -> Vec<(&'static str, String)> {
+        if cfg.okx_api_key.is_empty() || cfg.okx_secret_key.is_empty() || cfg.okx_passphrase.is_empty()
+        {
             return vec![];
         }
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let message = format!("{}{}{}", ts, method.to_uppercase(), request_path);
         let mut mac =
-            HmacSha256::new_from_slice(self.secret_key.as_bytes()).expect("HMAC accepts any key");
+            HmacSha256::new_from_slice(cfg.okx_secret_key.as_bytes()).expect("HMAC accepts any key");
         mac.update(message.as_bytes());
         let sign = BASE64.encode(mac.finalize().into_bytes());
         vec![
-            ("OK-ACCESS-KEY", self.api_key.clone()),
+            ("OK-ACCESS-KEY", cfg.okx_api_key.clone()),
             ("OK-ACCESS-SIGN", sign),
             ("OK-ACCESS-TIMESTAMP", ts),
-            ("OK-ACCESS-PASSPHRASE", self.passphrase.clone()),
+            ("OK-ACCESS-PASSPHRASE", cfg.okx_passphrase.clone()),
         ]
     }
 
@@ -353,15 +381,22 @@ impl OKXExchangeAdapter {
                 .collect();
             query = format!("?{}", encoded.join("&"));
         }
+        let cfg = self.config.snapshot();
+        let rl = self.current_rate_limiter(&cfg);
+        let timeout_dur = Duration::from_secs_f64(cfg.okx_request_timeout.max(2.0));
         let path_with_query = format!("{endpoint}{query}");
-        let url = format!("{}{}", self.base_url, path_with_query);
+        let url = format!("{}{}", cfg.okx_base_url, path_with_query);
 
         let backoff_ms = [500u64, 1000, 2000];
         for (attempt, delay) in backoff_ms.iter().enumerate() {
-            self.rate_limiter.acquire().await;
-            let mut req = self.client.get(&url).header("Accept", "application/json");
+            rl.acquire().await;
+            let mut req = self
+                .client
+                .get(&url)
+                .timeout(timeout_dur)
+                .header("Accept", "application/json");
             if is_auth {
-                for (k, v) in self.generate_auth_headers("GET", &path_with_query) {
+                for (k, v) in Self::generate_auth_headers(&cfg, "GET", &path_with_query) {
                     req = req.header(k, v);
                 }
             }
@@ -484,7 +519,8 @@ impl OKXExchangeAdapter {
     }
 
     pub async fn verify_orbit_trader(&self, author_id: &str) -> TraderProfileDTO {
-        let url = format!("{}/orbit/user/{}", self.base_url, author_id);
+        let cfg = self.config.snapshot();
+        let url = format!("{}/orbit/user/{}", cfg.okx_base_url, author_id);
         if let Some(data) = self.scrape_app_state(&url).await {
             let orbit = &data["appContext"]["initialProps"]["orbit"];
             let detail = &orbit["authorDetail"];
@@ -509,7 +545,7 @@ impl OKXExchangeAdapter {
             };
         }
 
-        if !self.api_key.is_empty() {
+        if !cfg.okx_api_key.is_empty() {
             if let Ok(payload) = self
                 .request_json(
                     OKX_ORBIT_LEADERBOARD,
@@ -546,7 +582,8 @@ impl OKXExchangeAdapter {
     }
 
     pub async fn get_orbit_positions(&self, author_id: &str) -> Result<Vec<StandardPositionDTO>, AppError> {
-        if self.api_key.is_empty() {
+        let cfg = self.config.snapshot();
+        if cfg.okx_api_key.is_empty() {
             tracing::warn!(
                 author_id,
                 "Cannot query Orbit positions: OKX_API_KEY is not configured"
@@ -577,12 +614,13 @@ impl OKXExchangeAdapter {
             return Some(aid);
         }
 
-        let url = format!("{}/zh-hans/copy-trading/account/{}", self.base_url, cleaned);
+        let cfg = self.config.snapshot();
+        let url = format!("{}/zh-hans/copy-trading/account/{}", cfg.okx_base_url, cleaned);
         let data = self.scrape_app_state(&url).await?;
         let nick = data["appContext"]["initialProps"]["preProcess"]["leaderAccountInfo"]["nickName"]
             .as_str()?
             .trim();
-        if nick.is_empty() || self.api_key.is_empty() {
+        if nick.is_empty() || cfg.okx_api_key.is_empty() {
             return None;
         }
         let search_res = self

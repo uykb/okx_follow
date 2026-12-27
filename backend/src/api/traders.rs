@@ -62,7 +62,10 @@ async fn create_trader(
     if payload.unique_code.trim().is_empty() {
         return Err(AppError::bad_request(42200, "unique_code cannot be empty"));
     }
-    if !(2..=60).contains(&payload.poll_interval) {
+    let poll_interval = payload
+        .poll_interval
+        .unwrap_or_else(|| state.config.snapshot().default_poll_interval.clamp(2, 60));
+    if !(2..=60).contains(&poll_interval) {
         return Err(AppError::bad_request(
             42200,
             "poll_interval must be between 2 and 60 seconds",
@@ -120,7 +123,7 @@ async fn create_trader(
     .bind(&payload.exchange)
     .bind(&profile.unique_code)
     .bind(&nick_name)
-    .bind(payload.poll_interval)
+    .bind(poll_interval)
     .bind(&now_str)
     .fetch_one(&state.pool)
     .await?;

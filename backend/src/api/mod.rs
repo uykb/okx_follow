@@ -6,7 +6,7 @@ pub mod positions;
 pub mod system;
 pub mod traders;
 
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Query, State},
@@ -27,15 +27,17 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use crate::{config::Settings, AppState};
+use crate::{config_store::ConfigStore, AppState};
 
 async fn root_status(State(state): State<AppState>) -> Json<Value> {
+    let cfg = state.config.snapshot();
     Json(json!({
         "code": 0,
         "status": "ok",
-        "service": state.settings.app_name,
-        "env": state.settings.app_env,
+        "service": cfg.app_name,
+        "env": cfg.app_env,
         "api_version": "1",
+        "boot_mode": state.config.boot_mode(),
     }))
 }
 
@@ -94,8 +96,10 @@ async fn health_check(
     State(state): State<AppState>,
     Query(q): Query<HealthQuery>,
 ) -> Json<Value> {
+    let cfg = state.config.snapshot();
+    let boot_mode = state.config.boot_mode();
     let r2_status = state.r2_backup.status().await;
-    let release = system::load_effective_app_release(&state.pool, &state.settings).await;
+    let release = system::load_effective_app_release(&state.pool, &cfg).await;
     let server_version = env!("CARGO_PKG_VERSION");
     let public_ip = if q.refresh_ip {
         resolve_server_public_ip(&state, true).await
@@ -103,13 +107,14 @@ async fn health_check(
         state.public_ip_cache.read().await.1.clone()
     };
     let capabilities = json!({
-        "r2_enabled": state.settings.r2_enabled(),
-        "copytrade_enabled": state.settings.binance_copy_trade_enabled,
+        "r2_enabled": cfg.r2_enabled(),
+        "copytrade_enabled": cfg.binance_copy_trade_enabled,
     });
     Json(json!({
         "code": 0,
         "msg": "success",
         "status": "ok",
+        "boot_mode": boot_mode,
         "server_version": server_version,
         "public_ip": public_ip,
         "min_app_version": release.min_app_version,
@@ -117,8 +122,9 @@ async fn health_check(
         "release_url": release.release_url,
         "data": {
             "status": "ok",
-            "app": state.settings.app_name,
-            "env": state.settings.app_env,
+            "boot_mode": boot_mode,
+            "app": cfg.app_name,
+            "env": cfg.app_env,
             "api_version": "1",
             "server_version": server_version,
             "public_ip": public_ip,
@@ -128,12 +134,12 @@ async fn health_check(
             "capabilities": capabilities,
             "r2_backup": r2_status,
         },
-        "app": state.settings.app_name,
-        "env": state.settings.app_env,
+        "app": cfg.app_name,
+        "env": cfg.app_env,
     }))
 }
 
-fn build_cors_layer(settings: &Settings) -> CorsLayer {
+fn build_cors_layer(config: Arc<ConfigStore>) -> CorsLayer {
     let allow_headers = [
         header::CONTENT_TYPE,
         header::AUTHORIZATION,
@@ -156,35 +162,30 @@ fn build_cors_layer(settings: &Settings) -> CorsLayer {
         Method::OPTIONS,
     ];
 
-    let origins: Vec<HeaderValue> = settings
-        .allowed_origins
-        .iter()
-        .filter_map(|o| HeaderValue::from_str(o).ok())
-        .collect();
-
-    if !origins.is_empty() {
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list(origins))
-            .allow_credentials(true)
-            .allow_methods(allow_methods)
-            .allow_headers(allow_headers)
-    } else if settings.app_env.eq_ignore_ascii_case("development") {
-        CorsLayer::very_permissive()
-    } else {
-        let cap_origins = [
-            HeaderValue::from_static("https://localhost"),
-            HeaderValue::from_static("capacitor://localhost"),
-        ];
-        CorsLayer::new()
-            .allow_origin(AllowOrigin::list(cap_origins))
-            .allow_credentials(true)
-            .allow_methods(allow_methods)
-            .allow_headers(allow_headers)
-    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            let cfg = config.snapshot();
+            if !cfg.allowed_origins.is_empty() {
+                cfg.allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin_str))
+            } else if cfg.app_env.eq_ignore_ascii_case("development") {
+                true
+            } else {
+                origin_str.eq_ignore_ascii_case("https://localhost")
+                    || origin_str.eq_ignore_ascii_case("capacitor://localhost")
+            }
+        }))
+        .allow_credentials(true)
+        .allow_methods(allow_methods)
+        .allow_headers(allow_headers)
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let cors = build_cors_layer(&state.settings);
+    let cors = build_cors_layer(state.config.clone());
     let compression = CompressionLayer::new().compress_when(
         DefaultPredicate::new().and(NotForContentType::const_new("text/event-stream")),
     );

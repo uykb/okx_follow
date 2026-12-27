@@ -1,6 +1,6 @@
 [package]
 name = "okx-sentinel-backend"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "High-performance OKX CopyTrading Monitor, In-App Alert Hub, and Binance Copy-Trading Engine in Rust/Axum"
 
@@ -10,7 +10,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "sqlite", "chrono"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -27,6 +27,7 @@ urlencoding = "2"
 futures = "0.3"
 thiserror = "2"
 getrandom = "0.2"
+ring = "0.17"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

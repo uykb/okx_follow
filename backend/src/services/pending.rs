@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     collectors::binance::{calculate_order_quantity, format_quantity, BinanceApi},
     config::Settings,
+    config_store::ConfigStore,
     db::{row_to_copy_position, row_to_pending_order},
     models::CopyTradePendingOrder,
     services::{locks::SymbolLockRegistry, notifier::NotifierBackend, outbox::OutboxWorker},
@@ -17,7 +18,7 @@ use crate::{
 
 pub struct PendingOrderService {
     pool: SqlitePool,
-    settings: Settings,
+    config: Arc<ConfigStore>,
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     symbol_locks: Arc<SymbolLockRegistry>,
@@ -33,9 +34,27 @@ impl PendingOrderService {
         symbol_locks: Arc<SymbolLockRegistry>,
         outbox: Arc<OutboxWorker>,
     ) -> Self {
+        Self::with_config(
+            pool,
+            Arc::new(ConfigStore::from_settings(settings)),
+            binance,
+            notifier,
+            symbol_locks,
+            outbox,
+        )
+    }
+
+    pub fn with_config(
+        pool: SqlitePool,
+        config: Arc<ConfigStore>,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        symbol_locks: Arc<SymbolLockRegistry>,
+        outbox: Arc<OutboxWorker>,
+    ) -> Self {
         Self {
             pool,
-            settings,
+            config,
             binance,
             notifier,
             symbol_locks,
@@ -45,7 +64,8 @@ impl PendingOrderService {
 
     pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
         let svc = Arc::clone(self);
-        let poll_sec = self.settings.copy_limit_poll_interval_sec.clamp(2, 60);
+        let mut poll_sec = self.config.snapshot().copy_limit_poll_interval_sec.clamp(2, 60);
+        let mut reload_rx = self.config.subscribe();
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(poll_sec));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -54,6 +74,18 @@ impl PendingOrderService {
                     _ = cancel.cancelled() => {
                         tracing::info!("PendingOrderService stopped");
                         break;
+                    }
+                    res = reload_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let next_sec = svc.config.snapshot().copy_limit_poll_interval_sec.clamp(2, 60);
+                        if next_sec != poll_sec {
+                            poll_sec = next_sec;
+                            ticker = interval(Duration::from_secs(poll_sec));
+                            ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                            tracing::info!(poll_sec, "PendingOrderService poll interval updated live");
+                        }
                     }
                     _ = ticker.tick() => {
                         let _ = svc.poll_once().await;
@@ -487,7 +519,7 @@ impl PendingOrderService {
         let now_str = now.to_rfc3339();
         let mut final_status = "EXPIRED";
 
-        if self.settings.copy_limit_expire_fallback_market && unfilled_qty > Decimal::ZERO {
+        if self.config.snapshot().copy_limit_expire_fallback_market && unfilled_qty > Decimal::ZERO {
             if let Some(rules) = self.binance.get_symbol_rules(&pending.binance_symbol).await {
                 let mkt_px = self
                     .binance

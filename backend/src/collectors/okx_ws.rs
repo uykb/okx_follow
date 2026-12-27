@@ -16,7 +16,11 @@ use tokio::time::{interval, sleep, timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::services::notifier::{format_gmt8_now, NotifierBackend};
+use crate::{
+    config::Settings,
+    config_store::ConfigStore,
+    services::notifier::{format_gmt8_now, NotifierBackend},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OkxTicker {
@@ -38,8 +42,7 @@ pub struct OkxWsStatus {
 }
 
 pub struct OkxWsClient {
-    ws_url: String,
-    auto_subscribe: bool,
+    config: Arc<ConfigStore>,
     tickers: RwLock<HashMap<String, OkxTicker>>,
     subscriptions: RwLock<HashSet<String>>,
     sub_notify: Notify,
@@ -49,9 +52,15 @@ pub struct OkxWsClient {
 
 impl OkxWsClient {
     pub fn new(ws_url: impl Into<String>, auto_subscribe: bool) -> Arc<Self> {
+        let mut settings = Settings::from_env();
+        settings.okx_ws_url = ws_url.into();
+        settings.okx_ws_auto_subscribe = auto_subscribe;
+        Self::with_config(Arc::new(ConfigStore::from_settings(settings)))
+    }
+
+    pub fn with_config(config: Arc<ConfigStore>) -> Arc<Self> {
         Arc::new(Self {
-            ws_url: ws_url.into(),
-            auto_subscribe,
+            config,
             tickers: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashSet::new()),
             sub_notify: Notify::new(),
@@ -105,7 +114,7 @@ impl OkxWsClient {
     }
 
     pub async fn ensure_subscribed(&self, inst_ids: &[String]) {
-        if !self.auto_subscribe || inst_ids.is_empty() {
+        if !self.config.snapshot().okx_ws_auto_subscribe || inst_ids.is_empty() {
             return;
         }
         let mut added = false;
@@ -134,10 +143,11 @@ impl OkxWsClient {
             .read()
             .await
             .map(|ts| (Utc::now() - ts).num_seconds().max(0));
+        let cfg = self.config.snapshot();
         OkxWsStatus {
             connected,
-            auto_subscribe: self.auto_subscribe,
-            ws_url: self.ws_url.clone(),
+            auto_subscribe: cfg.okx_ws_auto_subscribe,
+            ws_url: cfg.okx_ws_url.clone(),
             subscribed_count: subscribed_inst_ids.len(),
             subscribed_inst_ids,
             cached_ticker_count,
@@ -151,10 +161,6 @@ impl OkxWsClient {
         notifier: Arc<dyn NotifierBackend>,
         cancel: CancellationToken,
     ) {
-        if !self.auto_subscribe {
-            tracing::info!("OKX WS auto-subscribe disabled by configuration");
-            return;
-        }
         let client = Arc::clone(self);
         tokio::spawn(async move {
             client.seed_subscriptions_from_db(&pool).await;
@@ -201,9 +207,21 @@ impl OkxWsClient {
         let mut backoff_sec = 1u64;
         let mut disconnected_since: Option<Instant> = None;
         let mut alerted_disconnect = false;
+        let mut reload_rx = self.config.subscribe();
         loop {
             if cancel.is_cancelled() {
                 break;
+            }
+            let cfg = self.config.snapshot();
+            if !cfg.okx_ws_auto_subscribe {
+                *self.connected.write().await = false;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = reload_rx.changed() => {
+                        if res.is_err() { break; }
+                        continue;
+                    }
+                }
             }
             // Do not open an idle connection until we have at least one instrument to subscribe,
             // or wait cleanly until notified / cancelled.
@@ -211,19 +229,24 @@ impl OkxWsClient {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = self.sub_notify.notified() => {}
+                    res = reload_rx.changed() => {
+                        if res.is_err() { break; }
+                        continue;
+                    }
                 }
                 if cancel.is_cancelled() {
                     break;
                 }
             }
 
-            tracing::info!(ws_url = %self.ws_url, "Connecting to OKX Public WebSocket");
-            match timeout(Duration::from_secs(12), connect_async(&self.ws_url)).await {
+            let ws_url = cfg.okx_ws_url.clone();
+            tracing::info!(ws_url = %ws_url, "Connecting to OKX Public WebSocket");
+            match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
                 Ok(Ok((ws_stream, _))) => {
                     *self.connected.write().await = true;
                     backoff_sec = 1;
                     disconnected_since = None;
-                    tracing::info!(ws_url = %self.ws_url, "OKX Public WebSocket connected");
+                    tracing::info!(ws_url = %ws_url, "OKX Public WebSocket connected");
                     if alerted_disconnect {
                         let msg = format!(
                             "✅ <b>【信号源恢复 - OKX WebSocket】</b>\nOKX 实时行情连接已恢复。\n⏱ 恢复时间: {} (GMT+8)",
@@ -252,6 +275,19 @@ impl OkxWsClient {
                                 let _ = write.send(Message::Close(None)).await;
                                 *self.connected.write().await = false;
                                 return;
+                            }
+                            res = reload_rx.changed() => {
+                                if res.is_err() {
+                                    let _ = write.send(Message::Close(None)).await;
+                                    *self.connected.write().await = false;
+                                    return;
+                                }
+                                let next_cfg = self.config.snapshot();
+                                if !next_cfg.okx_ws_auto_subscribe || next_cfg.okx_ws_url != ws_url {
+                                    tracing::info!("OKX WS config changed; reconnecting");
+                                    let _ = write.send(Message::Close(None)).await;
+                                    break;
+                                }
                             }
                             _ = self.sub_notify.notified() => {
                                 if let Err(err) = self.flush_pending_subscriptions(&mut write, &mut sent_subs).await {

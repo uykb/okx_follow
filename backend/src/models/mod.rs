@@ -72,16 +72,11 @@ pub struct TraderCreateDTO {
     pub unique_code: String,
     #[serde(default)]
     pub nick_name: Option<String>,
-    #[serde(default = "default_poll_interval")]
-    pub poll_interval: i64,
+    pub poll_interval: Option<i64>,
 }
 
 fn default_exchange() -> String {
     "okx".to_string()
-}
-
-fn default_poll_interval() -> i64 {
-    3
 }
 
 #[derive(Debug, Clone, Deserialize)]

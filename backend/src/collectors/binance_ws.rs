@@ -87,6 +87,17 @@ pub fn spawn_binance_user_stream(
     tx: mpsc::Sender<UserOrderUpdate>,
     cancel: CancellationToken,
 ) {
+    let (_tx, rx) = tokio::sync::watch::channel(0u64);
+    spawn_binance_user_stream_with_reload(binance, target_symbol, tx, cancel, rx);
+}
+
+pub fn spawn_binance_user_stream_with_reload(
+    binance: Arc<dyn BinanceApi>,
+    target_symbol: String,
+    tx: mpsc::Sender<UserOrderUpdate>,
+    cancel: CancellationToken,
+    mut reload_rx: tokio::sync::watch::Receiver<u64>,
+) {
     tokio::spawn(async move {
         let mut backoff_sec = 2u64;
         loop {
@@ -96,6 +107,7 @@ pub fn spawn_binance_user_stream(
             if !binance.has_credentials() {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    _ = reload_rx.changed() => continue,
                     _ = sleep(Duration::from_secs(30)) => continue,
                 }
             }
@@ -129,6 +141,14 @@ pub fn spawn_binance_user_stream(
                             _ = cancel.cancelled() => {
                                 let _ = write.send(Message::Close(None)).await;
                                 return;
+                            }
+                            res = reload_rx.changed() => {
+                                if res.is_ok() {
+                                    tracing::info!(symbol = %target_symbol, "Config reloaded; reconnecting Binance User Data Stream with fresh listenKey");
+                                    let _ = write.send(Message::Close(None)).await;
+                                    backoff_sec = 1;
+                                    break;
+                                }
                             }
                             _ = keepalive_tick.tick() => {
                                 if let Err(err) = binance.keepalive_listen_key(&listen_key).await {

@@ -39,7 +39,7 @@ use crate::{
 
 pub struct CopyTradeService {
     pool: SqlitePool,
-    settings: Settings,
+    config: Arc<crate::config_store::ConfigStore>,
     okx: Arc<OKXExchangeAdapter>,
     okx_ws: Arc<OkxWsClient>,
     binance: Arc<dyn BinanceApi>,
@@ -69,9 +69,40 @@ impl CopyTradeService {
         rules: Arc<CopyRuleEngine>,
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
+        Self::with_config(
+            pool,
+            Arc::new(crate::config_store::ConfigStore::from_settings(settings)),
+            okx,
+            okx_ws,
+            binance,
+            notifier,
+            pending_service,
+            symbol_locks,
+            risk,
+            outbox,
+            rules,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_config(
+        pool: SqlitePool,
+        config: Arc<crate::config_store::ConfigStore>,
+        okx: Arc<OKXExchangeAdapter>,
+        okx_ws: Arc<OkxWsClient>,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        pending_service: Arc<PendingOrderService>,
+        symbol_locks: Arc<SymbolLockRegistry>,
+        risk: Arc<RiskEngine>,
+        outbox: Arc<OutboxWorker>,
+        rules: Arc<CopyRuleEngine>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
         Self {
             pool,
-            settings,
+            config,
             okx,
             okx_ws,
             binance,
@@ -155,19 +186,17 @@ impl CopyTradeService {
     }
 
     pub fn is_trader_target(&self, trader_unique_code: &str) -> bool {
-        if !self.settings.binance_copy_trade_enabled {
+        let cfg = self.config.snapshot();
+        if !cfg.binance_copy_trade_enabled {
             return false;
         }
         let code = trader_unique_code.trim();
-        self.settings
-            .binance_target_trader_codes
-            .iter()
-            .any(|t| t == code)
+        cfg.binance_target_trader_codes.iter().any(|t| t == code)
     }
 
     async fn determine_leverage(&self, binance_symbol: &str) -> i64 {
         let max_lev = self.binance.get_symbol_max_leverage(binance_symbol).await;
-        if let Some(&cap) = self.settings.binance_symbol_leverage_caps.get(binance_symbol) {
+        if let Some(&cap) = self.config.snapshot().binance_symbol_leverage_caps.get(binance_symbol) {
             max_lev.min(cap)
         } else {
             max_lev
@@ -280,7 +309,7 @@ impl CopyTradeService {
             target_notional = base_notional;
         }
 
-        let max_mult = Decimal::from_f64_retain(self.settings.binance_max_add_multiplier)
+        let max_mult = Decimal::from_f64_retain(self.config.snapshot().binance_max_add_multiplier)
             .unwrap_or(Decimal::from(5));
         let max_add_notional = base_notional * max_mult;
         if max_mult > Decimal::ZERO && target_notional > max_add_notional {
@@ -503,8 +532,9 @@ impl CopyTradeService {
         binance_symbol: &str,
         trader_name: &str,
     ) {
+        let cfg = self.config.snapshot();
         // 0. Stale signal guard
-        let max_age_sec = self.settings.binance_max_open_age_sec;
+        let max_age_sec = cfg.binance_max_open_age_sec;
         if max_age_sec > 0 {
             if let Some(age_sec) = Self::get_signal_age_seconds(event, None) {
                 if age_sec > max_age_sec as f64 {
@@ -575,7 +605,7 @@ impl CopyTradeService {
             .await;
             return;
         }
-        let mult = Decimal::from_f64_retain(self.settings.binance_notional_multiplier)
+        let mult = Decimal::from_f64_retain(cfg.binance_notional_multiplier)
             .unwrap_or(Decimal::from(10));
         let base_notional = rules.min_notional * mult;
 
@@ -652,7 +682,7 @@ impl CopyTradeService {
         // 3. Only set margin type & leverage on fresh open (avoid redundant churn on ADD)
         let actual_leverage = if symbol_open_positions.is_empty() {
             self.binance
-                .set_margin_type(binance_symbol, &self.settings.binance_margin_type)
+                .set_margin_type(binance_symbol, &cfg.binance_margin_type)
                 .await;
             let target_lev = self.determine_leverage(binance_symbol).await;
             self.binance.set_leverage(binance_symbol, target_lev).await
@@ -681,7 +711,7 @@ impl CopyTradeService {
             rules.min_notional,
         );
 
-        let ticks = self.settings.copy_limit_move_price_ticks;
+        let ticks = cfg.copy_limit_move_price_ticks;
         let raw_limit_px = if ticks > 0 && rules.tick_size > Decimal::ZERO {
             let offset = rules.tick_size * Decimal::from(ticks);
             if order_side == "BUY" {
@@ -697,7 +727,7 @@ impl CopyTradeService {
         let (formatted_qty, pending_limit_qty, split_fallback_reason) =
             if !favorable && limit_price > Decimal::ZERO {
                 let half_ratio =
-                    Decimal::from_f64_retain(self.settings.copy_unfavorable_half_ratio)
+                    Decimal::from_f64_retain(cfg.copy_unfavorable_half_ratio)
                         .unwrap_or_else(|| Decimal::from_str("0.5").unwrap());
                 let mkt_qty = format_quantity(total_qty * half_ratio, rules.step_size);
                 let rem_qty = format_quantity(total_qty - mkt_qty, rules.step_size);
@@ -897,7 +927,7 @@ impl CopyTradeService {
             let mut limit_summary_line = String::new();
             let mut split_mode_tag = "全仓立即跟随";
             if let Some(rem_qty) = pending_limit_qty {
-                let tif = &self.settings.copy_limit_time_in_force;
+                let tif = &cfg.copy_limit_time_in_force;
                 let lim_req_cid = make_client_order_id("l", &event.dedup_id);
                 let limit_res = self
                     .binance
@@ -929,7 +959,7 @@ impl CopyTradeService {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
                     let expire_at = Utc::now()
-                        + chrono::Duration::seconds(self.settings.copy_limit_max_wait_sec);
+                        + chrono::Duration::seconds(cfg.copy_limit_max_wait_sec);
                     let expire_str = expire_at.to_rfc3339();
                     let pos_side_label = if order_side == "SELL" { "short" } else { "long" };
 
@@ -1006,7 +1036,7 @@ impl CopyTradeService {
 
                     limit_summary_line = format!(
                         "\n🎯 剩余挂单: <code>{rem_qty}</code> @ <code>{limit_price}</code> ({tif}, 有效期 {}s)",
-                        self.settings.copy_limit_max_wait_sec
+                        cfg.copy_limit_max_wait_sec
                     );
                 } else {
                     split_mode_tag = "半仓跟随 (挂单失败)";
@@ -1038,7 +1068,7 @@ impl CopyTradeService {
 
             // Post-fill avgPx drift warning
             let warn_threshold =
-                Decimal::from_f64_retain(self.settings.binance_avg_px_drift_warn_pct)
+                Decimal::from_f64_retain(cfg.binance_avg_px_drift_warn_pct)
                     .unwrap_or_else(|| Decimal::from_str("0.01").unwrap());
             let worse_pct = Self::calculate_worse_drift_pct(
                 order_side,
@@ -1092,7 +1122,7 @@ impl CopyTradeService {
                  ⚡ 杠杆模式: <b>{actual_leverage}x</b> ({} 全仓){drift_warning_line}\n\
                  ⏱ 发生时间: {} (GMT+8)\n\
                  ━━━━━━━━━━━━━━━━━━━━",
-                self.settings.binance_margin_type,
+                cfg.binance_margin_type,
                 crate::services::notifier::format_gmt8_now()
             );
             self.notifier.send_html_message(&msg).await;
@@ -1918,9 +1948,8 @@ impl CopyTradeService {
         required_strikes: u8,
         verify_live_okx: bool,
     ) -> usize {
-        if !self.settings.binance_copy_trade_enabled
-            || self.settings.binance_target_trader_codes.is_empty()
-        {
+        let cfg = self.config.snapshot();
+        if !cfg.binance_copy_trade_enabled || cfg.binance_target_trader_codes.is_empty() {
             return 0;
         }
 

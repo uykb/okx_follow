@@ -1,8 +1,10 @@
 import {
   AppAlertsResponse,
   AppSnapshot,
+  AppUpdateInfo,
   AuditLog,
   AuthSessionItem,
+  BootstrapPayload,
   CopyRuleConfig,
   CopyRuleUpdatePayload,
   CopyTradeOrder,
@@ -10,6 +12,7 @@ import {
   CopyTradePosition,
   CopyTradeStatus,
   DeadOutboxJob,
+  ExchangeTestResponse,
   HealthResponse,
   MartinDashboardState,
   MartinKlineBar,
@@ -19,6 +22,8 @@ import {
   R2BackupStatus,
   RiskLimitsUpdatePayload,
   RiskStatus,
+  RuntimeConfigResponse,
+  RuntimeConfigUpdatePayload,
   RuntimeSettings,
   SystemDiagnostics,
   Trader,
@@ -341,6 +346,29 @@ export const api = {
     return data;
   },
 
+  bootstrap: async (payload: BootstrapPayload) => {
+    const data = await request<{
+      authenticated: boolean;
+      username?: string;
+      role?: string;
+      token?: string;
+      expires_at?: string;
+    }>("/api/auth/bootstrap", {
+      method: "POST",
+      body: JSON.stringify({
+        ...payload,
+        device_id: getOrCreateDeviceId(),
+        device_name: getDeviceName(),
+        platform: getAppPlatform(),
+        app_version: getCachedAppVersion(),
+      }),
+    });
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+    }
+    return data;
+  },
+
   logout: async () => {
     try {
       return await request<{ authenticated: boolean }>("/api/auth/logout", {
@@ -512,9 +540,37 @@ export const api = {
 
   getSystemDiagnostics: () => request<SystemDiagnostics>("/api/v1/system/diagnostics"),
 
-  triggerManualBackup: () =>
-    request<{ synced: boolean; r2_backup: R2BackupStatus | null }>("/api/v1/system/backup", {
+  checkAppUpdate: (force = false) =>
+    request<AppUpdateInfo>(`/api/v1/system/app-update${force ? "?force=1" : ""}`),
+
+  triggerManualBackup: (forceOverwrite = false) =>
+    request<{ synced: boolean; r2_backup: R2BackupStatus | null }>(
+      `/api/v1/system/backup${forceOverwrite ? "?force_overwrite=true" : ""}`,
+      {
+        method: "POST",
+      }
+    ),
+
+  getSystemConfig: () => request<RuntimeConfigResponse>("/api/v1/system/config"),
+
+  updateSystemConfig: (payload: RuntimeConfigUpdatePayload) =>
+    request<RuntimeConfigResponse>("/api/v1/system/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  testExchangeConfig: (payload: {
+    okx_api_key?: string;
+    okx_secret_key?: string;
+    okx_passphrase?: string;
+    okx_base_url?: string;
+    binance_api_key?: string;
+    binance_secret_key?: string;
+    binance_futures_base_url?: string;
+  }) =>
+    request<ExchangeTestResponse>("/api/v1/system/config/test-exchange", {
       method: "POST",
+      body: JSON.stringify(payload),
     }),
 
   getDeadOutboxJobs: () => request<DeadOutboxJob[]>("/api/v1/copytrade/jobs/dead"),

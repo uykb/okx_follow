@@ -345,12 +345,31 @@ export interface R2BackupStatus {
   last_sync_reason: string | null;
   last_error: string | null;
   sync_count: number;
+  conflict_detected?: boolean;
+  remote_etag?: string | null;
 }
 
 export interface AppReleaseInfo {
   min_app_version: string;
   latest_app_version: string;
   release_url: string;
+}
+
+export interface AppUpdateInfo {
+  source: "github_release" | "configured_fallback" | string;
+  tag_name: string;
+  version: string;
+  asset_name: string | null;
+  asset_size_bytes: number;
+  apk_url: string | null;
+  proxy_download_path: string | null;
+  sha256: string | null;
+  release_url: string;
+  release_notes: string;
+  published_at: string | null;
+  min_app_version: string;
+  checked_at: string;
+  error?: string | null;
 }
 
 export interface AppSnapshot {
@@ -403,6 +422,7 @@ export interface AlertPreferences {
 export interface PollingSettings {
   default_poll_interval: number;
   r2_sync_interval_sec: number;
+  r2_max_backup_age_sec?: number;
 }
 
 export interface RuntimeSettings {
@@ -435,6 +455,7 @@ export interface HealthCapabilities {
 
 export interface HealthResponse {
   status: string;
+  boot_mode?: "ready" | "setup_required" | string;
   api_version?: string;
   server_version?: string;
   public_ip?: string | null;
@@ -442,12 +463,148 @@ export interface HealthResponse {
   latest_app_version?: string;
   release_url?: string;
   data?: {
+    boot_mode?: "ready" | "setup_required" | string;
     capabilities?: HealthCapabilities;
     r2_backup?: R2BackupStatus;
     public_ip?: string | null;
     min_app_version?: string;
     latest_app_version?: string;
     release_url?: string;
+  };
+}
+
+export interface BootstrapPayload {
+  setup_code: string;
+  admin_password: string;
+  viewer_password?: string;
+  okx_api_key?: string;
+  okx_secret_key?: string;
+  okx_passphrase?: string;
+  binance_api_key?: string;
+  binance_secret_key?: string;
+}
+
+export interface RuntimeConfigResponse {
+  exchange_okx: {
+    has_credentials: boolean;
+    api_key_masked: string;
+    base_url: string;
+    request_timeout: number;
+    rate_limit_calls: number;
+    rate_limit_period: number;
+    ws_url: string;
+    ws_auto_subscribe: boolean;
+  };
+  exchange_binance: {
+    has_credentials: boolean;
+    api_key_masked: string;
+    futures_base_url: string;
+  };
+  copytrade_strategy: {
+    enabled: boolean;
+    target_trader_codes: string[];
+    notional_multiplier: number;
+    margin_type: string;
+    max_slippage_pct: number;
+    max_open_age_sec: number;
+    max_add_multiplier: number;
+    avg_px_drift_warn_pct: number;
+    symbol_leverage_caps: Record<string, number>;
+    symbol_leverage_caps_text: string;
+    unfavorable_half_ratio: number;
+    limit_time_in_force: string;
+    limit_max_wait_sec: number;
+    limit_move_price_ticks: number;
+    limit_expire_fallback_market: boolean;
+    limit_poll_interval_sec: number;
+  };
+  security_http: {
+    allowed_origins: string[];
+    cookie_secure: boolean;
+    session_ttl_days: number;
+  };
+  polling: PollingSettings;
+  app_release: AppReleaseInfo;
+  auth: {
+    has_admin_password: boolean;
+    has_viewer_password: boolean;
+  };
+  r2_boot: {
+    enabled: boolean;
+    source: string;
+    bucket: string;
+    object_key: string;
+    require_restore: boolean;
+    conflict_detected: boolean;
+  };
+  updated_sections?: string[];
+  dual_position_mode?: boolean | null;
+  r2_sync_warning?: string;
+}
+
+export interface RuntimeConfigUpdatePayload {
+  exchange_okx?: {
+    api_key?: string;
+    secret_key?: string;
+    passphrase?: string;
+    clear_credentials?: boolean;
+    base_url?: string;
+    request_timeout?: number;
+    rate_limit_calls?: number;
+    rate_limit_period?: number;
+    ws_url?: string;
+    ws_auto_subscribe?: boolean;
+  };
+  exchange_binance?: {
+    api_key?: string;
+    secret_key?: string;
+    clear_credentials?: boolean;
+    futures_base_url?: string;
+  };
+  copytrade_strategy?: {
+    enabled?: boolean;
+    target_trader_codes?: string[];
+    notional_multiplier?: number;
+    margin_type?: string;
+    max_slippage_pct?: number;
+    max_open_age_sec?: number;
+    max_add_multiplier?: number;
+    avg_px_drift_warn_pct?: number;
+    symbol_leverage_caps_text?: string;
+    unfavorable_half_ratio?: number;
+    limit_time_in_force?: string;
+    limit_max_wait_sec?: number;
+    limit_move_price_ticks?: number;
+    limit_expire_fallback_market?: boolean;
+    limit_poll_interval_sec?: number;
+  };
+  security_http?: {
+    allowed_origins?: string[];
+    cookie_secure?: boolean;
+    session_ttl_days?: number;
+  };
+  polling?: PollingSettings;
+  app_release?: AppReleaseInfo;
+  password_change?: {
+    current_password?: string;
+    new_admin_password?: string;
+    new_viewer_password?: string;
+    clear_viewer_password?: boolean;
+  };
+}
+
+export interface ExchangeTestResponse {
+  okx: {
+    ok: boolean;
+    skipped?: boolean;
+    message: string;
+  };
+  binance: {
+    ok: boolean;
+    skipped?: boolean;
+    balance_usdt?: string | null;
+    dual_position_mode?: boolean;
+    message: string;
   };
 }
 
