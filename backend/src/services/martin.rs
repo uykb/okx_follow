@@ -766,6 +766,9 @@ impl MartinStrategyService {
                     let _ = self.binance.cancel_order(MARTIN_SYMBOL, Some(oid), None).await;
                 }
                 0
+            } else if buy_ids.is_empty() && valid_tp.is_none() {
+                // Do not infer 9/9 filled when open orders query returned empty (e.g. transient API failure)
+                0
             } else {
                 MAX_SAFETY_ORDERS.saturating_sub(buy_ids.len())
             };
@@ -1773,8 +1776,8 @@ impl MartinStrategyService {
             }
         }
 
-        // Sync grid_filled_count if WS missed a safety fill
-        if grid_placed {
+        // Sync grid_filled_count if WS missed a safety fill (only when exchange returned orders)
+        if grid_placed && !open_orders.is_empty() {
             let inferred_filled = MAX_SAFETY_ORDERS.saturating_sub(buy_count);
             let mut g = self.state_mu.write().await;
             if inferred_filled > g.grid_filled_count {
@@ -1953,11 +1956,16 @@ impl MartinStrategyService {
             }
         }
 
-        let filled_levels = g.grid_filled_count.min(MAX_SAFETY_ORDERS);
-        let placed_levels = if g.grid_placed {
-            (filled_levels + pending_buys).min(MAX_SAFETY_ORDERS)
+        let (filled_levels, placed_levels) = if pos_info.has_position {
+            let filled = g.grid_filled_count.min(MAX_SAFETY_ORDERS);
+            let placed = if g.grid_placed {
+                (filled + pending_buys).min(MAX_SAFETY_ORDERS)
+            } else {
+                0
+            };
+            (filled, placed)
         } else {
-            0
+            (0, 0)
         };
 
         MartinDashboardState {

@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     collectors::{okx::OKXExchangeAdapter, okx_ws::OkxWsClient},
+    config_store::{BootMode, ConfigStore},
     db::{row_to_event, row_to_position, row_to_trader},
     models::{PositionEvent, TraderPosition},
     services::{
@@ -18,6 +19,7 @@ use crate::{
 
 pub struct SyncService {
     pool: SqlitePool,
+    config: Option<Arc<ConfigStore>>,
     okx: Arc<OKXExchangeAdapter>,
     okx_ws: Arc<OkxWsClient>,
     copytrade: Arc<CopyTradeService>,
@@ -38,6 +40,29 @@ impl SyncService {
     ) -> Self {
         Self {
             pool,
+            config: None,
+            okx,
+            okx_ws,
+            copytrade,
+            notifier,
+            metrics,
+            trader_locks: Mutex::new(HashMap::new()),
+            error_streaks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_config(
+        pool: SqlitePool,
+        config: Arc<ConfigStore>,
+        okx: Arc<OKXExchangeAdapter>,
+        okx_ws: Arc<OkxWsClient>,
+        copytrade: Arc<CopyTradeService>,
+        notifier: Arc<dyn NotifierBackend>,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        Self {
+            pool,
+            config: Some(config),
             okx,
             okx_ws,
             copytrade,
@@ -121,6 +146,10 @@ impl SyncService {
     }
 
     pub async fn sync_trader_positions(&self, trader_id: i64) -> Vec<PositionEvent> {
+        if self.config.as_ref().map(|c| c.boot_mode()) == Some(BootMode::SetupRequired) {
+            return vec![];
+        }
+
         let tlock = self.get_trader_lock(trader_id).await;
         let _trader_guard = tlock.lock().await;
 
@@ -150,6 +179,14 @@ impl SyncService {
             Ok(list) => list,
             Err(err) => {
                 let err_str = err.to_string();
+                if err_str.contains("OKX_API_KEY is not configured") {
+                    tracing::debug!(
+                        trader_id,
+                        unique_code = %trader.unique_code,
+                        "Skipping OKX Orbit poll error alert: OKX API credentials not configured yet"
+                    );
+                    return vec![];
+                }
                 tracing::error!(
                     trader_id,
                     unique_code = %trader.unique_code,

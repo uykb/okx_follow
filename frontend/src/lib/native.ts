@@ -112,7 +112,7 @@ const ALERTS_ENABLED_KEY = "okx_native_alerts_enabled";
 const AUTO_CHECK_UPDATE_KEY = "okx_auto_check_update";
 const DEVICE_ID_KEY = "okx_device_id";
 
-const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.3.0";
+const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.3.1";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;

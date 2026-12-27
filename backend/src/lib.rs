@@ -128,8 +128,9 @@ impl AppState {
             binance.clone(),
             notifier.clone(),
         ));
-        let sync_service = Arc::new(SyncService::new(
+        let sync_service = Arc::new(SyncService::with_config(
             pool.clone(),
+            config.clone(),
             okx.clone(),
             okx_ws.clone(),
             copytrade.clone(),

@@ -48,12 +48,17 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 
 export class ApiError extends Error {
   status?: number;
+  code?: number;
   isNetworkError: boolean;
 
-  constructor(message: string, opts?: { status?: number; isNetworkError?: boolean }) {
+  constructor(
+    message: string,
+    opts?: { status?: number; code?: number; isNetworkError?: boolean }
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = opts?.status;
+    this.code = opts?.code;
     this.isNetworkError = Boolean(opts?.isNetworkError);
   }
 }
@@ -254,6 +259,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (!response.ok || json.code !== 0) {
     throw new ApiError(json.msg || `Request failed with status ${response.status}`, {
       status: response.status,
+      code: typeof json.code === "number" ? json.code : undefined,
       isNetworkError: response.status >= 500,
     });
   }

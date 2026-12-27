@@ -140,7 +140,10 @@ function AuthGuard() {
   }
 
   if (isError) {
-    if (isUnauthorizedError(error)) {
+    if (
+      isUnauthorizedError(error) ||
+      (error instanceof ApiError && error.code === 50301)
+    ) {
       const from =
         location.pathname !== "/" ? `?from=${encodeURIComponent(location.pathname)}` : "";
       return <Navigate to={`/login${from}`} replace />;

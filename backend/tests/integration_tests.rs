@@ -6332,3 +6332,102 @@ async fn test_app_update_discovery_helpers_and_fallback() {
     assert_eq!(size, 2048);
     assert!(sha_url.unwrap().ends_with(".sha256"));
 }
+
+#[tokio::test]
+async fn test_sync_skips_when_setup_required_and_missing_okx_key() {
+    use okx_sentinel_backend::config_store::{BootMode, ConfigStore};
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("sync_skip.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+
+    sqlx::query(
+        "INSERT INTO monitored_traders (exchange, unique_code, nick_name, is_active, poll_interval) VALUES ('okx', '872859615007289344', 'OrbitTrader', 1, 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. SetupRequired mode: sync must return early with 0 errors and 0 alerts
+    let mut s = test_settings(&db_url);
+    s.app_env = "production".to_string();
+    s.env_admin_password_explicit = false;
+    s.admin_password = "okx2026admin".to_string();
+    s.okx_api_key.clear();
+    let cfg = Arc::new(ConfigStore::from_settings(s));
+    let report = cfg.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(report.boot_mode, Some(BootMode::SetupRequired));
+
+    let state = AppState::build_with_config(pool.clone(), cfg.clone());
+    for _ in 0..4 {
+        let evs = state.sync_service.sync_trader_positions(1).await;
+        assert!(evs.is_empty());
+    }
+    let errs: i64 = sqlx::query_scalar("SELECT consecutive_errors FROM monitored_traders WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(errs, 0);
+    let alert_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_notifications")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(alert_cnt, 0);
+
+    // 2. Ready mode, Orbit trader with missing OKX_API_KEY: must NOT spam error streak or alerts
+    let mut s2 = test_settings(&db_url);
+    s2.app_env = "production".to_string();
+    s2.env_admin_password_explicit = true;
+    s2.admin_password = "ReadyPassword123!".to_string();
+    s2.okx_api_key.clear();
+    let cfg2 = Arc::new(ConfigStore::from_settings(s2));
+    cfg2.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(cfg2.boot_mode(), BootMode::Ready);
+    let state2 = AppState::build_with_config(pool.clone(), cfg2);
+    for _ in 0..5 {
+        let evs = state2.sync_service.sync_trader_positions(1).await;
+        assert!(evs.is_empty());
+    }
+    let errs2: i64 = sqlx::query_scalar("SELECT consecutive_errors FROM monitored_traders WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(errs2, 0);
+    let alert_cnt2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_notifications")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(alert_cnt2, 0);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_martin_snapshot_hides_stale_grid_when_no_position() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("martin_grid.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+
+    // Seed stale corrupted martin_state (grid_placed=1, grid_filled_count=9) with no position
+    sqlx::query(
+        "UPDATE martin_state SET paused = 1, state = 'IN_POSITION', grid_placed = 1, grid_filled_count = 9 WHERE id = 1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fake_binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
+    let martin = Arc::new(MartinStrategyService::new(
+        pool.clone(),
+        fake_binance,
+        notifier,
+    ));
+    martin.init_and_sync_state().await;
+    let snap = martin.snapshot().await;
+    assert!(!snap.position.has_position);
+    assert_eq!(snap.grid.filled_levels, 0);
+    assert_eq!(snap.grid.placed_levels, 0);
+
+    pool.close().await;
+}

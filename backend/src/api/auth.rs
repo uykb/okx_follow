@@ -230,13 +230,22 @@ async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<
     })
 }
 
+fn setup_required_err() -> AppError {
+    AppError::Business {
+        code: 50301,
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "系统尚未完成首次初始化，请先在登录页完成设置".to_string(),
+        data: json!({ "boot_mode": "setup_required" }),
+    }
+}
+
 pub async fn require_auth(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
     if state.config.boot_mode() == BootMode::SetupRequired {
-        return Err(AppError::upstream(503, "系统尚未完成首次初始化，请先在登录页完成设置"));
+        return Err(setup_required_err());
     }
     let Some(session) = lookup_valid_session(&state.pool, req.headers()).await else {
         return Err(AppError::unauthorized(
@@ -306,7 +315,7 @@ async fn login(
     Json(payload): Json<LoginPayload>,
 ) -> Result<Response, AppError> {
     if state.config.boot_mode() == BootMode::SetupRequired {
-        return Err(AppError::upstream(503, "系统尚未完成首次初始化，请先完成初始化向导"));
+        return Err(setup_required_err());
     }
     let ip = extract_client_ip(&headers);
     if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
@@ -576,6 +585,9 @@ async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if state.config.boot_mode() == BootMode::SetupRequired {
+        return Err(setup_required_err());
+    }
     if let Some(session) = lookup_valid_session(&state.pool, &headers).await {
         Ok(Json(ResponseEnvelope::ok(json!({
             "authenticated": true,
