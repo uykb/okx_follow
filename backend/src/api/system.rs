@@ -428,7 +428,7 @@ async fn get_diagnostics(
 
 #[derive(Deserialize, Default)]
 struct ManualBackupQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_flexible_bool")]
     force_overwrite: bool,
 }
 
@@ -1312,7 +1312,7 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
 
 #[derive(Deserialize, Default)]
 struct AppUpdateQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_flexible_bool")]
     force: bool,
 }
 

@@ -6431,3 +6431,73 @@ async fn test_martin_snapshot_hides_stale_grid_when_no_position() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_flexible_bool_query_params_accept_1_and_true() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("flexbool.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut s = test_settings(&db_url);
+    s.admin_password = "flex-test-pass".to_string();
+    let state = AppState::build(pool.clone(), s);
+    let app = build_router(state);
+
+    // /health?refresh_ip=1 must NOT return 400
+    let h1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health?refresh_ip=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h1.status(), StatusCode::OK);
+
+    // /health?refresh_ip=true must NOT return 400
+    let h2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health?refresh_ip=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h2.status(), StatusCode::OK);
+
+    // Login and verify /api/v1/system/app-update?force=1 does NOT return 400
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "password": "flex-test-pass" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+
+    let upd_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/app-update?force=1")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+
+    pool.close().await;
+}

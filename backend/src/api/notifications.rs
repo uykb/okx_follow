@@ -286,7 +286,7 @@ async fn delete_alert(
 
 #[derive(Deserialize, Default)]
 pub struct ClearAlertsQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::api::deserialize_flexible_bool")]
     pub read_only: bool,
 }
 

@@ -41,9 +41,23 @@ async fn root_status(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+pub fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid boolean query value '{other}'"
+        ))),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct HealthQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     refresh_ip: bool,
 }
 

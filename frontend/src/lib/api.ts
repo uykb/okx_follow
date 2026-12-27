@@ -299,7 +299,7 @@ export const api = {
         const ipController = new AbortController();
         const ipTimer = window.setTimeout(() => ipController.abort(), 4_000);
         try {
-          const ipRes = await fetch(`${url}?refresh_ip=1`, {
+          const ipRes = await fetch(`${url}?refresh_ip=true`, {
             method: "GET",
             signal: ipController.signal,
             headers: buildDeviceHeaders(),
@@ -547,7 +547,7 @@ export const api = {
   getSystemDiagnostics: () => request<SystemDiagnostics>("/api/v1/system/diagnostics"),
 
   checkAppUpdate: (force = false) =>
-    request<AppUpdateInfo>(`/api/v1/system/app-update${force ? "?force=1" : ""}`),
+    request<AppUpdateInfo>(`/api/v1/system/app-update${force ? "?force=true" : ""}`),
 
   triggerManualBackup: (forceOverwrite = false) =>
     request<{ synced: boolean; r2_backup: R2BackupStatus | null }>(
