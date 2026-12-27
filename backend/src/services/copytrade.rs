@@ -143,15 +143,11 @@ impl CopyTradeService {
             }
         }
         let low = err_msg.to_ascii_lowercase();
-        if low.contains("-2019")
+        !(low.contains("-2019")
             || low.contains("-2022")
             || low.contains("-1111")
             || low.contains("-4164")
-            || low.contains("insufficient")
-        {
-            return false;
-        }
-        true
+            || low.contains("insufficient"))
     }
 
     pub fn convert_okx_inst_to_binance(inst_id: &str) -> String {
