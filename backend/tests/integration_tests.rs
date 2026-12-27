@@ -4539,7 +4539,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     let h_json: Value =
         serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["latest_app_version"], "0.4.0");
+    assert_eq!(h_json["latest_app_version"], "0.4.1");
     assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
 
     // Suppressed: muted category "signal" (even critical)
@@ -5599,6 +5599,162 @@ async fn test_r2_runtime_config_fingerprint_and_if_match_412_conflict_guard() {
         RestoreOutcome::Restored { etag, .. } => assert!(etag.is_some()),
         other => panic!("expected Restored, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_r2_rolling_deploy_no_spurious_412_conflict() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use okx_sentinel_backend::{
+        config_store::{upsert_pretty_config, ConfigStore},
+        services::{
+            notifier::AppNotifier,
+            r2_backup::{restore_if_missing, R2BackupService, RestoreOutcome},
+        },
+    };
+    use tokio::sync::RwLock;
+
+    #[derive(Clone, Default)]
+    struct RollingS3 {
+        #[allow(clippy::type_complexity)]
+        objects: Arc<RwLock<HashMap<String, (Vec<u8>, String, Option<String>)>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    async fn mock_put(
+        AxumState(st): AxumState<RollingS3>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap) {
+        let mut guard = st.objects.write().await;
+        if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+            let current_etag = guard.get(&key).map(|(_, e, _)| e.as_str());
+            if current_etag != Some(if_match) {
+                return (StatusCode::PRECONDITION_FAILED, HeaderMap::new());
+            }
+        }
+        let n = st.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let etag = format!("\"etag-{n}\"");
+        let sha = headers
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        guard.insert(key, (body.to_vec(), etag.clone(), sha));
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert("etag", etag.parse().unwrap());
+        (StatusCode::OK, resp_h)
+    }
+
+    async fn mock_get(
+        AxumState(st): AxumState<RollingS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let guard = st.objects.read().await;
+        match guard.get(&key) {
+            Some((bytes, etag, sha)) => {
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                if let Some(s) = sha {
+                    h.insert("x-amz-meta-sha256", s.parse().unwrap());
+                }
+                (StatusCode::OK, h, bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    let mock_s3 = RollingS3::default();
+    let app = Router::new()
+        .route("/*key", put(mock_put).get(mock_get))
+        .with_state(mock_s3.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_a = tmp_dir.path().join("instance_a.db");
+    let db_a_url = format!("sqlite://{}", db_a.to_string_lossy());
+    let mut s_a = test_settings(&db_a_url);
+    s_a.r2_endpoint = format!("http://{addr}");
+    s_a.r2_bucket = "bkt".to_string();
+    s_a.r2_access_key_id = "ak".to_string();
+    s_a.r2_secret_access_key = "sk".to_string();
+    s_a.r2_object_key = "okx-sentinel/app.db".to_string();
+
+    let pool_a = create_pool(&db_a_url).await.unwrap();
+    let cfg_a = Arc::new(ConfigStore::from_settings(s_a.clone()));
+    let svc_a = R2BackupService::with_config(pool_a.clone(), cfg_a, None);
+
+    // 1. Old instance A uploads initial snapshot -> etag-1
+    assert!(svc_a.sync_if_needed(false, "initial").await.unwrap());
+    assert_eq!(svc_a.status().await.remote_etag.as_deref(), Some("\"etag-1\""));
+
+    // 2. New instance B restores snapshot from R2 and seeds initial fingerprint
+    let db_b = tmp_dir.path().join("instance_b.db");
+    let db_b_path = db_b.to_string_lossy().to_string();
+    let db_b_url = format!("sqlite://{db_b_path}");
+    let mut s_b = s_a.clone();
+    s_b.database_url = db_b_url.clone();
+    let restored_etag = match restore_if_missing(&s_b, &db_b_path).await {
+        RestoreOutcome::Restored { etag, .. } => etag,
+        other => panic!("expected Restored for instance B, got {other:?}"),
+    };
+    assert_eq!(restored_etag.as_deref(), Some("\"etag-1\""));
+
+    let pool_b = create_pool(&db_b_url).await.unwrap();
+    let cfg_b = Arc::new(ConfigStore::from_settings(s_b));
+    let notifier_b = Arc::new(AppNotifier::with_pool(pool_b.clone()));
+    let svc_b = R2BackupService::with_config(pool_b.clone(), cfg_b, Some(notifier_b));
+    svc_b.mark_restored_on_boot(true).await;
+    svc_b.set_remote_etag(restored_etag).await;
+    svc_b.seed_initial_fingerprint().await;
+
+    // 3. Old instance A shuts down gracefully with force=false -> must NOT upload or bump ETag
+    assert!(!svc_a.sync_if_needed(false, "shutdown").await.unwrap());
+    assert_eq!(
+        mock_s3.objects.read().await.get("bkt/okx-sentinel/app.db").unwrap().1,
+        "\"etag-1\""
+    );
+
+    // 4. New instance B polls with no changes -> must NOT upload redundantly
+    assert!(!svc_b.sync_if_needed(false, "poll").await.unwrap());
+    assert_eq!(
+        mock_s3.objects.read().await.get("bkt/okx-sentinel/app.db").unwrap().1,
+        "\"etag-1\""
+    );
+    assert!(!svc_b.status().await.conflict_detected);
+
+    // 5. New instance B mutates Tier-1 config -> uploads cleanly to etag-2 without conflict
+    upsert_pretty_config(&pool_b, "rolling_note", &json!({ "ok": true }), false, "admin")
+        .await
+        .unwrap();
+    assert!(svc_b.sync_if_needed(false, "event").await.unwrap());
+    assert_eq!(svc_b.status().await.remote_etag.as_deref(), Some("\"etag-2\""));
+    assert!(!svc_b.status().await.conflict_detected);
+
+    // 6. Genuine external overwrite still triggers HTTP 412 conflict guard
+    mock_s3.objects.write().await.insert(
+        "bkt/okx-sentinel/app.db".to_string(),
+        (b"SQLite format 3\0external".to_vec(), "\"etag-external\"".to_string(), None),
+    );
+    upsert_pretty_config(&pool_b, "rolling_note", &json!({ "ok": 2 }), false, "admin")
+        .await
+        .unwrap();
+    let err = svc_b.sync_if_needed(false, "poll").await.unwrap_err();
+    assert!(err.contains("412"), "expected 412 conflict, got: {err}");
+    assert!(svc_b.status().await.conflict_detected);
+
+    pool_a.close().await;
+    pool_b.close().await;
 }
 
 #[tokio::test]

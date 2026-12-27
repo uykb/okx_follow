@@ -320,6 +320,8 @@ async fn main() {
         if let Err(err) = state.r2_backup.sync_if_needed(true, "env_migration").await {
             tracing::warn!(error = %err, "Failed uploading hydrated runtime_configs snapshot to R2");
         }
+    } else if restored_on_boot {
+        state.r2_backup.seed_initial_fingerprint().await;
     }
 
     let active_count = state.scheduler.sync_all_active_traders(&pool).await;
@@ -428,7 +430,7 @@ async fn main() {
             {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(12),
-                    r2_for_shutdown.sync_if_needed(true, "shutdown"),
+                    r2_for_shutdown.sync_if_needed(false, "shutdown"),
                 )
                 .await
                 {

@@ -215,6 +215,7 @@ public class AlertBridgePlugin extends Plugin {
         SecureTokenStore.setApiBase(ctx, apiBase);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && !hasNotificationPermission()
                 && getPermissionState("notifications") != PermissionState.GRANTED) {
             requestPermissionForAlias("notifications", call, "notificationsPermsCallback");
             return;
@@ -246,7 +247,8 @@ public class AlertBridgePlugin extends Plugin {
 
     @PermissionCallback
     private void notificationsPermsCallback(PluginCall call) {
-        if (getPermissionState("notifications") == PermissionState.GRANTED) {
+        if (hasNotificationPermission()
+                || getPermissionState("notifications") == PermissionState.GRANTED) {
             SecureTokenStore.setEnabled(getContext(), true);
             launchService(call);
             return;

@@ -13,6 +13,7 @@ import android.view.WindowManager;
 import android.webkit.WebView;
 
 import androidx.core.graphics.Insets;
+import androidx.core.splashscreen.SplashScreen;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -24,6 +25,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         NativeLogBuffer.installCrashHandler(getApplicationContext());
+        SplashScreen.installSplashScreen(this);
         registerPlugin(AlertBridgePlugin.class);
         super.onCreate(savedInstanceState);
         WebView.setWebContentsDebuggingEnabled(

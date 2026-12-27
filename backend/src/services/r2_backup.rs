@@ -644,6 +644,22 @@ impl R2BackupService {
         guard.status.remote_etag = etag;
     }
 
+    pub async fn seed_initial_fingerprint(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        match compute_tier1_fingerprint(&self.pool).await {
+            Ok(fp) => {
+                let mut st = self.state.write().await;
+                st.last_uploaded_fp = Some(fp);
+                st.last_upload_instant = Some(Instant::now());
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to compute initial Tier-1 fingerprint on boot");
+            }
+        }
+    }
+
     pub async fn status(&self) -> R2BackupStatus {
         let mut st = self.state.read().await.status.clone();
         st.enabled = self.is_enabled();
@@ -742,6 +758,7 @@ impl R2BackupService {
         if !force && !is_manual_force && last_sha.as_deref() == Some(snapshot_sha.as_str()) {
             let mut st = self.state.write().await;
             st.last_uploaded_fp = Some(tier1_fp);
+            st.last_upload_instant = Some(Instant::now());
             return Ok(false);
         }
 

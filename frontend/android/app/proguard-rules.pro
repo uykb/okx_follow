@@ -14,14 +14,33 @@
 
 # Preserve line numbers and annotations for Capacitor reflection & crash diagnostics.
 -keepattributes SourceFile,LineNumberTable
--keepattributes Signature,*Annotation*
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,AnnotationDefault
 
 # Keep application classes (Activity, Service, Receiver, Worker, Plugin, secure store helpers).
 -keep class com.uykb.okxsentinel.** { *; }
 
+# Keep Capacitor 7 core, annotation classes (ionic-team/capacitor#8589), plugins, and Cordova bridge.
+-keep @interface com.getcapacitor.** { *; }
+-keep class com.getcapacitor.** { *; }
+-keep interface com.getcapacitor.** { *; }
+-keep class com.capacitorjs.plugins.** { *; }
+-keep class org.apache.cordova.** { *; }
+
 # Keep Capacitor plugins and reflective entry points.
 -keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keep public class * extends com.getcapacitor.Plugin { *; }
 -keepclassmembers class * extends com.getcapacitor.Plugin {
     @com.getcapacitor.PluginMethod public void *(com.getcapacitor.PluginCall);
-    @com.getcapacitor.annotation.PermissionCallback public void *(com.getcapacitor.PluginCall);
+    @com.getcapacitor.annotation.PermissionCallback void *(com.getcapacitor.PluginCall);
+    @com.getcapacitor.annotation.ActivityCallback void *(com.getcapacitor.PluginCall);
 }
+
+# Keep WebView JavaScript interfaces.
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# Keep AndroidX runtime reflection targets (WorkManager, Biometric, SplashScreen).
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class androidx.biometric.** { *; }
+-keep class androidx.core.splashscreen.** { *; }
