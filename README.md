@@ -1,14 +1,14 @@
 # OKX Sentinel
 
-基于 **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2 快照)** 纯后端 API（`debian:bookworm-slim`）与 **React 18 + Capacitor 7 独立 Android APK** 构建的 OKX 交易员信号监控、本机实时告警、币安 USDⓈ-M 合约自动跟单与 `HYPEUSDT` 马丁网格系统（`v0.4.0`）。
+基于 **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2 快照)** 纯后端 API（`debian:bookworm-slim`）与 **React 18 + Capacitor 7 独立 Android APK** 构建的 OKX 交易员信号监控、本机实时告警、币安 USDⓈ-M 合约自动跟单与 `HYPEUSDT` 马丁网格系统（`v0.4.1`）。
 
 ## 核心能力
 
-- **Level 0 单变量启动 + 明文 SQLite 配置热更新**：Koyeb 生产环境仅需配置 **1 个环境变量 `SENTINEL_BOOT`**（`okxs1:<base64url>`，含 R2 连接信息）；管理员口令（PBKDF2-SHA256）、OKX/币安凭证、跟单策略与别名映射全部持久化在 R2 `app.db` 的 `runtime_configs` 表中，支持 App 内热更新与 `If-Match: ETag` 防覆盖保护。
+- **Level 0 单变量启动 + 明文 SQLite 配置热更新**：Koyeb 生产环境仅需配置 **1 个环境变量 `SENTINEL_BOOT`**（`okxs1:<base64url>`，含 R2 连接信息）；管理员口令（PBKDF2-SHA256）、OKX/币安凭证、跟单策略与别名映射全部持久化在 R2 `app.db` 的 `runtime_configs` 表中，支持 App 内热更新、`If-Match: ETag` 防覆盖保护及滚动发布初始指纹防误报。
 - **高可靠信号采集与共享推送**：OKX REST 按交易员加锁轮询（无变化跳过空写事务 + 30s 节流 `last_polled_at`），OKX Public WS 实时价缓存（自动退订清理）；后端共享 K 线中心与 `ETag`/`304` 协商缓存，全站响应启用 gzip 压缩（自动排除 SSE）。
 - **跟单规则、风控与补偿队列**：`copy_rules` 方向/黑白名单过滤（`REDUCE`/`CLOSE` 豁免）；有利价市价全跟、不利价市价+限价拆单；4 层防漏平、人工暂停/连败熔断及 `outbox_jobs` 死信队列 retry/dismiss。
 - **`HYPEUSDT` 马丁网格（双向隔离）**：首仓余额 `6%`（下限 `6 USDT`）Maker 挂单超时回退市价，建仓后布置 9 层安全买单与均价 `+0.80%` 全额止盈单；`martin_` 与 `okx_` 前缀严格隔离，合并 5s REST 轮询（权重减半），支持生物识别保护一键全平。
-- **Android 15 后台保活与应用内自动更新**：`specialUse` 前台服务 + `WorkManager` 15 分钟兜底巡检 + `BootReceiver` / `onTimeout` / HTTP 401 主动通知；Keystore AES-GCM 凭证加密、生物识别锁、防截屏（`FLAG_SECURE`）、R8 压缩与 SHA-256 强制校验的 GitHub Release 应用内更新。
+- **Android 15 后台保活与应用内自动更新**：`specialUse` 前台服务（`IMPORTANCE_MIN` 静默保活通道）+ `WorkManager` 15 分钟兜底巡检 + `BootReceiver` / `onTimeout` / HTTP 401 主动通知；Keystore AES-GCM 凭证加密、生物识别锁、防截屏（`FLAG_SECURE`）、原生 `SplashScreen` 适配与 SHA-256 强制校验的 GitHub Release 应用内更新。
 
 ## 目录结构
 
