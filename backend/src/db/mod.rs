@@ -9,7 +9,7 @@ use sqlx::{
 };
 
 use crate::models::{
-    AuditLog, CopyTradeOrder, CopyTradePendingOrder, CopyTradePosition, MonitoredTrader,
+    CopyTradeOrder, CopyTradePendingOrder, CopyTradePosition, MonitoredTrader,
     PositionEvent, TraderPosition,
 };
 
@@ -23,6 +23,10 @@ pub async fn create_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> 
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(15000))
             .foreign_keys(true)
+            .pragma("wal_autocheckpoint", "200")
+            .pragma("journal_size_limit", "2097152")
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16000")
     } else {
         let p = Path::new(&path_str);
         if let Some(parent) = p.parent() {
@@ -37,15 +41,16 @@ pub async fn create_pool(database_url: &str) -> Result<SqlitePool, sqlx::Error> 
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(15000))
             .foreign_keys(true)
+            .pragma("wal_autocheckpoint", "200")
+            .pragma("journal_size_limit", "2097152")
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16000")
     };
 
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
         .connect_with(options)
         .await?;
-
-    let _ = sqlx::query("PRAGMA wal_autocheckpoint = 200").execute(&pool).await;
-    let _ = sqlx::query("PRAGMA journal_size_limit = 2097152").execute(&pool).await;
 
     init_schema(&pool).await?;
     Ok(pool)
@@ -57,8 +62,7 @@ pub fn normalize_sqlite_path(url: &str) -> String {
         return ":memory:".to_string();
     }
     let stripped = trimmed
-        .strip_prefix("sqlite+aiosqlite:///")
-        .or_else(|| trimmed.strip_prefix("sqlite:///"))
+        .strip_prefix("sqlite:///")
         .or_else(|| trimmed.strip_prefix("sqlite://"))
         .unwrap_or(trimmed);
 
@@ -147,6 +151,12 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_pos_active_match ON trader_positions (trader_id, sub_pos_status)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_trader_positions_active ON trader_positions (trader_id, is_deleted, sub_pos_status)",
     )
     .execute(pool)
     .await?;
@@ -384,30 +394,9 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS signal_tape (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            trader_id INTEGER NOT NULL,
-            trader_code VARCHAR(64) NOT NULL,
-            event_type VARCHAR(32) NOT NULL,
-            inst_id VARCHAR(32) NOT NULL,
-            pos_side VARCHAR(16) NOT NULL,
-            trigger_price NUMERIC(24, 8) NOT NULL,
-            okx_price NUMERIC(24, 8) NULL,
-            signal_json TEXT NOT NULL
-        )
-        "#,
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS ix_signal_tape_recorded ON signal_tape (recorded_at DESC)",
-    )
-    .execute(pool)
-    .await?;
+    let _ = sqlx::query("DROP TABLE IF EXISTS signal_tape")
+        .execute(pool)
+        .await;
 
     ensure_column_exists(pool, "copy_trade_orders", "executed_qty", "NUMERIC(24, 8) NULL").await?;
     ensure_column_exists(pool, "copy_trade_orders", "slippage_bps", "NUMERIC(12, 2) NULL").await?;
@@ -420,11 +409,6 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             circuit_broken BOOLEAN NOT NULL DEFAULT 0,
             circuit_reason TEXT NULL,
             circuit_broken_at DATETIME NULL,
-            max_single_order_usd NUMERIC(24, 8) NOT NULL DEFAULT '0',
-            max_symbol_notional_usd NUMERIC(24, 8) NOT NULL DEFAULT '0',
-            max_total_notional_usd NUMERIC(24, 8) NOT NULL DEFAULT '0',
-            max_daily_loss_usd NUMERIC(24, 8) NOT NULL DEFAULT '0',
-            max_hard_slippage_pct NUMERIC(8, 4) NOT NULL DEFAULT '0',
             max_consecutive_failures INTEGER NOT NULL DEFAULT 5,
             consecutive_failures INTEGER NOT NULL DEFAULT 0,
             updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -576,6 +560,30 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     ensure_column_exists(pool, "app_notifications", "read_at", "DATETIME NULL").await?;
     ensure_column_exists(pool, "app_notifications", "acked_at", "DATETIME NULL").await?;
 
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_copy_trade_orders_client_oid ON copy_trade_orders (client_order_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_copy_trade_orders_active_status ON copy_trade_orders (is_deleted, status)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_copy_trade_positions_open ON copy_trade_positions (status, is_deleted)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_app_notifications_unread ON app_notifications (read_at)",
+    )
+    .execute(pool)
+    .await?;
+
     prune_historical_tables(pool).await;
 
     Ok(())
@@ -682,19 +690,6 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
 
     let _ = sqlx::query(
         r#"
-        DELETE FROM signal_tape
-        WHERE id NOT IN (
-            SELECT id FROM signal_tape
-            ORDER BY id DESC
-            LIMIT 5000
-        )
-        "#,
-    )
-    .execute(pool)
-    .await;
-
-    let _ = sqlx::query(
-        r#"
         DELETE FROM audit_logs
         WHERE id NOT IN (
             SELECT id FROM audit_logs
@@ -760,7 +755,7 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     .execute(pool)
     .await;
 
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(pool).await;
+    let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(pool).await;
 }
 
 /// Force both copy-trading and Martin strategy into paused state (fail-closed safety guard).
@@ -811,15 +806,12 @@ pub fn get_decimal(row: &SqliteRow, col: &str) -> Decimal {
 
 pub fn get_opt_decimal(row: &SqliteRow, col: &str) -> Option<Decimal> {
     if let Ok(opt) = row.try_get::<Option<String>, _>(col) {
-        if let Some(s) = opt {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                if let Ok(d) = Decimal::from_str(trimmed) {
-                    return Some(d);
-                }
+        let s = opt?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            if let Ok(d) = Decimal::from_str(trimmed) {
+                return Some(d);
             }
-        } else {
-            return None;
         }
     }
     if let Ok(opt) = row.try_get::<Option<f64>, _>(col) {
@@ -873,10 +865,8 @@ pub fn get_opt_datetime(row: &SqliteRow, col: &str) -> Option<DateTime<Utc>> {
             return opt;
         }
     }
-    if let Ok(opt) = row.try_get::<Option<String>, _>(col) {
-        if let Some(s) = opt {
-            return parse_utc_datetime(&s);
-        }
+    if let Ok(Some(s)) = row.try_get::<Option<String>, _>(col) {
+        return parse_utc_datetime(&s);
     }
     None
 }
@@ -1005,21 +995,5 @@ pub fn row_to_pending_order(row: &SqliteRow) -> CopyTradePendingOrder {
         expire_at: get_datetime(row, "expire_at"),
         created_at: get_datetime(row, "created_at"),
         updated_at: get_datetime(row, "updated_at"),
-    }
-}
-
-pub fn row_to_audit_log(row: &SqliteRow) -> AuditLog {
-    AuditLog {
-        id: row.get("id"),
-        actor: row.get("actor"),
-        role: row.get("role"),
-        ip_addr: row.try_get("ip_addr").ok().flatten(),
-        action: row.get("action"),
-        target_type: row.get("target_type"),
-        target_id: row.try_get("target_id").ok().flatten(),
-        before_json: row.try_get("before_json").ok().flatten(),
-        after_json: row.try_get("after_json").ok().flatten(),
-        result: row.get("result"),
-        created_at: get_datetime(row, "created_at"),
     }
 }

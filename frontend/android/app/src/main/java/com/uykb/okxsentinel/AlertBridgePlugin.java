@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 )
 public class AlertBridgePlugin extends Plugin {
     private static final String EVENT_DEEP_LINK = "deepLink";
+    private static final String EVENT_AUTH_EXPIRED = "authExpired";
     private static final Object ROUTE_LOCK = new Object();
     private static final int MAX_APK_REDIRECTS = 5;
     private static final String APK_MIME_TYPE = "application/vnd.android.package-archive";
@@ -72,6 +73,25 @@ public class AlertBridgePlugin extends Plugin {
     public void load() {
         super.load();
         sInstance = this;
+        cleanupStaleUpdateApk();
+    }
+
+    private void cleanupStaleUpdateApk() {
+        try {
+            File apk = new File(new File(getContext().getCacheDir(), "updates"), "update.apk");
+            if (apk.exists() && System.currentTimeMillis() - apk.lastModified() > 3600_000L) {
+                //noinspection ResultOfMethodCallIgnored
+                apk.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    public static void notifyAuthExpired() {
+        AlertBridgePlugin instance = sInstance;
+        if (instance != null && instance.hasListeners(EVENT_AUTH_EXPIRED)) {
+            instance.notifyListeners(EVENT_AUTH_EXPIRED, new JSObject());
+        }
     }
 
     @Override
@@ -193,7 +213,6 @@ public class AlertBridgePlugin extends Plugin {
             return;
         }
         SecureTokenStore.setApiBase(ctx, apiBase);
-        SecureTokenStore.setEnabled(ctx, true);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && getPermissionState("notifications") != PermissionState.GRANTED) {
@@ -201,6 +220,7 @@ public class AlertBridgePlugin extends Plugin {
             return;
         }
 
+        SecureTokenStore.setEnabled(ctx, true);
         launchService(call);
     }
 
@@ -227,9 +247,12 @@ public class AlertBridgePlugin extends Plugin {
     @PermissionCallback
     private void notificationsPermsCallback(PluginCall call) {
         if (getPermissionState("notifications") == PermissionState.GRANTED) {
+            SecureTokenStore.setEnabled(getContext(), true);
             launchService(call);
             return;
         }
+        SecureTokenStore.setEnabled(getContext(), false);
+        AlertWatchdogWorker.cancel(getContext());
         JSObject ret = new JSObject();
         ret.put("running", false);
         ret.put("permissionGranted", false);
@@ -239,6 +262,7 @@ public class AlertBridgePlugin extends Plugin {
     private void launchService(PluginCall call) {
         try {
             Context ctx = getContext();
+            AlertWatchdogWorker.schedule(ctx);
             Intent intent = new Intent(ctx, AlertForegroundService.class);
             intent.setAction(AlertForegroundService.ACTION_START);
             ContextCompat.startForegroundService(ctx, intent);
@@ -256,10 +280,10 @@ public class AlertBridgePlugin extends Plugin {
     public void stopAlertService(PluginCall call) {
         Context ctx = getContext();
         SecureTokenStore.setEnabled(ctx, false);
+        AlertWatchdogWorker.cancel(ctx);
 
         try {
             Intent intent = new Intent(ctx, AlertForegroundService.class);
-            intent.setAction(AlertForegroundService.ACTION_STOP);
             ctx.stopService(intent);
         } catch (Exception ignored) {
         }
@@ -267,6 +291,30 @@ public class AlertBridgePlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("running", false);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openExternalUrl(PluginCall call) {
+        String rawUrl = call.getString("url", "");
+        String url = rawUrl != null ? rawUrl.trim() : "";
+        if (!(url.startsWith("https://") || url.startsWith("http://"))) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            Activity activity = getActivity();
+            Context launcher = activity != null ? activity : getContext();
+            if (activity == null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            launcher.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Failed to open external URL: " + ex.getMessage(), ex);
+        }
     }
 
     @PluginMethod
@@ -598,6 +646,11 @@ public class AlertBridgePlugin extends Plugin {
                     false,
                     isDebuggable ? "Invalid APK URL" : "HTTPS is required for APK updates"
             );
+            return;
+        }
+
+        if (!isDebuggable && expectedSha256.isEmpty()) {
+            resolveApkResult(call, false, false, "Release APK updates require SHA-256 checksum");
             return;
         }
 

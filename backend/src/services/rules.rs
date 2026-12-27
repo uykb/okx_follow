@@ -132,12 +132,12 @@ impl CopyRuleEngine {
             return RuleVerdict::Skip(format!("Symbol {sym} is not in copy rule whitelist"));
         }
 
-        let is_short =
-            pos_side.eq_ignore_ascii_case("short") || pos_side.eq_ignore_ascii_case("net");
+        let is_long = pos_side.eq_ignore_ascii_case("long");
+        let is_short = pos_side.eq_ignore_ascii_case("short");
         if cfg.direction_filter == "LONG_ONLY" && is_short {
             return RuleVerdict::Skip("Direction filter is LONG_ONLY".to_string());
         }
-        if cfg.direction_filter == "SHORT_ONLY" && !is_short {
+        if cfg.direction_filter == "SHORT_ONLY" && is_long {
             return RuleVerdict::Skip("Direction filter is SHORT_ONLY".to_string());
         }
 

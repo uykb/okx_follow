@@ -50,6 +50,7 @@ pub trait BinanceApi: Send + Sync {
         position_side: &str,
         reduce_only: bool,
     ) -> BoxFuture<'_, OrderExecutionResult>;
+    #[allow(clippy::too_many_arguments)]
     fn place_limit_order(
         &self,
         symbol: &str,
@@ -87,6 +88,7 @@ pub trait BinanceApi: Send + Sync {
     ) -> BoxFuture<'_, OrderExecutionResult> {
         self.place_market_order(symbol, side, quantity, position_side, reduce_only)
     }
+    #[allow(clippy::too_many_arguments)]
     fn place_limit_order_with_cid(
         &self,
         symbol: &str,
@@ -639,16 +641,6 @@ impl BinanceFuturesClient {
     pub fn has_credentials(&self) -> bool {
         let cfg = self.config.snapshot();
         !cfg.binance_api_key.is_empty() && !cfg.binance_secret_key.is_empty()
-    }
-
-    pub async fn get_account_balance(&self) -> Vec<Value> {
-        if !self.has_credentials() {
-            return vec![];
-        }
-        match self.signed_get("/fapi/v2/balance", &[]).await {
-            Ok(val) => val.as_array().cloned().unwrap_or_default(),
-            Err(_) => vec![],
-        }
     }
 
     pub async fn get_account_summary(&self) -> Result<Value, String> {

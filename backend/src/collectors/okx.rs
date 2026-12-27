@@ -4,7 +4,6 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
 use futures::future::join_all;
 use hmac::{Hmac, Mac};
-use regex::Regex;
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -293,15 +292,12 @@ impl OKXExchangeAdapter {
         let cfg = config.snapshot();
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .build()
             .unwrap_or_else(|_| Client::new());
 
-        let mut initial_aliases = HashMap::new();
-        initial_aliases.insert(
-            "1D3C97AE1445E81F".to_string(),
-            "872859615007289344".to_string(),
-        );
+        let initial_aliases = cfg.okx_orbit_aliases.clone();
 
         let calls = cfg.okx_rate_limit_calls.max(1);
         let period_ms = (cfg.okx_rate_limit_period.max(0.2) * 1000.0) as u64;
@@ -457,44 +453,13 @@ impl OKXExchangeAdapter {
             }
         }
 
-        if raw.contains("uniqueName=") || raw.contains("uniqueCode=") {
-            if let Ok(re) = Regex::new(r"(?:uniqueName|uniqueCode)=([A-Za-z0-9]+)") {
-                if let Some(cap) = re.captures(&raw) {
-                    if let Some(m) = cap.get(1) {
-                        return m.as_str().to_string();
-                    }
-                }
-            }
-        }
-
-        if raw.contains("/copy-trading/account/") {
-            if let Ok(re) = Regex::new(r"/copy-trading/account/([A-Za-z0-9]+)") {
-                if let Some(cap) = re.captures(&raw) {
-                    if let Some(m) = cap.get(1) {
-                        return m.as_str().to_string();
-                    }
-                }
-            }
-        }
-
-        if raw.contains("authorId=") {
-            if let Ok(re) = Regex::new(r"authorId=([0-9]+)") {
-                if let Some(cap) = re.captures(&raw) {
-                    if let Some(m) = cap.get(1) {
-                        return m.as_str().to_string();
-                    }
-                }
-            }
-        }
-
-        if raw.contains("/orbit/user/") {
-            if let Ok(re) = Regex::new(r"/orbit/user/([0-9]+)") {
-                if let Some(cap) = re.captures(&raw) {
-                    if let Some(m) = cap.get(1) {
-                        return m.as_str().to_string();
-                    }
-                }
-            }
+        if let Some(code) = extract_param_value(&raw, "uniqueName=", |c| c.is_ascii_alphanumeric())
+            .or_else(|| extract_param_value(&raw, "uniqueCode=", |c| c.is_ascii_alphanumeric()))
+            .or_else(|| extract_param_value(&raw, "/copy-trading/account/", |c| c.is_ascii_alphanumeric()))
+            .or_else(|| extract_param_value(&raw, "authorId=", |c| c.is_ascii_digit()))
+            .or_else(|| extract_param_value(&raw, "/orbit/user/", |c| c.is_ascii_digit()))
+        {
+            return code;
         }
 
         if raw.contains('/') && !raw.chars().all(|c| c.is_ascii_digit()) {
@@ -512,9 +477,7 @@ impl OKXExchangeAdapter {
             return None;
         }
         let html = resp.text().await.ok()?;
-        let re = Regex::new(r#"(?s)<script[^>]*id=["']appState["'][^>]*>(.*?)</script>"#).ok()?;
-        let cap = re.captures(&html)?;
-        let json_str = cap.get(1)?.as_str();
+        let json_str = extract_app_state_json(&html)?;
         serde_json::from_str::<Value>(json_str).ok()
     }
 
@@ -860,5 +823,76 @@ impl OKXExchangeAdapter {
         } else {
             None
         }
+    }
+}
+
+fn extract_param_value(raw: &str, prefix: &str, pred: impl Fn(char) -> bool) -> Option<String> {
+    let idx = raw.find(prefix)?;
+    let tail = &raw[idx + prefix.len()..];
+    let val: String = tail.chars().take_while(|c| pred(*c)).collect();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn extract_app_state_json(html: &str) -> Option<&str> {
+    let mut search_from = 0usize;
+    while let Some(rel_start) = html[search_from..].find("<script") {
+        let tag_start = search_from + rel_start;
+        let tag_end_rel = html[tag_start..].find('>')?;
+        let tag_end = tag_start + tag_end_rel;
+        let tag = &html[tag_start..=tag_end];
+        let is_app_state = tag.contains("id=\"appState\"") || tag.contains("id='appState'");
+        let content_start = tag_end + 1;
+        let close_rel = html[content_start..].find("</script>")?;
+        let content_end = content_start + close_rel;
+        if is_app_state {
+            return Some(&html[content_start..content_end]);
+        }
+        search_from = content_end + "</script>".len();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_app_state_json, extract_param_value};
+
+    #[test]
+    fn test_extract_param_variants() {
+        assert_eq!(
+            extract_param_value("https://www.okx.com/copy-trading?uniqueName=1D3C97AE1445E81F&foo=1", "uniqueName=", |c| c.is_ascii_alphanumeric()),
+            Some("1D3C97AE1445E81F".to_string())
+        );
+        assert_eq!(
+            extract_param_value("https://www.okx.com/copy-trading?uniqueCode=ABCD1234", "uniqueCode=", |c| c.is_ascii_alphanumeric()),
+            Some("ABCD1234".to_string())
+        );
+        assert_eq!(
+            extract_param_value("https://www.okx.com/copy-trading/account/XYZ789?tab=pos", "/copy-trading/account/", |c| c.is_ascii_alphanumeric()),
+            Some("XYZ789".to_string())
+        );
+        assert_eq!(
+            extract_param_value("https://www.okx.com/orbit?authorId=872859615007289344&x=2", "authorId=", |c| c.is_ascii_digit()),
+            Some("872859615007289344".to_string())
+        );
+        assert_eq!(
+            extract_param_value("https://www.okx.com/orbit/user/872859615007289344/positions", "/orbit/user/", |c| c.is_ascii_digit()),
+            Some("872859615007289344".to_string())
+        );
+    }
+
+    #[test]
+    fn test_extract_app_state_json_quotes() {
+        let h1 = r#"<html><script>var x=1;</script><script type="application/json" id="appState">{"ok":true}</script></html>"#;
+        assert_eq!(extract_app_state_json(h1), Some(r#"{"ok":true}"#));
+
+        let h2 = r#"<html><script id='appState'>{"nested":123}</script></html>"#;
+        assert_eq!(extract_app_state_json(h2), Some(r#"{"nested":123}"#));
+
+        let h3 = r#"<html><script id="other">{}</script></html>"#;
+        assert_eq!(extract_app_state_json(h3), None);
     }
 }

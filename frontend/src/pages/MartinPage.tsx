@@ -16,7 +16,9 @@ import {
 } from "klinecharts";
 import { api, openAuthorizedSseStream } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
+import { confirmBiometricIfEnabled } from "@/lib/native";
 import { useTheme } from "@/lib/theme";
+import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
@@ -345,7 +347,16 @@ export function MartinPage() {
   });
 
   const emergencyCloseMutation = useMutation({
-    mutationFn: api.emergencyCloseMartin,
+    mutationFn: async () => {
+      const auth = await confirmBiometricIfEnabled(
+        "紧急平仓马丁策略",
+        "高危操作：请验证身份以撤单并市价全平 HYPEUSDT"
+      );
+      if (!auth.authenticated) {
+        throw new Error(auth.reason || "身份验证未通过");
+      }
+      return api.emergencyCloseMartin();
+    },
     onSuccess: async (res) => {
       emitIsland({
         message: `马丁全平完成：撤单 ${res.cancelled_orders} 笔，平仓 ${res.closed_qty} ${res.symbol}`,
@@ -899,8 +910,11 @@ export function MartinPage() {
               />
             )}
 
-            {/* 9-cell crisp hairline grid overlay */}
-            <div className="pointer-events-none absolute inset-0 grid grid-cols-9 divide-x divide-surface/70 dark:divide-[#0b0f17]/80">
+            {/* Dynamic cell crisp hairline grid overlay */}
+            <div
+              className="pointer-events-none absolute inset-0 grid divide-x divide-surface/70 dark:divide-[#0b0f17]/80"
+              style={{ gridTemplateColumns: `repeat(${Math.max(1, maxLevels)}, minmax(0, 1fr))` }}
+            >
               {Array.from({ length: maxLevels }, (_, i) => (
                 <div key={i} />
               ))}
@@ -1158,7 +1172,7 @@ export function MartinPage() {
                 .reverse()
                 .map((f, idx) => (
                   <div
-                    key={idx}
+                    key={`${f.time}-${f.type}-${f.price}-${f.quantity}-${idx}`}
                     className="rounded-xl border border-surface-border bg-surface-subtle/40 p-3 space-y-1.5 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -1207,7 +1221,7 @@ export function MartinPage() {
                       ? "text-amber-600 dark:text-amber-400"
                       : "text-gray-600 dark:text-gray-300";
                   return (
-                    <div key={idx} className={`py-2 flex items-start gap-2 ${color}`}>
+                    <div key={`${a.time}-${a.level}-${idx}`} className={`py-2 flex items-start gap-2 ${color}`}>
                       <span className="font-mono text-[11px] text-gray-400 shrink-0">{a.time}</span>
                       <span className="leading-relaxed">{a.message}</span>
                     </div>
@@ -1218,38 +1232,33 @@ export function MartinPage() {
         )}
       </div>
 
-      {/* Confirmation Modal */}
-      {pendingConfirm && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4"
-          onClick={() => {
-            if (!confirmMeta[pendingConfirm].isPending) {
-              setPendingConfirm(null);
-            }
-          }}
-        >
-          <div
-            className="glass-panel animate-modal-in w-full max-w-md rounded-2xl p-5 sm:p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start gap-3.5">
+      {/* Confirmation Sheet */}
+      <BottomSheet
+        open={!!pendingConfirm}
+        onClose={() => {
+          if (pendingConfirm && !confirmMeta[pendingConfirm].isPending) {
+            setPendingConfirm(null);
+          }
+        }}
+        title={pendingConfirm ? confirmMeta[pendingConfirm].title : ""}
+        disabled={pendingConfirm ? confirmMeta[pendingConfirm].isPending : false}
+        maxWidthClass="sm:max-w-md"
+      >
+        {pendingConfirm && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-3">
               <div
-                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
                   confirmMeta[pendingConfirm].danger
                     ? "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
                     : "bg-amber-50 text-amber-500 dark:bg-amber-500/15"
                 }`}
               >
-                <AlertTriangle className="w-5 h-5" />
+                <AlertTriangle className="w-4 h-4" />
               </div>
-              <div className="space-y-1.5 pt-0.5">
-                <h3 className="text-base font-bold text-gray-900 dark:text-white">
-                  {confirmMeta[pendingConfirm].title}
-                </h3>
-                <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300">
-                  {confirmMeta[pendingConfirm].description}
-                </p>
-              </div>
+              <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 pt-0.5">
+                {confirmMeta[pendingConfirm].description}
+              </p>
             </div>
 
             {confirmMeta[pendingConfirm].requireCheckbox && (
@@ -1317,8 +1326,8 @@ export function MartinPage() {
               </div>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </BottomSheet>
     </div>
   );
 }

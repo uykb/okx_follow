@@ -2,20 +2,20 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
+import { useAppActive } from "@/lib/appVisibility";
 import {
   ArrowDownRight,
   ArrowUpRight,
   ChevronDown,
-  ChevronRight,
   ChevronUp,
   FileJson,
   Layers,
   List,
   User,
-  X,
 } from "lucide-react";
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
 import { Position } from "@/types";
+import { BottomSheet } from "@/components/BottomSheet";
 import { GlassSelect } from "@/components/motion/GlassSelect";
 import { GlassAccordion } from "@/components/motion/GlassAccordion";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
@@ -167,6 +167,7 @@ interface MergedPositionGroup {
 
 export function PositionsPage() {
   const [searchParams] = useSearchParams();
+  const appActive = useAppActive();
   const initialTraderId = searchParams.get("traderId");
 
   const [selectedTraderId, setSelectedTraderId] = useState<number | null>(
@@ -180,17 +181,6 @@ export function PositionsPage() {
   const statusSpring = useSpringIndicator<HTMLDivElement>(filterStatus);
   const modeSpring = useSpringIndicator<HTMLDivElement>(displayMode);
 
-  useEffect(() => {
-    if (!inspectingRaw) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setInspectingRaw(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [inspectingRaw]);
-
   const toggleExpand = (key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -198,7 +188,7 @@ export function PositionsPage() {
   const { data: tradersData } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
-    refetchInterval: 3000,
+    refetchInterval: appActive ? 3000 : false,
   });
 
   const traders = tradersData?.items || [];
@@ -210,7 +200,7 @@ export function PositionsPage() {
     queryFn: () =>
       currentTraderId ? api.getTraderPositions(currentTraderId, filterStatus) : null,
     enabled: !!currentTraderId,
-    refetchInterval: 3000,
+    refetchInterval: appActive ? 3000 : false,
   });
 
   const positions = positionsData?.positions || [];
@@ -733,32 +723,18 @@ export function PositionsPage() {
         )}
       </div>
 
-      {inspectingRaw && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
-          onClick={() => setInspectingRaw(null)}
-        >
-          <div
-            className="glass-panel animate-modal-in rounded-2xl max-w-2xl w-full p-5 md:p-6 space-y-4 max-h-[90vh] flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between pb-2 border-b border-surface-border">
-              <h2 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                <FileJson className="w-4 h-4 text-black dark:text-white" />
-                OKX 原始持仓快照报文
-              </h2>
-              <button
-                type="button"
-                onClick={() => setInspectingRaw(null)}
-                className="text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 p-1"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <pre className="p-4 rounded-xl bg-surface-subtle border border-surface-border text-xs font-mono text-gray-800 dark:text-gray-200 overflow-auto flex-1 leading-relaxed">
+      <BottomSheet
+        open={!!inspectingRaw}
+        onClose={() => setInspectingRaw(null)}
+        title="OKX 原始持仓快照报文"
+        maxWidthClass="sm:max-w-2xl"
+      >
+        {inspectingRaw && (
+          <div className="space-y-4">
+            <pre className="p-4 rounded-xl bg-surface-subtle border border-surface-border text-xs font-mono text-gray-800 dark:text-gray-200 overflow-auto max-h-[55dvh] leading-relaxed">
               {JSON.stringify(inspectingRaw, null, 2)}
             </pre>
-            <div className="flex items-center justify-end gap-2 pt-2">
+            <div className="flex items-center justify-end gap-2">
               <CopyActionButton
                 text={JSON.stringify(inspectingRaw, null, 2)}
                 label="复制 JSON"
@@ -775,8 +751,8 @@ export function PositionsPage() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </BottomSheet>
     </div>
   );
 }

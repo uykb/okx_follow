@@ -136,6 +136,7 @@ pub fn build_object_url(endpoint: &str, bucket: &str, object_key: &str) -> Resul
     Url::parse(&full).map_err(|e| format!("Invalid R2 object URL '{full}': {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_sigv4_headers(
     method: &str,
     url: &Url,

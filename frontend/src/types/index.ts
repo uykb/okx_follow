@@ -1,9 +1,3 @@
-export interface ApiResponse<T> {
-  code: number;
-  msg: string;
-  data: T;
-}
-
 export interface PageResult<T> {
   total: number;
   page: number;
@@ -93,7 +87,6 @@ export interface CopyTradeStatus {
   target_trader_codes: string[];
   margin_type: string;
   notional_multiplier: number;
-  max_slippage_pct: number;
   max_open_age_sec: number;
   max_add_multiplier: number;
   avg_px_drift_warn_pct: number;
@@ -185,20 +178,6 @@ export interface CopyTradePendingOrder {
   updated_at: string;
 }
 
-export interface AuditLog {
-  id: number;
-  actor: string;
-  role: string;
-  ip_addr: string | null;
-  action: string;
-  target_type: string;
-  target_id: string | null;
-  before_json: string | null;
-  after_json: string | null;
-  result: string;
-  created_at: string;
-}
-
 export interface RiskStatus {
   manual_paused: boolean;
   circuit_broken: boolean;
@@ -206,22 +185,8 @@ export interface RiskStatus {
   circuit_broken_at: string | null;
   max_consecutive_failures: number;
   consecutive_failures: number;
-  max_single_order_usd?: number;
-  max_symbol_notional_usd?: number;
-  max_total_notional_usd?: number;
-  max_daily_loss_usd?: number;
-  max_hard_slippage_pct?: number;
   total_exposure_usd: string;
   today_realized_loss_usd: string;
-}
-
-export interface RiskLimitsUpdatePayload {
-  max_consecutive_failures?: number;
-  max_single_order_usd?: number;
-  max_symbol_notional_usd?: number;
-  max_total_notional_usd?: number;
-  max_daily_loss_usd?: number;
-  max_hard_slippage_pct?: number;
 }
 
 export interface DeadOutboxJob {
@@ -245,24 +210,6 @@ export interface CopyRuleUpdatePayload {
   direction_filter?: string;
   symbol_whitelist?: string[];
   symbol_blacklist?: string[];
-}
-
-export interface MetricsSummary {
-  signal_latency_p50_ms: number | null;
-  signal_latency_p95_ms: number | null;
-  signal_latency_samples: number;
-  avg_slippage_bps: number | null;
-  slippage_samples: number;
-  orders_filled: number;
-  orders_failed: number;
-  orders_skipped: number;
-  risk_rejected: number;
-  okx_poll_errors: number;
-  order_success_rate_pct: number | null;
-  pending_outbox_count: number;
-  dead_outbox_count: number;
-  ws_connected: boolean;
-  ws_last_rx_age_sec: number | null;
 }
 
 export interface MartinPositionInfo {
@@ -476,7 +423,6 @@ export interface HealthResponse {
 export interface BootstrapPayload {
   setup_code: string;
   admin_password: string;
-  viewer_password?: string;
   okx_api_key?: string;
   okx_secret_key?: string;
   okx_passphrase?: string;
@@ -505,7 +451,6 @@ export interface RuntimeConfigResponse {
     target_trader_codes: string[];
     notional_multiplier: number;
     margin_type: string;
-    max_slippage_pct: number;
     max_open_age_sec: number;
     max_add_multiplier: number;
     avg_px_drift_warn_pct: number;
@@ -520,14 +465,12 @@ export interface RuntimeConfigResponse {
   };
   security_http: {
     allowed_origins: string[];
-    cookie_secure: boolean;
     session_ttl_days: number;
   };
   polling: PollingSettings;
   app_release: AppReleaseInfo;
   auth: {
     has_admin_password: boolean;
-    has_viewer_password: boolean;
   };
   r2_boot: {
     enabled: boolean;
@@ -566,7 +509,6 @@ export interface RuntimeConfigUpdatePayload {
     target_trader_codes?: string[];
     notional_multiplier?: number;
     margin_type?: string;
-    max_slippage_pct?: number;
     max_open_age_sec?: number;
     max_add_multiplier?: number;
     avg_px_drift_warn_pct?: number;
@@ -580,7 +522,6 @@ export interface RuntimeConfigUpdatePayload {
   };
   security_http?: {
     allowed_origins?: string[];
-    cookie_secure?: boolean;
     session_ttl_days?: number;
   };
   polling?: PollingSettings;
@@ -588,8 +529,6 @@ export interface RuntimeConfigUpdatePayload {
   password_change?: {
     current_password?: string;
     new_admin_password?: string;
-    new_viewer_password?: string;
-    clear_viewer_password?: boolean;
   };
 }
 

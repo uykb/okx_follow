@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     api::auth::{extract_client_ip, record_audit_log, AuthSession},
-    collectors::binance_ws::{normalize_kline_interval, spawn_binance_kline_proxy},
+    collectors::binance_ws::{normalize_kline_interval, spawn_binance_kline_proxy_for_base},
     error::AppError,
     models::ResponseEnvelope,
     services::martin::MARTIN_SYMBOL,
@@ -134,7 +134,12 @@ async fn stream_martin_klines(
             hub.insert(iv.clone(), btx.clone());
 
             let (mpsc_tx, mut mpsc_rx) = mpsc::channel::<Value>(64);
-            spawn_binance_kline_proxy(MARTIN_SYMBOL.to_string(), iv.clone(), mpsc_tx);
+            spawn_binance_kline_proxy_for_base(
+                state.binance.ws_stream_base_url(),
+                MARTIN_SYMBOL.to_string(),
+                iv.clone(),
+                mpsc_tx,
+            );
 
             let hub_ref = state.kline_hub.clone();
             let iv_key = iv.clone();

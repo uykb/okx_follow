@@ -16,7 +16,7 @@
 -keepattributes SourceFile,LineNumberTable
 -keepattributes Signature,*Annotation*
 
-# Keep application classes (Activity, Service, Receiver, Plugin, secure store helpers).
+# Keep application classes (Activity, Service, Receiver, Worker, Plugin, secure store helpers).
 -keep class com.uykb.okxsentinel.** { *; }
 
 # Keep Capacitor plugins and reflective entry points.

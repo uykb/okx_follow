@@ -101,7 +101,7 @@ export function CopyTradePage() {
   const { data: copyRules } = useQuery({
     queryKey: ["copytradeRules"],
     queryFn: api.getCopyTradeRules,
-    refetchInterval: appActive ? 10000 : false,
+    staleTime: 60_000,
   });
 
   useEffect(() => {
@@ -310,12 +310,14 @@ export function CopyTradePage() {
   const { data: pendingData, isLoading: loadingPending } = useQuery({
     queryKey: ["copytradePendingOrders"],
     queryFn: () => api.getCopyTradePendingOrders({ page: 1, page_size: 50 }),
+    enabled: tab === "pending",
     refetchInterval: appActive && tab === "pending" ? 3000 : false,
   });
 
   const { data: ordersData, isLoading: loadingOrders } = useQuery({
     queryKey: ["copytradeOrders"],
     queryFn: () => api.getCopyTradeOrders({ page: 1, page_size: 50 }),
+    enabled: tab === "orders",
     refetchInterval: appActive && tab === "orders" ? 3000 : false,
   });
 

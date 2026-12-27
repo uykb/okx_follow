@@ -51,6 +51,7 @@ import {
   normalizeApiBase,
   onApkDownloadProgress,
   openBatterySettings,
+  openExternalUrl,
   SecurityPrefs,
   setAutoCheckUpdateEnabled,
   setBiometricLock,
@@ -59,12 +60,14 @@ import {
   setStoredApiBase,
   startNativeAlertService,
   stopNativeAlertService,
+  WEB_APP_VERSION,
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { AlertPreferences, ExchangeTestResponse } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassSelect } from "@/components/motion/GlassSelect";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 
 const ALERT_CATEGORIES: Array<{ key: string; label: string }> = [
@@ -276,6 +279,7 @@ export function SettingsPage() {
   const { data: runtimeSettings, refetch: refetchRuntimeSettings } = useQuery({
     queryKey: ["runtimeSettings"],
     queryFn: api.getRuntimeSettings,
+    enabled: Boolean(openSections.alertRules),
     retry: false,
   });
 
@@ -298,6 +302,7 @@ export function SettingsPage() {
   } = useQuery({
     queryKey: ["systemDiagnostics"],
     queryFn: api.getSystemDiagnostics,
+    enabled: Boolean(openSections.diagnostics),
     retry: false,
   });
 
@@ -308,12 +313,14 @@ export function SettingsPage() {
     queryKey: ["appUpdate"],
     queryFn: () => api.checkAppUpdate(false),
     staleTime: 5 * 60_000,
+    enabled: Boolean(openSections.version),
     retry: false,
   });
 
   const { data: systemConfig, refetch: refetchSystemConfig } = useQuery({
     queryKey: ["systemConfig"],
     queryFn: api.getSystemConfig,
+    enabled: Boolean(openSections.runtimeConfig),
     retry: false,
   });
 
@@ -418,6 +425,7 @@ export function SettingsPage() {
   } = useQuery({
     queryKey: ["authSessions"],
     queryFn: api.getAuthSessions,
+    enabled: Boolean(openSections.sessions),
     retry: false,
   });
 
@@ -654,7 +662,7 @@ export function SettingsPage() {
       }
       return;
     }
-    window.open(releaseUrl || targetUrl, "_blank", "noopener,noreferrer");
+    void openExternalUrl(releaseUrl || targetUrl);
   };
 
   const handleLogout = async () => {
@@ -675,7 +683,7 @@ export function SettingsPage() {
   const lastSynced = getLastSyncedAt();
   const deviceId = getOrCreateDeviceId();
 
-  const localVersion = appInfo?.versionName || "0.2.0";
+  const localVersion = appInfo?.versionName || WEB_APP_VERSION;
   const deviceAbi = appInfo?.abi || "arm64-v8a";
   const latestAppVersion =
     appUpdateInfo?.version ||
@@ -1027,19 +1035,20 @@ export function SettingsPage() {
                   className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
                 />
               </label>
-              <label className="block space-y-1">
+              <div className="space-y-1">
                 <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
                   保证金模式
                 </span>
-                <select
+                <GlassSelect
                   value={marginTypeInput}
-                  onChange={(e) => setMarginTypeInput(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                >
-                  <option value="CROSSED">CROSSED (全仓)</option>
-                  <option value="ISOLATED">ISOLATED (逐仓)</option>
-                </select>
-              </label>
+                  onChange={setMarginTypeInput}
+                  options={[
+                    { value: "CROSSED", label: "CROSSED (全仓)" },
+                    { value: "ISOLATED", label: "ISOLATED (逐仓)" },
+                  ]}
+                  className="w-full"
+                />
+              </div>
             </div>
             <label className="block space-y-1">
               <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
@@ -1860,7 +1869,7 @@ export function SettingsPage() {
           {releaseUrl && (
             <button
               type="button"
-              onClick={() => window.open(releaseUrl, "_blank", "noopener,noreferrer")}
+              onClick={() => void openExternalUrl(releaseUrl)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors"
             >
               <ExternalLink className="w-3.5 h-3.5" />

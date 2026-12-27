@@ -122,12 +122,8 @@ pub fn mask_secret(val: &str) -> String {
 pub struct AuthCredentialsConfig {
     #[serde(default)]
     pub admin_password_hash: String,
-    #[serde(default)]
-    pub viewer_password_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_password_plain: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub viewer_password_plain: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -150,6 +146,23 @@ pub struct ExchangeOkxConfig {
     pub ws_url: String,
     #[serde(default = "default_true")]
     pub ws_auto_subscribe: bool,
+    #[serde(default = "default_okx_orbit_aliases")]
+    pub orbit_aliases: HashMap<String, String>,
+}
+
+pub fn default_okx_orbit_aliases() -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    m.insert("1D3C97AE1445E81F".to_string(), "872859615007289344".to_string());
+    m
+}
+
+pub fn default_stock_token_aliases() -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    m.insert("ANTHROPIC".to_string(), "ANTUSDT".to_string());
+    m.insert("ANT".to_string(), "ANTUSDT".to_string());
+    m.insert("SOXL".to_string(), "SOXLUSDT".to_string());
+    m.insert("SNDK".to_string(), "SNDKUSDT".to_string());
+    m
 }
 
 fn default_okx_base_url() -> String {
@@ -183,6 +196,7 @@ impl ExchangeOkxConfig {
             rate_limit_period: s.okx_rate_limit_period.max(0.2),
             ws_url: s.okx_ws_url.clone(),
             ws_auto_subscribe: s.okx_ws_auto_subscribe,
+            orbit_aliases: s.okx_orbit_aliases.clone(),
         }
     }
 
@@ -202,6 +216,9 @@ impl ExchangeOkxConfig {
             s.okx_ws_url = ws.to_string();
         }
         s.okx_ws_auto_subscribe = self.ws_auto_subscribe;
+        if !self.orbit_aliases.is_empty() {
+            s.okx_orbit_aliases = self.orbit_aliases.clone();
+        }
     }
 }
 
@@ -248,8 +265,6 @@ pub struct CopyTradeStrategyConfig {
     pub notional_multiplier: f64,
     #[serde(default = "default_margin_type")]
     pub margin_type: String,
-    #[serde(default = "default_slippage")]
-    pub max_slippage_pct: f64,
     #[serde(default = "default_open_age")]
     pub max_open_age_sec: i64,
     #[serde(default = "default_add_mult")]
@@ -258,6 +273,8 @@ pub struct CopyTradeStrategyConfig {
     pub avg_px_drift_warn_pct: f64,
     #[serde(default)]
     pub symbol_leverage_caps: HashMap<String, i64>,
+    #[serde(default = "default_stock_token_aliases")]
+    pub stock_token_aliases: HashMap<String, String>,
     #[serde(default = "default_half_ratio")]
     pub unfavorable_half_ratio: f64,
     #[serde(default = "default_tif")]
@@ -277,9 +294,6 @@ fn default_mult() -> f64 {
 }
 fn default_margin_type() -> String {
     "CROSSED".to_string()
-}
-fn default_slippage() -> f64 {
-    0.015
 }
 fn default_open_age() -> i64 {
     60
@@ -310,11 +324,11 @@ impl CopyTradeStrategyConfig {
             target_trader_codes: s.binance_target_trader_codes.clone(),
             notional_multiplier: s.binance_notional_multiplier,
             margin_type: s.binance_margin_type.clone(),
-            max_slippage_pct: s.binance_max_slippage_pct,
             max_open_age_sec: s.binance_max_open_age_sec,
             max_add_multiplier: s.binance_max_add_multiplier,
             avg_px_drift_warn_pct: s.binance_avg_px_drift_warn_pct,
             symbol_leverage_caps: s.binance_symbol_leverage_caps.clone(),
+            stock_token_aliases: s.stock_token_aliases.clone(),
             unfavorable_half_ratio: s.copy_unfavorable_half_ratio,
             limit_time_in_force: s.copy_limit_time_in_force.clone(),
             limit_max_wait_sec: s.copy_limit_max_wait_sec,
@@ -359,11 +373,15 @@ impl CopyTradeStrategyConfig {
             target_trader_codes: codes,
             notional_multiplier: self.notional_multiplier.max(0.01),
             margin_type: mt,
-            max_slippage_pct: self.max_slippage_pct.clamp(0.0005, 0.5),
             max_open_age_sec: self.max_open_age_sec.clamp(5, 3600),
             max_add_multiplier: self.max_add_multiplier.max(1.0),
             avg_px_drift_warn_pct: self.avg_px_drift_warn_pct.clamp(0.001, 0.5),
             symbol_leverage_caps: caps,
+            stock_token_aliases: if self.stock_token_aliases.is_empty() {
+                default_stock_token_aliases()
+            } else {
+                self.stock_token_aliases.clone()
+            },
             unfavorable_half_ratio: self.unfavorable_half_ratio.clamp(0.05, 0.95),
             limit_time_in_force: tif,
             limit_max_wait_sec: self.limit_max_wait_sec.max(30),
@@ -379,11 +397,11 @@ impl CopyTradeStrategyConfig {
         s.binance_target_trader_codes = n.target_trader_codes;
         s.binance_notional_multiplier = n.notional_multiplier;
         s.binance_margin_type = n.margin_type;
-        s.binance_max_slippage_pct = n.max_slippage_pct;
         s.binance_max_open_age_sec = n.max_open_age_sec;
         s.binance_max_add_multiplier = n.max_add_multiplier;
         s.binance_avg_px_drift_warn_pct = n.avg_px_drift_warn_pct;
         s.binance_symbol_leverage_caps = n.symbol_leverage_caps;
+        s.stock_token_aliases = n.stock_token_aliases;
         s.copy_unfavorable_half_ratio = n.unfavorable_half_ratio;
         s.copy_limit_time_in_force = n.limit_time_in_force;
         s.copy_limit_max_wait_sec = n.limit_max_wait_sec;
@@ -397,8 +415,6 @@ impl CopyTradeStrategyConfig {
 pub struct SecurityHttpConfig {
     #[serde(default)]
     pub allowed_origins: Vec<String>,
-    #[serde(default)]
-    pub cookie_secure: bool,
     #[serde(default = "default_session_ttl_days")]
     pub session_ttl_days: i64,
 }
@@ -411,7 +427,6 @@ impl SecurityHttpConfig {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             allowed_origins: s.allowed_origins.clone(),
-            cookie_secure: s.cookie_secure,
             session_ttl_days: s.session_ttl_days.clamp(1, 90),
         }
     }
@@ -423,7 +438,6 @@ impl SecurityHttpConfig {
             .map(|o| o.trim().to_string())
             .filter(|o| !o.is_empty())
             .collect();
-        s.cookie_secure = self.cookie_secure;
         s.session_ttl_days = self.session_ttl_days.clamp(1, 90);
     }
 }
@@ -514,7 +528,6 @@ pub struct HydrationReport {
 pub struct BootstrapInput {
     pub setup_code: String,
     pub admin_password: String,
-    pub viewer_password: Option<String>,
     pub okx_api_key: Option<String>,
     pub okx_secret_key: Option<String>,
     pub okx_passphrase: Option<String>,
@@ -660,15 +673,6 @@ impl ConfigStore {
         }
     }
 
-    pub fn has_viewer_password(&self) -> bool {
-        let auth_guard = self.auth.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref creds) = *auth_guard {
-            !creds.viewer_password_hash.trim().is_empty()
-        } else {
-            !self.snapshot().viewer_password.trim().is_empty()
-        }
-    }
-
     pub fn verify_login_password(&self, candidate: &str) -> Option<(&'static str, &'static str)> {
         if self.boot_mode() != BootMode::Ready {
             return None;
@@ -688,11 +692,6 @@ impl ConfigStore {
             {
                 return Some(("admin", "admin"));
             }
-            if !creds.viewer_password_hash.is_empty()
-                && verify_password(trimmed, &creds.viewer_password_hash)
-            {
-                return Some(("viewer", "viewer"));
-            }
             return None;
         }
 
@@ -702,11 +701,6 @@ impl ConfigStore {
             && constant_time_eq(trimmed, snap.admin_password.trim())
         {
             return Some(("admin", "admin"));
-        }
-        if !snap.viewer_password.trim().is_empty()
-            && constant_time_eq(trimmed, snap.viewer_password.trim())
-        {
-            return Some(("viewer", "viewer"));
         }
         None
     }
@@ -805,13 +799,6 @@ impl ConfigStore {
                     auth_dirty = true;
                     report.password_reset_applied = true;
                     tracing::info!("Hashed SQL-provided admin_password_plain and stripped plaintext field");
-                }
-            }
-            if let Some(plain) = creds.viewer_password_plain.take() {
-                let trimmed = plain.trim();
-                if !trimmed.is_empty() {
-                    creds.viewer_password_hash = hash_password(trimmed)?;
-                    auth_dirty = true;
                 }
             }
             if let Some(ref reset_pwd) = base.env_reset_admin_password {
@@ -942,16 +929,9 @@ impl ConfigStore {
                 .as_deref()
                 .unwrap_or(base.admin_password.as_str());
             let admin_hash = hash_password(admin_plain)?;
-            let viewer_hash = if !base.viewer_password.trim().is_empty() {
-                hash_password(&base.viewer_password)?
-            } else {
-                String::new()
-            };
             let creds = AuthCredentialsConfig {
                 admin_password_hash: admin_hash,
-                viewer_password_hash: viewer_hash,
                 admin_password_plain: None,
-                viewer_password_plain: None,
             };
 
             let mut next = base.clone();
@@ -1072,21 +1052,10 @@ impl ConfigStore {
         }
         let admin_hash =
             hash_password(admin_pwd).map_err(|e| AppError::Internal(format!("哈希密码失败: {e}")))?;
-        let viewer_hash = match input.viewer_password.as_deref().map(str::trim) {
-            Some(vp) if !vp.is_empty() => {
-                if vp.len() < 6 {
-                    return Err(AppError::bad_request(42200, "只读密码长度至少为 6 位"));
-                }
-                hash_password(vp).map_err(|e| AppError::Internal(format!("哈希密码失败: {e}")))?
-            }
-            _ => String::new(),
-        };
 
         let creds = AuthCredentialsConfig {
             admin_password_hash: admin_hash,
-            viewer_password_hash: viewer_hash,
             admin_password_plain: None,
-            viewer_password_plain: None,
         };
 
         let mut next = (*self.snapshot()).clone();

@@ -11,12 +11,9 @@ const config: Config = {
         "surface-subtle": "var(--bg-subtle)",
         "surface-border": "var(--border-subtle)",
         "surface-hover": "var(--bg-hover)",
-        primary: "#000000",
-        "primary-hover": "#262626",
         crypto: {
           long: "#00c076",
           short: "#f6465d",
-          neutral: "#707070",
         },
       },
     },

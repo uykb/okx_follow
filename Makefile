@@ -23,6 +23,9 @@ test:
 	cd backend && cargo test
 	cd frontend && npm run build
 
+test-android:
+	cd frontend/android && ./gradlew testDebugUnitTest
+
 up:
 	docker compose up -d --build
 

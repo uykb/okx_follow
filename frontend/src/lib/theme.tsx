@@ -1,7 +1,10 @@
 import { createContext, useContext, useEffect, useState } from "react";
-import { syncNativeStatusBar } from "@/lib/native";
+import { Preferences } from "@capacitor/preferences";
+import { isNativeApp, syncNativeStatusBar } from "@/lib/native";
 
 export type ThemeMode = "light" | "dark";
+
+const THEME_KEY = "okx_theme";
 
 interface ThemeContextValue {
   theme: ThemeMode;
@@ -13,7 +16,7 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 function getInitialTheme(): ThemeMode {
   try {
-    const saved = localStorage.getItem("okx_theme");
+    const saved = localStorage.getItem(THEME_KEY);
     if (saved === "dark" || saved === "light") return saved;
     if (window.matchMedia?.("(prefers-color-scheme: dark)").matches) return "dark";
   } catch {
@@ -25,6 +28,24 @@ function getInitialTheme(): ThemeMode {
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
 
+  // Hydrate from Capacitor Preferences in case WebView localStorage was cleared
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    let cancelled = false;
+    void Preferences.get({ key: THEME_KEY })
+      .then(({ value }) => {
+        if (!cancelled && (value === "dark" || value === "light")) {
+          setTheme((prev) => (prev === value ? prev : value));
+        }
+      })
+      .catch(() => {
+        // ignore storage errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", theme === "dark");
@@ -34,9 +55,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
     void syncNativeStatusBar(theme);
     try {
-      localStorage.setItem("okx_theme", theme);
+      localStorage.setItem(THEME_KEY, theme);
     } catch {
       // ignore storage errors
+    }
+    if (isNativeApp()) {
+      void Preferences.set({ key: THEME_KEY, value: theme }).catch(() => {
+        // ignore storage errors
+      });
     }
   }, [theme]);
 

@@ -25,29 +25,53 @@ import {
   getStoredApiBase,
   getStoredAuthToken,
   isNativeApp,
+  onNativeAuthExpired,
   onNativeDeepLink,
+  setStoredAuthToken,
   startNativeAlertService,
   stopNativeAlertService,
+  WEB_APP_VERSION,
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { queryClient } from "@/lib/queryClient";
 import { ThemeProvider } from "@/lib/theme";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { NavBar } from "@/components/NavBar";
 import { PullToRefresh } from "@/components/PullToRefresh";
 import { SignalsShell } from "@/components/SignalsShell";
 import { DynamicIsland, emitIsland } from "@/components/motion/DynamicIsland";
 import { LoginPage } from "@/pages/LoginPage";
 import { DashboardPage } from "@/pages/DashboardPage";
-import { TradersPage } from "@/pages/TradersPage";
-import { PositionsPage } from "@/pages/PositionsPage";
-import { CopyTradePage } from "@/pages/CopyTradePage";
-import { LogsPage } from "@/pages/LogsPage";
-import { AlertsPage } from "@/pages/AlertsPage";
-import { SettingsPage } from "@/pages/SettingsPage";
 
+const TradersPage = lazy(() =>
+  import("@/pages/TradersPage").then((m) => ({ default: m.TradersPage }))
+);
+const PositionsPage = lazy(() =>
+  import("@/pages/PositionsPage").then((m) => ({ default: m.PositionsPage }))
+);
+const CopyTradePage = lazy(() =>
+  import("@/pages/CopyTradePage").then((m) => ({ default: m.CopyTradePage }))
+);
+const LogsPage = lazy(() =>
+  import("@/pages/LogsPage").then((m) => ({ default: m.LogsPage }))
+);
+const AlertsPage = lazy(() =>
+  import("@/pages/AlertsPage").then((m) => ({ default: m.AlertsPage }))
+);
+const SettingsPage = lazy(() =>
+  import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+);
 const MartinPage = lazy(() =>
   import("@/pages/MartinPage").then((m) => ({ default: m.MartinPage }))
 );
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-[40vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
+      页面加载中...
+    </div>
+  );
+}
 
 const BIOMETRIC_BG_THRESHOLD_MS = 60_000;
 
@@ -266,8 +290,25 @@ function NativeLifecycleBridge() {
     return () => window.removeEventListener("okx:unauthorized", onUnauthorized);
   }, [navigate, qc]);
 
+  const alertServiceStartedRef = useRef(false);
+
   useEffect(() => {
-    if (!isNativeApp() || location.pathname === "/login") return;
+    if (!isNativeApp()) return;
+    return onNativeAuthExpired(() => {
+      alertServiceStartedRef.current = false;
+      void setStoredAuthToken(null).finally(() => {
+        window.dispatchEvent(new Event("okx:unauthorized"));
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    if (location.pathname === "/login") {
+      alertServiceStartedRef.current = false;
+      return;
+    }
+    if (alertServiceStartedRef.current) return;
     let cancelled = false;
     (async () => {
       const apiBase = getStoredApiBase();
@@ -275,6 +316,7 @@ function NativeLifecycleBridge() {
       if (!apiBase || !token) return;
       const enabled = await getNativeAlertsEnabled();
       if (enabled && !cancelled) {
+        alertServiceStartedRef.current = true;
         await startNativeAlertService();
       }
     })();
@@ -305,7 +347,7 @@ function NativeLifecycleBridge() {
             .split(".")
             .map((n) => parseInt(n, 10) || 0);
         const pa = parse(remote.version);
-        const pb = parse(localInfo.versionName || "0.2.0");
+        const pb = parse(localInfo.versionName || WEB_APP_VERSION);
         const len = Math.max(pa.length, pb.length);
         let diff = 0;
         for (let i = 0; i < len; i += 1) {
@@ -390,6 +432,18 @@ function NativeLifecycleBridge() {
           lastBackPressRef.current = now;
           emitIsland({ message: "再按一次返回键退出应用", tone: "info", durationMs: 1800 });
         }
+      } else if (
+        [
+          "/positions",
+          "/traders",
+          "/logs",
+          "/copytrade",
+          "/martin",
+          "/settings",
+          "/alerts",
+        ].includes(path)
+      ) {
+        navigate("/", { replace: true });
       } else {
         navigate(-1);
       }
@@ -405,6 +459,14 @@ function NativeLifecycleBridge() {
       const bgAt = bgTimestampRef.current;
       bgTimestampRef.current = null;
       void qc.invalidateQueries();
+
+      if (locationPathRef.current !== "/login" && getStoredAuthToken()) {
+        void getNativeAlertsEnabled().then((enabled) => {
+          if (enabled && !disposed) {
+            void startNativeAlertService();
+          }
+        });
+      }
 
       if (
         bgAt &&
@@ -441,56 +503,67 @@ function NativeLifecycleBridge() {
   return null;
 }
 
+function AppRoutesShell() {
+  const location = useLocation();
+  const isLogin = location.pathname === "/login";
+
+  if (isLogin) {
+    return (
+      <main className="min-h-dvh">
+        <Routes>
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="*" element={<Navigate to="/login" replace />} />
+        </Routes>
+      </main>
+    );
+  }
+
+  return (
+    <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-28 md:pb-12">
+      <PullToRefresh
+        onRefresh={() => queryClient.invalidateQueries({ refetchType: "active" })}
+      >
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route element={<AuthGuard />}>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/signals" element={<Navigate to="/positions" replace />} />
+              <Route element={<SignalsShell />}>
+                <Route path="/traders" element={<TradersPage />} />
+                <Route path="/positions" element={<PositionsPage />} />
+                <Route path="/logs" element={<LogsPage />} />
+              </Route>
+              <Route path="/copytrade" element={<CopyTradePage />} />
+              <Route path="/alerts" element={<AlertsPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/martin" element={<MartinPage />} />
+            </Route>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
+      </PullToRefresh>
+    </main>
+  );
+}
+
 export default function App() {
   const Router = isNativeApp() ? HashRouter : BrowserRouter;
 
   return (
-    <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <Router>
-          <NativeLifecycleBridge />
-          <div className="min-h-screen bg-background text-gray-900 dark:text-gray-100 transition-colors">
-            <DynamicIsland />
-            <NavBar />
-            <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-28 md:pb-12">
-              <PullToRefresh
-                onRefresh={() => queryClient.invalidateQueries({ refetchType: "active" })}
-              >
-                <Routes>
-                  <Route path="/login" element={<LoginPage />} />
-                  <Route element={<AuthGuard />}>
-                    <Route path="/" element={<DashboardPage />} />
-                    <Route path="/signals" element={<Navigate to="/positions" replace />} />
-                    <Route element={<SignalsShell />}>
-                      <Route path="/traders" element={<TradersPage />} />
-                      <Route path="/positions" element={<PositionsPage />} />
-                      <Route path="/logs" element={<LogsPage />} />
-                    </Route>
-                    <Route path="/copytrade" element={<CopyTradePage />} />
-                    <Route path="/alerts" element={<AlertsPage />} />
-                    <Route path="/settings" element={<SettingsPage />} />
-                    <Route
-                      path="/martin"
-                      element={
-                        <Suspense
-                          fallback={
-                            <div className="min-h-[40vh] flex items-center justify-center text-sm text-gray-500 dark:text-gray-400">
-                              加载马丁策略中...
-                            </div>
-                          }
-                        >
-                          <MartinPage />
-                        </Suspense>
-                      }
-                    />
-                  </Route>
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-              </PullToRefresh>
-            </main>
-          </div>
-        </Router>
-      </QueryClientProvider>
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
+          <Router>
+            <NativeLifecycleBridge />
+            <div className="min-h-dvh bg-background text-gray-900 dark:text-gray-100 transition-colors">
+              <DynamicIsland />
+              <NavBar />
+              <AppRoutesShell />
+            </div>
+          </Router>
+        </QueryClientProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }

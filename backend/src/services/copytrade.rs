@@ -155,30 +155,30 @@ impl CopyTradeService {
     }
 
     pub fn convert_okx_inst_to_binance(inst_id: &str) -> String {
-        let special = |key: &str| -> Option<&'static str> {
-            match key {
-                "ANTHROPIC-USDT" | "ANTHROPIC-USDT-SWAP" | "ANTHROPIC" | "ANT-USDT"
-                | "ANT-USDT-SWAP" => Some("ANTUSDT"),
-                "SOXL-USDT" | "SOXL-USDT-SWAP" | "SOXL" => Some("SOXLUSDT"),
-                "SNDK-USDT" | "SNDK-USDT-SWAP" | "SNDK" => Some("SNDKUSDT"),
-                _ => None,
-            }
-        };
+        Self::convert_okx_inst_to_binance_with_aliases(
+            inst_id,
+            &crate::config_store::default_stock_token_aliases(),
+        )
+    }
 
+    pub fn convert_okx_inst_to_binance_with_aliases(
+        inst_id: &str,
+        aliases: &std::collections::HashMap<String, String>,
+    ) -> String {
         let mut clean = inst_id.trim().to_uppercase();
-        if let Some(mapped) = special(&clean) {
-            return mapped.to_string();
+        if let Some(mapped) = aliases.get(&clean) {
+            return mapped.to_uppercase();
         }
         if let Some(stripped) = clean.strip_suffix("-SWAP") {
             clean = stripped.to_string();
         }
-        if let Some(mapped) = special(&clean) {
-            return mapped.to_string();
+        if let Some(mapped) = aliases.get(&clean) {
+            return mapped.to_uppercase();
         }
         let parts: Vec<&str> = clean.split('-').collect();
         if parts.len() == 2 {
-            if let Some(mapped) = special(parts[0]) {
-                return mapped.to_string();
+            if let Some(mapped) = aliases.get(parts[0]) {
+                return mapped.to_uppercase();
             }
             return format!("{}{}", parts[0], parts[1]);
         }
@@ -339,6 +339,7 @@ impl CopyTradeService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_order_log(
         &self,
         trader_id: i64,
@@ -444,7 +445,10 @@ impl CopyTradeService {
             return;
         }
 
-        let binance_symbol = Self::convert_okx_inst_to_binance(&event.inst_id);
+        let binance_symbol = Self::convert_okx_inst_to_binance_with_aliases(
+            &event.inst_id,
+            &self.config.snapshot().stock_token_aliases,
+        );
         let lock = self.get_symbol_lock(&binance_symbol).await;
         let _guard = lock.lock().await;
 
@@ -610,7 +614,7 @@ impl CopyTradeService {
         let base_notional = rules.min_notional * mult;
 
         self.okx_ws
-            .ensure_subscribed(&[event.inst_id.clone()])
+            .ensure_subscribed(std::slice::from_ref(&event.inst_id))
             .await;
 
         let binance_price_opt = self

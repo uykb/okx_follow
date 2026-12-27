@@ -81,18 +81,9 @@ pub fn parse_user_order_update(val: &Value, target_symbol: &str) -> Option<UserO
     })
 }
 
-pub fn spawn_binance_user_stream(
-    binance: Arc<dyn BinanceApi>,
-    target_symbol: String,
-    tx: mpsc::Sender<UserOrderUpdate>,
-    cancel: CancellationToken,
-) {
-    let (_tx, rx) = tokio::sync::watch::channel(0u64);
-    spawn_binance_user_stream_with_reload(binance, target_symbol, tx, cancel, rx);
-}
-
 pub fn spawn_binance_user_stream_with_reload(
     binance: Arc<dyn BinanceApi>,
+    config: Option<Arc<crate::config_store::ConfigStore>>,
     target_symbol: String,
     tx: mpsc::Sender<UserOrderUpdate>,
     cancel: CancellationToken,
@@ -100,6 +91,17 @@ pub fn spawn_binance_user_stream_with_reload(
 ) {
     tokio::spawn(async move {
         let mut backoff_sec = 2u64;
+        let snapshot_binance = |store: &Option<Arc<crate::config_store::ConfigStore>>| {
+            store.as_ref().map(|c| {
+                let s = c.snapshot();
+                (
+                    s.binance_api_key.clone(),
+                    s.binance_secret_key.clone(),
+                    s.binance_futures_base_url.clone(),
+                )
+            })
+        };
+        let mut last_binance_fp = snapshot_binance(&config);
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -107,7 +109,10 @@ pub fn spawn_binance_user_stream_with_reload(
             if !binance.has_credentials() {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = reload_rx.changed() => continue,
+                    _ = reload_rx.changed() => {
+                        last_binance_fp = snapshot_binance(&config);
+                        continue;
+                    }
                     _ = sleep(Duration::from_secs(30)) => continue,
                 }
             }
@@ -144,10 +149,14 @@ pub fn spawn_binance_user_stream_with_reload(
                             }
                             res = reload_rx.changed() => {
                                 if res.is_ok() {
-                                    tracing::info!(symbol = %target_symbol, "Config reloaded; reconnecting Binance User Data Stream with fresh listenKey");
-                                    let _ = write.send(Message::Close(None)).await;
-                                    backoff_sec = 1;
-                                    break;
+                                    let next_fp = snapshot_binance(&config);
+                                    if next_fp != last_binance_fp {
+                                        last_binance_fp = next_fp;
+                                        tracing::info!(symbol = %target_symbol, "Binance config changed; reconnecting User Data Stream with fresh listenKey");
+                                        let _ = write.send(Message::Close(None)).await;
+                                        backoff_sec = 1;
+                                        break;
+                                    }
                                 }
                             }
                             _ = keepalive_tick.tick() => {
@@ -241,8 +250,22 @@ pub fn normalize_kline_interval(raw: Option<&str>) -> &'static str {
 }
 
 pub fn binance_market_kline_ws_url(symbol: &str, interval: &str) -> String {
+    binance_market_kline_ws_url_for_base("wss://fstream.binance.com", symbol, interval)
+}
+
+pub fn binance_market_kline_ws_url_for_base(
+    ws_base_url: &str,
+    symbol: &str,
+    interval: &str,
+) -> String {
+    let base = ws_base_url.trim().trim_end_matches('/');
+    let path_prefix = if base.contains("binancefuture.com") || base.contains("testnet") {
+        "/ws"
+    } else {
+        "/market/ws"
+    };
     format!(
-        "wss://fstream.binance.com/market/ws/{}@kline_{}",
+        "{base}{path_prefix}/{}@kline_{}",
         symbol.trim().to_ascii_lowercase(),
         interval.trim()
     )
@@ -283,8 +306,22 @@ pub fn spawn_binance_kline_proxy(
     interval_str: String,
     tx: mpsc::Sender<Value>,
 ) {
+    spawn_binance_kline_proxy_for_base(
+        "wss://fstream.binance.com".to_string(),
+        symbol,
+        interval_str,
+        tx,
+    );
+}
+
+pub fn spawn_binance_kline_proxy_for_base(
+    ws_base_url: String,
+    symbol: String,
+    interval_str: String,
+    tx: mpsc::Sender<Value>,
+) {
     tokio::spawn(async move {
-        let ws_url = binance_market_kline_ws_url(&symbol, &interval_str);
+        let ws_url = binance_market_kline_ws_url_for_base(&ws_base_url, &symbol, &interval_str);
         let mut backoff_sec = 2u64;
 
         loop {

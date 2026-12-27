@@ -6,7 +6,7 @@ use okx_sentinel_backend::{
     config_store::{hash_password, mask_secret, BootMode, ConfigStore},
     db::{create_pool, force_fail_closed_pause, normalize_sqlite_path},
     services::{
-        notifier::{AppNotifier, NotifierBackend},
+        notifier::NotifierBackend,
         r2_backup::{restore_if_missing, RestoreOutcome},
     },
     AppState,
@@ -228,7 +228,6 @@ async fn main() {
     let mut restored_on_boot = false;
     let mut restored_etag: Option<String> = None;
     let mut force_safe_pause_on_boot = false;
-    let boot_notifier = AppNotifier::new();
 
     match restore_if_missing(&settings, &db_path).await {
         RestoreOutcome::Restored {
@@ -252,11 +251,6 @@ async fn main() {
                     key = %settings.r2_object_key,
                     "R2 snapshot not found and R2_REQUIRE_RESTORE=true; aborting boot (fail-closed)"
                 );
-                boot_notifier
-                    .send_html_message(
-                        "🚨 <b>【启动中止 - R2 快照缺失】</b>\n已开启 <code>R2_REQUIRE_RESTORE=true</code>，但远端未找到快照文件，系统已拒绝以空库启动。",
-                    )
-                    .await;
                 std::process::exit(1);
             }
             tracing::info!(
@@ -266,16 +260,6 @@ async fn main() {
         }
         RestoreOutcome::Failed(err) => {
             tracing::error!(error = %err, "Failed restoring SQLite snapshot from R2");
-            boot_notifier
-                .send_html_message(&format!(
-                    "🚨 <b>【启动告警 - R2 快照恢复失败】</b>\n原因: <code>{err}</code>\n策略: {}",
-                    if settings.r2_require_restore {
-                        "已拒绝启动 (Fail-Closed)"
-                    } else {
-                        "已自动暂停跟单与马丁策略"
-                    }
-                ))
-                .await;
             if settings.r2_require_restore {
                 std::process::exit(1);
             }
@@ -356,8 +340,11 @@ async fn main() {
             tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but engine uses BOTH one-way mode!");
             state
                 .notifier
-                .send_html_message(
-                    "🚨 <b>【系统启动风险警告】</b>\n检测到币安账户处于<b>双向持仓模式 (Hedge Mode)</b>，而当前跟单引擎采用单向持仓 (BOTH)，可能导致下单被拒，请及时切换为单向持仓！",
+                .send_structured_alert(
+                    "risk",
+                    "critical",
+                    "系统启动风险警告",
+                    "检测到币安账户处于双向持仓模式 (Hedge Mode)，而当前跟单引擎采用单向持仓 (BOTH)，可能导致下单被拒，请及时切换为单向持仓。",
                 )
                 .await;
         }
@@ -383,14 +370,14 @@ async fn main() {
                         if closed > 0 {
                             tracing::info!(closed, "Orphan position safety-net closed stale Binance positions");
                         }
-                        if ticks % 2 == 0 {
+                        if ticks.is_multiple_of(2) {
                             let syms = bg_state.copytrade.get_active_target_symbols().await;
                             let swept = bg_state.pending_service.sweep_orphan_open_orders(&syms).await;
                             if swept > 0 {
                                 tracing::info!(swept, "Swept orphan okx_ open orders on Binance");
                             }
                         }
-                        if ticks % 20 == 0 {
+                        if ticks.is_multiple_of(20) {
                             okx_sentinel_backend::db::prune_historical_tables(&bg_state.pool).await;
                         }
                     }

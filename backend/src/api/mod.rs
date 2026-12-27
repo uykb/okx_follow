@@ -73,14 +73,15 @@ pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> 
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(2500))
-        .build()
-        .ok()?;
-
     let mut resolved: Option<String> = None;
     for endpoint in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
-        if let Ok(resp) = client.get(endpoint).send().await {
+        if let Ok(resp) = state
+            .http_client
+            .get(endpoint)
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(text) = resp.text().await {
                     let trimmed = text.trim();
@@ -113,7 +114,7 @@ async fn health_check(
     let cfg = state.config.snapshot();
     let boot_mode = state.config.boot_mode();
     let r2_status = state.r2_backup.status().await;
-    let release = system::load_effective_app_release(&state.pool, &cfg).await;
+    let release = system::effective_app_release_from_settings(&cfg);
     let server_version = env!("CARGO_PKG_VERSION");
     let public_ip = if q.refresh_ip {
         resolve_server_public_ip(&state, true).await
@@ -157,7 +158,6 @@ fn build_cors_layer(config: Arc<ConfigStore>) -> CorsLayer {
     let allow_headers = [
         header::CONTENT_TYPE,
         header::AUTHORIZATION,
-        header::COOKIE,
         header::ACCEPT,
         header::CACHE_CONTROL,
         HeaderName::from_static("last-event-id"),
@@ -193,7 +193,6 @@ fn build_cors_layer(config: Arc<ConfigStore>) -> CorsLayer {
                     || origin_str.eq_ignore_ascii_case("capacitor://localhost")
             }
         }))
-        .allow_credentials(true)
         .allow_methods(allow_methods)
         .allow_headers(allow_headers)
 }

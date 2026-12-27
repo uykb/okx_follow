@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
@@ -35,6 +36,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class AlertForegroundService extends Service {
     private static final String TAG = "AlertForegroundService";
@@ -45,18 +48,23 @@ public class AlertForegroundService extends Service {
     public static final String EXTRA_ROUTE = "extra_route";
     public static final String EXTRA_ALERT_ID = "extra_alert_id";
 
-    private static final String CHANNEL_SERVICE = "okx_sentinel_service";
+    private static final String CHANNEL_SERVICE_LEGACY = "okx_sentinel_service";
+    private static final String CHANNEL_SERVICE = "okx_sentinel_service_v2";
     private static final String CHANNEL_ALERTS = "okx_sentinel_alerts";
     private static final String CHANNEL_CRITICAL = "okx_sentinel_critical";
     private static final String NOTIFICATION_GROUP_ALERTS = "com.uykb.okxsentinel.ALERTS";
     private static final int SERVICE_NOTIFICATION_ID = 9001;
+    private static final int SUMMARY_NOTIFICATION_ID = 9002;
 
-    private static final long[] RECONNECT_BACKOFF_MS = new long[]{2000L, 5000L, 10000L, 20000L};
+    private static final long INITIAL_BACKOFF_MS = 2000L;
+    private static final long MAX_BACKOFF_MS = 90_000L;
     private static volatile boolean sRunning = false;
     private static volatile int sLastHttpCode = 0;
     private static volatile String sLastError = "";
 
     private final Object networkWaitLock = new Object();
+    private final AtomicLong workerGeneration = new AtomicLong(0L);
+    private volatile int lastStartId = -1;
     private volatile boolean stopRequested = false;
     private volatile boolean networkAvailable = true;
     private volatile HttpURLConnection activeConnection = null;
@@ -113,6 +121,8 @@ public class AlertForegroundService extends Service {
 
         sRunning = true;
         stopRequested = false;
+        lastStartId = startId;
+        AlertWatchdogWorker.schedule(this);
         NativeLogBuffer.log(TAG, "onStartCommand: started (startId=" + startId + ")");
         ensureWorkerStarted();
         return START_STICKY;
@@ -122,7 +132,16 @@ public class AlertForegroundService extends Service {
     public void onTimeout(int startId, int fgsType) {
         Log.w(TAG, "Foreground service timeout reached (startId=" + startId + ", fgsType=" + fgsType + ")");
         NativeLogBuffer.log(TAG, "onTimeout: startId=" + startId + ", fgsType=" + fgsType);
-        sLastError = "Android 后台服务达到系统时长上限，已安全停止";
+        sLastError = "Android 后台服务达到系统时长上限，已切换巡检保活";
+        AlertWatchdogWorker.schedule(this);
+        postAlertNotification(
+                this,
+                9092L,
+                "warning",
+                "后台实时连接已暂停",
+                "已自动切换至定时巡检模式，点击应用可立即恢复实时 SSE 提醒。",
+                "/settings"
+        );
         stopWorkerAndSelf();
     }
 
@@ -192,16 +211,18 @@ public class AlertForegroundService extends Service {
     }
 
     private synchronized void ensureWorkerStarted() {
-        if (workerThread != null && workerThread.isAlive()) {
+        if (workerThread != null && workerThread.isAlive() && !stopRequested) {
             return;
         }
-        workerThread = new Thread(this::runSseLoop, "okx-alert-sse");
+        final long gen = workerGeneration.incrementAndGet();
+        workerThread = new Thread(() -> runSseLoop(gen), "okx-alert-sse-" + gen);
         workerThread.setDaemon(true);
         workerThread.start();
     }
 
-    private void stopWorkerAndSelf() {
+    private synchronized void stopWorkerAndSelf() {
         NativeLogBuffer.log(TAG, "stopWorkerAndSelf");
+        workerGeneration.incrementAndGet();
         stopRequested = true;
         sRunning = false;
         synchronized (networkWaitLock) {
@@ -212,7 +233,11 @@ public class AlertForegroundService extends Service {
             workerThread.interrupt();
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        if (lastStartId >= 0) {
+            stopSelf(lastStartId);
+        } else {
+            stopSelf();
+        }
     }
 
     private void disconnectActive() {
@@ -226,9 +251,9 @@ public class AlertForegroundService extends Service {
         }
     }
 
-    private void runSseLoop() {
+    private void runSseLoop(final long gen) {
         int attempt = 0;
-        while (!stopRequested) {
+        while (!stopRequested && workerGeneration.get() == gen) {
             if (!networkAvailable && !isNetworkConnected()) {
                 NativeLogBuffer.log(TAG, "sse: waiting for network");
                 synchronized (networkWaitLock) {
@@ -288,6 +313,15 @@ public class AlertForegroundService extends Service {
                     NativeLogBuffer.log(TAG, "sse: HTTP 401 Unauthorized, clearing token");
                     sLastError = "HTTP 401 Unauthorized";
                     SecureTokenStore.clearToken(this);
+                    postAlertNotification(
+                            this,
+                            9091L,
+                            "critical",
+                            "登录会话已过期",
+                            "实时提醒已暂停，请点击重新登录以恢复推送。",
+                            "/login"
+                    );
+                    AlertBridgePlugin.notifyAuthExpired();
                     break;
                 }
                 if (code != HttpURLConnection.HTTP_OK) {
@@ -353,18 +387,21 @@ public class AlertForegroundService extends Service {
                 }
             }
 
-            if (stopRequested) {
+            if (stopRequested || workerGeneration.get() != gen) {
                 break;
             }
 
-            long sleepMs = RECONNECT_BACKOFF_MS[Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1)];
+            long expMs = INITIAL_BACKOFF_MS * (1L << Math.min(attempt, 6));
+            long cappedMs = Math.min(expMs, MAX_BACKOFF_MS);
+            long jitterMs = ThreadLocalRandom.current().nextLong(0L, Math.max(250L, cappedMs / 4L));
+            long sleepMs = Math.min(cappedMs + jitterMs, MAX_BACKOFF_MS);
             attempt++;
             synchronized (networkWaitLock) {
-                if (!stopRequested) {
+                if (!stopRequested && workerGeneration.get() == gen) {
                     try {
                         networkWaitLock.wait(sleepMs);
                     } catch (InterruptedException ignored) {
-                        if (stopRequested) {
+                        if (stopRequested || workerGeneration.get() != gen) {
                             break;
                         }
                     }
@@ -372,9 +409,15 @@ public class AlertForegroundService extends Service {
             }
         }
 
-        sRunning = false;
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        if (workerGeneration.get() == gen) {
+            sRunning = false;
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+            if (lastStartId >= 0) {
+                stopSelf(lastStartId);
+            } else {
+                stopSelf();
+            }
+        }
     }
 
     private void handleAlertJson(String jsonText) {
@@ -421,9 +464,20 @@ public class AlertForegroundService extends Service {
         return resolveAlertRoute(obj.optString("route", ""), obj.optString("category", ""));
     }
 
-    private void postAlertNotification(long id, String severity, String title, String body, String route) {
+    static void postAlertNotification(
+            Context ctx,
+            long id,
+            String severity,
+            String title,
+            String body,
+            String route
+    ) {
+        if (ctx == null) {
+            return;
+        }
+        ensureNotificationChannels(ctx);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 return;
             }
@@ -432,21 +486,21 @@ public class AlertForegroundService extends Service {
         boolean isCritical = "critical".equalsIgnoreCase(severity);
         String channelId = isCritical ? CHANNEL_CRITICAL : CHANNEL_ALERTS;
 
-        Intent openIntent = new Intent(this, MainActivity.class);
+        Intent openIntent = new Intent(ctx, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         openIntent.putExtra(EXTRA_ROUTE, route);
         openIntent.putExtra(EXTRA_ALERT_ID, id);
         int requestCode = id > 0L
-                ? (int) (id & 0x7fffffff)
-                : (int) (System.currentTimeMillis() & 0x7fffffff);
+                ? (int) (10000L + (id % 50000L))
+                : (int) (10000L + (Math.abs(System.currentTimeMillis()) % 50000L));
         PendingIntent pendingIntent = PendingIntent.getActivity(
-                this,
+                ctx,
                 requestCode,
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
                 .setSmallIcon(R.drawable.ic_stat_sentinel)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -466,12 +520,27 @@ public class AlertForegroundService extends Service {
 
         int notifyId = id > 0L
                 ? (int) (10000L + (id % 50000L))
-                : (int) (System.currentTimeMillis() & 0x7fffffff);
+                : (int) (10000L + (Math.abs(System.currentTimeMillis()) % 50000L));
         try {
-            NotificationManagerCompat.from(this).notify(notifyId, builder.build());
+            NotificationManagerCompat nm = NotificationManagerCompat.from(ctx);
+            nm.notify(notifyId, builder.build());
+
+            NotificationCompat.Builder summary = new NotificationCompat.Builder(ctx, CHANNEL_ALERTS)
+                    .setSmallIcon(R.drawable.ic_stat_sentinel)
+                    .setContentTitle("OKX Sentinel")
+                    .setContentText("交易与风控提醒")
+                    .setGroup(NOTIFICATION_GROUP_ALERTS)
+                    .setGroupSummary(true)
+                    .setAutoCancel(true)
+                    .setSilent(true);
+            nm.notify(SUMMARY_NOTIFICATION_ID, summary.build());
         } catch (SecurityException ex) {
             Log.w(TAG, "Notification permission denied: " + ex.getMessage());
         }
+    }
+
+    private void postAlertNotification(long id, String severity, String title, String body, String route) {
+        postAlertNotification(this, id, severity, title, body, route);
     }
 
     private Notification buildServiceNotification(String text) {
@@ -492,16 +561,16 @@ public class AlertForegroundService extends Service {
                 .setSilent(true)
                 .setShowWhen(false)
                 .setContentIntent(pendingIntent)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setPriority(NotificationCompat.PRIORITY_MIN)
                 .build();
     }
 
     private void startForegroundCompat(Notification notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                     SERVICE_NOTIFICATION_ID,
                     notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             );
         } else {
             startForeground(SERVICE_NOTIFICATION_ID, notification);
@@ -509,18 +578,28 @@ public class AlertForegroundService extends Service {
     }
 
     private void createNotificationChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        ensureNotificationChannels(this);
+    }
+
+    static void ensureNotificationChannels(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx == null) {
             return;
         }
-        NotificationManager manager = getSystemService(NotificationManager.class);
+        NotificationManager manager = ctx.getSystemService(NotificationManager.class);
         if (manager == null) {
             return;
+        }
+
+        // Remove legacy IMPORTANCE_LOW service channel so the new IMPORTANCE_MIN channel takes effect cleanly.
+        try {
+            manager.deleteNotificationChannel(CHANNEL_SERVICE_LEGACY);
+        } catch (Exception ignored) {
         }
 
         NotificationChannel serviceChannel = new NotificationChannel(
                 CHANNEL_SERVICE,
                 "后台提醒连接状态",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_MIN
         );
         serviceChannel.setDescription("保持与后端实时告警流的连接");
         serviceChannel.setSound(null, null);
@@ -559,6 +638,7 @@ public class AlertForegroundService extends Service {
     @Override
     public void onDestroy() {
         NativeLogBuffer.log(TAG, "onDestroy");
+        workerGeneration.incrementAndGet();
         stopRequested = true;
         sRunning = false;
         unregisterNetworkMonitor();

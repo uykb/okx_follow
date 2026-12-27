@@ -17,8 +17,7 @@ const PERSISTABLE_ROOT_KEYS = new Set([
   "martinState",
   "riskStatus",
   "appAlerts",
-  "metrics",
-  "metricsSummary",
+  "appSnapshot",
   "recentEvents",
   "notifications",
 ]);

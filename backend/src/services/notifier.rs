@@ -310,6 +310,13 @@ impl AlertPreferences {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    Sent,
+    Suppressed,
+    Failed,
+}
+
 pub trait NotifierBackend: Send + Sync {
     fn send_position_event(
         &self,
@@ -317,7 +324,39 @@ pub trait NotifierBackend: Send + Sync {
         trader_name: &str,
         exchange: &str,
     ) -> BoxFuture<'_, bool>;
+    fn send_position_event_outcome(
+        &self,
+        event: &PositionEvent,
+        trader_name: &str,
+        exchange: &str,
+    ) -> BoxFuture<'_, NotifyOutcome> {
+        let fut = self.send_position_event(event, trader_name, exchange);
+        Box::pin(async move {
+            if fut.await {
+                NotifyOutcome::Sent
+            } else {
+                NotifyOutcome::Failed
+            }
+        })
+    }
     fn send_html_message(&self, html_text: &str) -> BoxFuture<'_, bool>;
+    fn send_structured_alert(
+        &self,
+        _category: &str,
+        _severity: &str,
+        title: &str,
+        body: &str,
+    ) -> BoxFuture<'_, NotifyOutcome> {
+        let text = format!("{title}\n{body}");
+        let fut = self.send_html_message(&text);
+        Box::pin(async move {
+            if fut.await {
+                NotifyOutcome::Sent
+            } else {
+                NotifyOutcome::Failed
+            }
+        })
+    }
     fn send_alert_with_cooldown(
         &self,
         _dedup_key: &str,
@@ -767,12 +806,12 @@ impl AppNotifier {
 }
 
 impl NotifierBackend for AppNotifier {
-    fn send_position_event(
+    fn send_position_event_outcome(
         &self,
         event: &PositionEvent,
         trader_name: &str,
         exchange: &str,
-    ) -> BoxFuture<'_, bool> {
+    ) -> BoxFuture<'_, NotifyOutcome> {
         let (app_severity, app_title, app_body) =
             format_position_event_plain(event, trader_name, exchange);
         let dedup_id = event.dedup_id.clone();
@@ -787,12 +826,45 @@ impl NotifierBackend for AppNotifier {
                     severity = %app_severity,
                     "Suppressed position event alert by preferences"
                 );
-                return false;
+                return NotifyOutcome::Suppressed;
             }
             self.insert_and_broadcast_alert("signal", &app_severity, &app_title, &app_body)
                 .await;
             tracing::info!(event_id, trader = %tname, dedup_id = %dedup_id, "Published position alert");
-            true
+            NotifyOutcome::Sent
+        })
+    }
+
+    fn send_position_event(
+        &self,
+        event: &PositionEvent,
+        trader_name: &str,
+        exchange: &str,
+    ) -> BoxFuture<'_, bool> {
+        let fut = self.send_position_event_outcome(event, trader_name, exchange);
+        Box::pin(async move { fut.await == NotifyOutcome::Sent })
+    }
+
+    fn send_structured_alert(
+        &self,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> BoxFuture<'_, NotifyOutcome> {
+        let cat = category.to_string();
+        let sev = severity.to_string();
+        let t = title.to_string();
+        let b = body.to_string();
+        Box::pin(async move {
+            let prefs = self.get_alert_prefs().await;
+            if !prefs.should_deliver(&cat, &sev, current_gmt8_hour()) {
+                tracing::debug!(category = %cat, severity = %sev, "Suppressed system alert by preferences");
+                return NotifyOutcome::Suppressed;
+            }
+            self.insert_and_broadcast_alert(&cat, &sev, &t, &b).await;
+            tracing::info!(category = %cat, severity = %sev, title = %t, "Published structured alert");
+            NotifyOutcome::Sent
         })
     }
 
@@ -800,21 +872,8 @@ impl NotifierBackend for AppNotifier {
         let plain = strip_html_tags(html_text);
         let (severity, category) = infer_severity_and_category(&plain);
         let (title, body) = split_title_and_body(&plain);
-        Box::pin(async move {
-            let prefs = self.get_alert_prefs().await;
-            if !prefs.should_deliver(category, severity, current_gmt8_hour()) {
-                tracing::debug!(
-                    category,
-                    severity,
-                    "Suppressed system alert by preferences"
-                );
-                return false;
-            }
-            self.insert_and_broadcast_alert(category, severity, &title, &body)
-                .await;
-            tracing::info!(category, severity, title = %title, "Published system alert");
-            true
-        })
+        let fut = self.send_structured_alert(category, severity, &title, &body);
+        Box::pin(async move { fut.await == NotifyOutcome::Sent })
     }
 
     fn send_alert_with_cooldown(

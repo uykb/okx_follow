@@ -10,10 +10,22 @@ interface PullToRefreshProps {
   children: React.ReactNode;
 }
 
+function hasScrolledAncestor(target: EventTarget | null): boolean {
+  let node: HTMLElement | null = target instanceof HTMLElement ? target : null;
+  while (node && node !== document.body && node !== document.documentElement) {
+    if (node.scrollHeight > node.clientHeight + 1 && node.scrollTop > 0) {
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 function shouldIgnoreTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
   if (target.closest('[data-no-ptr="true"]')) return true;
   if (target.closest('[role="dialog"]')) return true;
+  if (hasScrolledAncestor(target)) return true;
   return false;
 }
 
@@ -21,12 +33,14 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
   const [pullPx, setPullPx] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
 
+  const startXRef = useRef<number | null>(null);
   const startYRef = useRef<number | null>(null);
   const pullPxRef = useRef(0);
   const thresholdHitRef = useRef(false);
   const refreshingRef = useRef(false);
 
   const resetGesture = () => {
+    startXRef.current = null;
     startYRef.current = null;
     pullPxRef.current = 0;
     thresholdHitRef.current = false;
@@ -39,6 +53,7 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
     if (window.scrollY > 0) return;
     if (shouldIgnoreTarget(e.target)) return;
 
+    startXRef.current = e.touches[0].clientX;
     startYRef.current = e.touches[0].clientY;
     thresholdHitRef.current = false;
   };
@@ -50,7 +65,12 @@ export function PullToRefresh({ onRefresh, children }: PullToRefreshProps) {
       return;
     }
 
+    const deltaX = startXRef.current !== null ? e.touches[0].clientX - startXRef.current : 0;
     const deltaY = e.touches[0].clientY - startYRef.current;
+    if (pullPxRef.current === 0 && Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > 6) {
+      resetGesture();
+      return;
+    }
     if (deltaY <= 0) {
       if (pullPxRef.current !== 0) {
         pullPxRef.current = 0;

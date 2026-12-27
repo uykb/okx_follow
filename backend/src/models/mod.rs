@@ -18,14 +18,6 @@ impl<T: Serialize> ResponseEnvelope<T> {
             data,
         }
     }
-
-    pub fn with_msg(msg: impl Into<String>, data: T) -> Self {
-        Self {
-            code: 0,
-            msg: msg.into(),
-            data,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -227,19 +219,4 @@ pub struct TraderProfileDTO {
     pub nick_name: String,
     pub is_valid: bool,
     pub avatar_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditLog {
-    pub id: i64,
-    pub actor: String,
-    pub role: String,
-    pub ip_addr: Option<String>,
-    pub action: String,
-    pub target_type: String,
-    pub target_id: Option<String>,
-    pub before_json: Option<String>,
-    pub after_json: Option<String>,
-    pub result: String,
-    pub created_at: DateTime<Utc>,
 }

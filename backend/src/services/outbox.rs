@@ -400,35 +400,65 @@ impl OutboxWorker {
                 .await;
             }
 
-            let _ = sqlx::query(
-                r#"
-                INSERT INTO copy_trade_orders (
-                    user_id, trader_id, sub_pos_id, action, binance_symbol,
-                    binance_order_id, client_order_id, side, quantity, executed_qty,
-                    price, notional_usd, status, raw_response,
-                    created_at, updated_at, is_deleted
-                ) VALUES (
-                    'default', ?1, ?2, 'RETRY_CLOSE', ?3,
-                    ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, 'FILLED', ?11,
-                    ?12, ?12, 0
+            let valid_trader_id: Option<i64> = if trader_id > 0 {
+                let exists: Option<(i64,)> =
+                    sqlx::query_as("SELECT id FROM monitored_traders WHERE id = ?1 LIMIT 1")
+                        .bind(trader_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .ok()
+                        .flatten();
+                exists.map(|(id,)| id)
+            } else {
+                None
+            };
+            let valid_trader_id = match valid_trader_id {
+                Some(id) => Some(id),
+                None => sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM monitored_traders WHERE is_deleted = 0 ORDER BY id ASC LIMIT 1",
                 )
-                "#,
-            )
-            .bind(trader_id.max(1))
-            .bind(sub_pos_id)
-            .bind(&symbol)
-            .bind(oid)
-            .bind(&cid)
-            .bind(close_side)
-            .bind(close_qty.to_string())
-            .bind(exec_qty.to_string())
-            .bind(avg_px.map(|p| p.to_string()))
-            .bind(avg_px.map(|p| (p * exec_qty).to_string()))
-            .bind(res.data.to_string())
-            .bind(&now_str)
-            .execute(&self.pool)
-            .await;
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten(),
+            };
+
+            if let Some(tid) = valid_trader_id {
+                if let Err(err) = sqlx::query(
+                    r#"
+                    INSERT INTO copy_trade_orders (
+                        user_id, trader_id, sub_pos_id, action, binance_symbol,
+                        binance_order_id, client_order_id, side, quantity, executed_qty,
+                        price, notional_usd, status, raw_response,
+                        created_at, updated_at, is_deleted
+                    ) VALUES (
+                        'default', ?1, ?2, 'RETRY_CLOSE', ?3,
+                        ?4, ?5, ?6, ?7, ?8,
+                        ?9, ?10, 'FILLED', ?11,
+                        ?12, ?12, 0
+                    )
+                    "#,
+                )
+                .bind(tid)
+                .bind(sub_pos_id)
+                .bind(&symbol)
+                .bind(oid)
+                .bind(&cid)
+                .bind(close_side)
+                .bind(close_qty.to_string())
+                .bind(exec_qty.to_string())
+                .bind(avg_px.map(|p| p.to_string()))
+                .bind(avg_px.map(|p| (p * exec_qty).to_string()))
+                .bind(res.data.to_string())
+                .bind(&now_str)
+                .execute(&self.pool)
+                .await
+                {
+                    tracing::warn!(symbol = %symbol, trader_id = tid, error = %err, "RETRY_CLOSE order log insert failed");
+                }
+            } else {
+                tracing::warn!(symbol = %symbol, "RETRY_CLOSE skipped copy_trade_orders log: no monitored_traders row exists");
+            }
 
             let msg = format!(
                 "✅ <b>【币安自动跟单 - 补偿重试平仓成功】</b>\n\

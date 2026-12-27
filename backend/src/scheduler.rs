@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 use crate::services::sync::SyncService;
 
 struct TraderTaskHandle {
-    _interval_seconds: i64,
     cancel: CancellationToken,
 }
 
@@ -55,7 +54,6 @@ impl Scheduler {
         self.jobs.lock().await.insert(
             trader_id,
             TraderTaskHandle {
-                _interval_seconds: clamped_sec,
                 cancel,
             },
         );
@@ -70,11 +68,6 @@ impl Scheduler {
 
     pub async fn modify_trader_job(&self, trader_id: i64, interval_seconds: i64) {
         self.add_trader_job(trader_id, interval_seconds).await;
-    }
-
-    pub async fn get_active_job_ids(&self) -> Vec<String> {
-        let guard = self.jobs.lock().await;
-        guard.keys().map(|id| format!("poll_trader_{id}")).collect()
     }
 
     pub async fn sync_all_active_traders(&self, pool: &SqlitePool) -> usize {

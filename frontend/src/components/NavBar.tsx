@@ -18,7 +18,7 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export function NavBar() {
   const location = useLocation();
@@ -26,6 +26,28 @@ export function NavBar() {
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const baseHeight = window.innerHeight;
+    const check = () => {
+      const el = document.activeElement;
+      const isInputFocused =
+        el instanceof HTMLElement &&
+        (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
+      setKeyboardOpen(isInputFocused && baseHeight - vv.height > 150);
+    };
+    vv.addEventListener("resize", check);
+    window.addEventListener("focusin", check);
+    window.addEventListener("focusout", check);
+    return () => {
+      vv.removeEventListener("resize", check);
+      window.removeEventListener("focusin", check);
+      window.removeEventListener("focusout", check);
+    };
+  }, []);
 
   const isLogin = location.pathname === "/login";
   const appActive = useAppActive();
@@ -33,8 +55,9 @@ export function NavBar() {
   const { isSuccess } = useQuery({
     queryKey: ["health"],
     queryFn: api.checkHealth,
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: appActive && !isLogin ? 5000 : false,
     retry: false,
+    enabled: !isLogin,
   });
 
   const { data: copytradeStatus } = useQuery({
@@ -54,8 +77,8 @@ export function NavBar() {
   });
 
   const { data: alertsData } = useQuery({
-    queryKey: ["appAlerts"],
-    queryFn: () => api.getAppAlerts({ since_id: 0, limit: 50 }),
+    queryKey: ["appAlerts", "badge"],
+    queryFn: () => api.getAppAlerts({ since_id: 0, limit: 1 }),
     refetchInterval: appActive && !isLogin ? 10000 : false,
     staleTime: 5000,
     retry: false,
@@ -239,7 +262,7 @@ export function NavBar() {
             <div
               className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono font-bold ${
                 isSuccess
-                  ? "motion-shimmer-pill text-[#008a52] dark:text-[#00c076]"
+                  ? "bg-[#eafaf3] border-[#b7ecd6] text-[#008a52] dark:bg-[#00c076]/15 dark:border-[#00c076]/30 dark:text-[#00c076]"
                   : "bg-[#fef1f2] border-[#fed4d8] text-[#f6465d] dark:bg-[#f6465d]/15 dark:border-[#f6465d]/30 dark:text-[#f6465d]"
               }`}
               title={isSuccess ? "实盘运行中 · ENGINE ONLINE" : "ENGINE OFFLINE"}
@@ -311,6 +334,7 @@ export function NavBar() {
         </div>
       </header>
 
+      {!keyboardOpen && (
       <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 pointer-events-none px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
         <nav
           ref={mobileSpring.containerRef}
@@ -363,6 +387,7 @@ export function NavBar() {
           })}
         </nav>
       </div>
+      )}
     </>
   );
 }

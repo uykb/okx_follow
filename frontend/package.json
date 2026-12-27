@@ -1,6 +1,6 @@
 {
   "name": "okx-sentinel-frontend",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -13,9 +13,7 @@
     "@capacitor/core": "^7.6.11",
     "@capacitor/haptics": "^7.0.5",
     "@capacitor/preferences": "^7.0.4",
-    "@capacitor/status-bar": "^7.0.6",
     "@tanstack/react-query": "^5.60.0",
-    "clsx": "^2.1.1",
     "klinecharts": "^9.8.12",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",

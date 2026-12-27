@@ -86,7 +86,7 @@ export function AlertsPage() {
   const [clearSheetOpen, setClearSheetOpen] = useState(false);
 
   const { data, isLoading, isFetching, refetch } = useQuery({
-    queryKey: ["appAlerts"],
+    queryKey: ["appAlerts", "list"],
     queryFn: () => api.getAppAlerts({ since_id: 0, limit: 100 }),
     refetchInterval: appActive ? 5000 : false,
   });

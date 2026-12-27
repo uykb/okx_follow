@@ -75,6 +75,7 @@ struct FakeBinance {
     margin_calls: Mutex<Vec<(String, String)>>,
     leverage_calls: Mutex<Vec<(String, i64)>>,
     orders: Mutex<Vec<(String, String, Decimal, bool)>>,
+    #[allow(clippy::type_complexity)]
     limit_orders: Mutex<Vec<(String, String, Decimal, Decimal, String)>>,
     order_states: Mutex<HashMap<String, Value>>,
     cancelled_orders: Mutex<Vec<String>>,
@@ -585,7 +586,7 @@ fn test_settings(db_path: &str) -> Settings {
     s.binance_copy_trade_enabled = true;
     s.binance_target_trader_codes = vec!["TRADER_TEST_1".to_string()];
     s.binance_notional_multiplier = 10.0;
-    s.binance_max_slippage_pct = 0.05;
+    s.binance_max_open_age_sec = 60;
     s.binance_max_open_age_sec = 60;
     s.binance_max_add_multiplier = 5.0;
     s.binance_avg_px_drift_warn_pct = 0.01;
@@ -993,7 +994,7 @@ async fn test_axum_router_auth_and_endpoints() {
         .unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Login sets session cookie
+    // 3. Login returns Bearer token
     let login_resp = app
         .clone()
         .oneshot(
@@ -1007,16 +1008,9 @@ async fn test_axum_router_auth_and_endpoints() {
         .await
         .unwrap();
     assert_eq!(login_resp.status(), StatusCode::OK);
-    let set_cookie = login_resp
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let login_body: Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let token = login_body["data"]["token"].as_str().unwrap().to_string();
 
     // 4. Authenticated /api/v1/traders & /api/v1/copytrade/status
     let traders_resp = app
@@ -1024,7 +1018,7 @@ async fn test_axum_router_auth_and_endpoints() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/traders")
-                .header(header::COOKIE, &set_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1041,7 +1035,7 @@ async fn test_axum_router_auth_and_endpoints() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/copytrade/status")
-                .header(header::COOKIE, &set_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1057,7 +1051,7 @@ async fn test_axum_router_auth_and_endpoints() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/copytrade/pending-orders")
-                .header(header::COOKIE, &set_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1100,8 +1094,8 @@ fn test_format_price_and_favorable_check() {
 async fn test_copytrade_favorable_unfavorable_split_and_pending_lifecycle() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.binance_max_slippage_pct = 0.005; // 0.5%: verify spread does NOT block copy-trade
+    let settings = test_settings(&db_path);
+    // spread does NOT block copy-trade
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
@@ -2018,68 +2012,14 @@ async fn test_orphan_position_reconciler_two_strikes_and_guards() {
 async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.viewer_password = "viewer_readonly_pass".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
-    // 1. Viewer login -> GET succeeds, POST/DELETE returns 403 and records ACCESS_DENIED audit log
-    let viewer_login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-forwarded-for", "10.0.0.1")
-                .body(Body::from(r#"{"password":"viewer_readonly_pass"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_login.status(), StatusCode::OK);
-    let viewer_cookie = viewer_login
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
-    let viewer_get = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/traders")
-                .header(header::COOKIE, &viewer_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_get.status(), StatusCode::OK);
-
-    let viewer_del = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/v1/traders/1")
-                .header(header::COOKIE, &viewer_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_del.status(), StatusCode::FORBIDDEN);
-
-    // 2. Brute-force lockout after 5 failed attempts from same IP
+    // 1. Brute-force lockout after 5 failed attempts from same IP
     for _ in 0..5 {
         let fail_resp = app
             .clone()
@@ -2113,7 +2053,7 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
         .unwrap();
     assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // 3. Admin login, logout invalidates session, audit_logs readable
+    // 2. Admin login uses Bearer token (no Set-Cookie), logout invalidates session
     let admin_login = app
         .clone()
         .oneshot(
@@ -2128,32 +2068,16 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
         .await
         .unwrap();
     assert_eq!(admin_login.status(), StatusCode::OK);
-    let admin_cookie = admin_login
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    assert!(admin_login.headers().get(header::SET_COOKIE).is_none());
+    let admin_body: Value =
+        serde_json::from_slice(&admin_login.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let admin_token = admin_body["data"]["token"].as_str().unwrap().to_string();
 
-    let audit_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/audit-logs")
-                .header(header::COOKIE, &admin_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let (audit_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_logs")
+        .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(audit_resp.status(), StatusCode::OK);
-    let audit_bytes = audit_resp.into_body().collect().await.unwrap().to_bytes();
-    let audit_json: Value = serde_json::from_slice(&audit_bytes).unwrap();
-    assert!(audit_json["data"]["total"].as_i64().unwrap() >= 6);
+    assert!(audit_cnt >= 6);
 
     let logout_resp = app
         .clone()
@@ -2161,7 +2085,7 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
             Request::builder()
                 .method("POST")
                 .uri("/api/auth/logout")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2173,7 +2097,7 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/traders")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2183,29 +2107,17 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
 }
 
 #[tokio::test]
-async fn test_signal_tape_schema_and_prune() {
+async fn test_signal_tape_table_dropped_on_init() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
     let pool = create_pool(&db_path).await.unwrap();
-
-    sqlx::query(
-        r#"
-        INSERT INTO signal_tape (
-            trader_id, trader_code, event_type, inst_id, pos_side,
-            trigger_price, okx_price, signal_json
-        ) VALUES (1, 'TRADER_TEST_1', 'OPEN', 'BTC-USDT-SWAP', 'short', '60000', '59980', '{}')
-        "#,
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'signal_tape'",
     )
-    .execute(&pool)
+    .fetch_optional(&pool)
     .await
     .unwrap();
-
-    okx_sentinel_backend::db::prune_historical_tables(&pool).await;
-    let (cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM signal_tape")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(cnt, 1);
+    assert!(row.is_none(), "signal_tape should be dropped on init_schema");
 }
 
 #[test]
@@ -2444,36 +2356,14 @@ async fn test_orphan_pending_order_sweep_only_cancels_okx_prefix() {
 async fn test_emergency_control_endpoints_rbac_and_audit() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.viewer_password = "viewer_readonly_pass".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
-    let admin_login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test_password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let admin_cookie = admin_login
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let admin_tok = login_bearer(&app, "test_password").await;
 
     // Pause copytrade
     let pause_resp = app
@@ -2482,7 +2372,7 @@ async fn test_emergency_control_endpoints_rbac_and_audit() {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/copytrade/risk/pause")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2496,7 +2386,7 @@ async fn test_emergency_control_endpoints_rbac_and_audit() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/copytrade/risk")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2678,34 +2568,12 @@ async fn test_metrics_registry_percentiles_and_summary_api() {
     assert_eq!(snap.okx_poll_errors, 2);
 
     let app = build_router(state);
-    let login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"admin-pass-metrics"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let cookie = login
-        .headers()
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-
+    let token = login_bearer(&app, "admin-pass-metrics").await;
     let resp = app
         .oneshot(
             Request::builder()
-                .uri("/api/v1/metrics/summary")
-                .header(header::COOKIE, &cookie)
+                .uri("/api/v1/app/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2714,9 +2582,7 @@ async fn test_metrics_registry_percentiles_and_summary_api() {
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let val: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(val["data"]["signal_latency_p50_ms"], 300);
-    assert_eq!(val["data"]["signal_latency_p95_ms"], 1000);
-    assert_eq!(val["data"]["order_success_rate_pct"], 75.0);
+    assert_eq!(val["code"], 0);
 }
 
 #[tokio::test]
@@ -2739,56 +2605,11 @@ async fn test_copy_rules_api_rbac_and_audit_log() {
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
     settings.admin_password = "admin-rules-pass".to_string();
-    settings.viewer_password = "viewer-rules-pass".to_string();
     let pool = create_pool(&settings.database_url).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
-    let login_and_cookie = |pwd: &str| {
-        let app_c = app.clone();
-        let body = json!({ "password": pwd }).to_string();
-        async move {
-            let resp = app_c
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/auth/login")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            resp.headers()
-                .get(header::SET_COOKIE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap()
-                .to_string()
-        }
-    };
-
-    let viewer_cookie = login_and_cookie("viewer-rules-pass").await;
-    let admin_cookie = login_and_cookie("admin-rules-pass").await;
-
-    // Viewer blocked (403)
-    let viewer_put = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/rules")
-                .header(header::COOKIE, &viewer_cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"direction_filter":"LONG_ONLY"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_put.status(), StatusCode::FORBIDDEN);
+    let admin_tok = login_bearer(&app, "admin-rules-pass").await;
 
     // Admin updates rules -> 200 OK + normalized symbols
     let admin_put = app
@@ -2797,7 +2618,7 @@ async fn test_copy_rules_api_rbac_and_audit_log() {
             Request::builder()
                 .method("PUT")
                 .uri("/api/v1/copytrade/rules")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"direction_filter":"LONG_ONLY","symbol_whitelist":["ethusdt","BTCUSDT"],"symbol_blacklist":["dogeusdt"]}"#,
@@ -2812,7 +2633,7 @@ async fn test_copy_rules_api_rbac_and_audit_log() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/copytrade/rules")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3054,48 +2875,18 @@ async fn test_martin_api_endpoints_rbac_and_audit() {
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
     settings.admin_password = "martin-admin-pass".to_string();
-    settings.viewer_password = "martin-viewer-pass".to_string();
     let pool = create_pool(&settings.database_url).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
-    let login = |pwd: &str| {
-        let app_c = app.clone();
-        let body = json!({ "password": pwd }).to_string();
-        async move {
-            let resp = app_c
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/auth/login")
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            resp.headers()
-                .get(header::SET_COOKIE)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap()
-                .to_string()
-        }
-    };
+    let admin_tok = login_bearer(&app, "martin-admin-pass").await;
 
-    let viewer_cookie = login("martin-viewer-pass").await;
-    let admin_cookie = login("martin-admin-pass").await;
-
-    // Viewer can read /api/v1/martin/state but cannot POST /pause (403)
     let state_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/martin/state")
-                .header(header::COOKIE, &viewer_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3106,28 +2897,13 @@ async fn test_martin_api_endpoints_rbac_and_audit() {
     let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
     assert_eq!(state_json["data"]["symbol"], "HYPEUSDT");
 
-    let viewer_pause = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/martin/pause")
-                .header(header::COOKIE, &viewer_cookie)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(viewer_pause.status(), StatusCode::FORBIDDEN);
-
-    // Admin pause & resume succeed and write audit_logs
     let admin_pause = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/martin/pause")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3140,7 +2916,7 @@ async fn test_martin_api_endpoints_rbac_and_audit() {
             Request::builder()
                 .method("POST")
                 .uri("/api/v1/martin/resume")
-                .header(header::COOKIE, &admin_cookie)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3402,6 +3178,7 @@ async fn test_r2_backup_roundtrip_fingerprint_and_fail_closed() {
 
     #[derive(Clone, Default)]
     struct MockS3State {
+        #[allow(clippy::type_complexity)]
         objects: Arc<RwLock<HashMap<String, (Vec<u8>, Option<String>)>>>,
         put_count: Arc<AtomicUsize>,
     }
@@ -4179,7 +3956,6 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
     settings.admin_password = "test-admin-password".to_string();
-    settings.viewer_password = "test-viewer-password".to_string();
     let pool = create_pool(&db_path).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
@@ -4260,62 +4036,7 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
         .unwrap()
         .to_string();
 
-    // Login #4 as viewer
-    let rv = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-viewer-password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let tok_viewer = serde_json::from_slice::<Value>(
-        &rv.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap()["data"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // Viewer can only see viewer sessions, and cannot revoke or logout-all
-    let vs_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok_viewer}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(vs_resp.status(), StatusCode::OK);
-    let vs_json: Value =
-        serde_json::from_slice(&vs_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let vs_items = vs_json["data"]["items"].as_array().unwrap();
-    assert_eq!(vs_items.len(), 1);
-    assert_eq!(vs_items[0]["username"], "viewer");
-    assert_eq!(vs_items[0]["is_current"], true);
-
-    let v_logout_all = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/auth/logout-all")
-                .header(header::AUTHORIZATION, format!("Bearer {tok_viewer}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(v_logout_all.status(), StatusCode::FORBIDDEN);
-
-    // Admin lists all 4 sessions and verifies metadata + is_current
+    // Admin lists all 3 sessions and verifies metadata + is_current
     let ls_resp = app
         .clone()
         .oneshot(
@@ -4331,7 +4052,7 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
     let ls_json: Value =
         serde_json::from_slice(&ls_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let items = ls_json["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 3);
 
     let s1 = items.iter().find(|i| i["device_id"] == "dev-mac-1").unwrap();
     assert_eq!(s1["device_name"], "MacBook Pro");
@@ -4380,7 +4101,7 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
         .unwrap();
     assert_eq!(tok2_check.status(), StatusCode::UNAUTHORIZED);
 
-    // Logout-all keeping current (tok1) revokes tok3 and viewer (2 sessions)
+    // Logout-all keeping current (tok1) revokes tok3 (1 session)
     let la_resp = app
         .clone()
         .oneshot(
@@ -4397,7 +4118,7 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
     assert_eq!(la_resp.status(), StatusCode::OK);
     let la_json: Value =
         serde_json::from_slice(&la_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(la_json["data"]["revoked_count"], 2);
+    assert_eq!(la_json["data"]["revoked_count"], 1);
 
     // tok3 invalid, tok1 still valid
     let tok3_check = app
@@ -4499,7 +4220,6 @@ async fn test_p1_health_snapshot_and_diagnostics() {
     let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
     let mut settings = test_settings(&db_url);
-    settings.viewer_password = "viewer-secret".to_string();
     settings.min_app_version = "0.2.0".to_string();
     settings.latest_app_version = "0.3.0".to_string();
     settings.app_release_url = "https://github.com/uykb/okx_follow/releases/latest".to_string();
@@ -4513,9 +4233,8 @@ async fn test_p1_health_snapshot_and_diagnostics() {
         .await;
 
     let admin_tok = login_bearer(&app, "test_password").await;
-    let viewer_tok = login_bearer(&app, "viewer-secret").await;
 
-    // 1. /health includes version metadata top-level and inside data
+    // 1. /health floors latest_app_version at CARGO_PKG_VERSION
     let health_resp = app
         .clone()
         .oneshot(
@@ -4532,13 +4251,13 @@ async fn test_p1_health_snapshot_and_diagnostics() {
     )
     .unwrap();
     assert_eq!(health["min_app_version"], "0.2.0");
-    assert_eq!(health["latest_app_version"], "0.3.0");
+    assert_eq!(health["latest_app_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         health["release_url"],
         "https://github.com/uykb/okx_follow/releases/latest"
     );
     assert_eq!(health["data"]["min_app_version"], "0.2.0");
-    assert_eq!(health["data"]["latest_app_version"], "0.3.0");
+    assert_eq!(health["data"]["latest_app_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         health["data"]["release_url"],
         "https://github.com/uykb/okx_follow/releases/latest"
@@ -4550,7 +4269,7 @@ async fn test_p1_health_snapshot_and_diagnostics() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/app/snapshot")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4589,7 +4308,7 @@ async fn test_p1_health_snapshot_and_diagnostics() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/system/diagnostics")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4601,27 +4320,13 @@ async fn test_p1_health_snapshot_and_diagnostics() {
     let dd = &diag["data"];
     assert_eq!(dd["server_version"], env!("CARGO_PKG_VERSION"));
     assert!(dd["uptime_sec"].is_number());
-    assert_eq!(dd["app_release"]["latest_app_version"], "0.3.0");
+    assert_eq!(dd["app_release"]["latest_app_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(dd["db_counts"]["app_notifications"], 1);
-    assert_eq!(dd["db_counts"]["active_sessions"], 2);
+    assert_eq!(dd["db_counts"]["active_sessions"], 1);
     assert_eq!(dd["db_counts"]["outbox_pending"], 0);
     assert_eq!(dd["db_counts"]["outbox_dead"], 0);
 
-    // 4. POST /api/v1/system/backup (RBAC + audit log)
-    let backup_viewer = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/system/backup")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(backup_viewer.status(), StatusCode::FORBIDDEN);
-
+    // 4. POST /api/v1/system/backup (audit log)
     let backup_admin = app
         .clone()
         .oneshot(
@@ -4655,7 +4360,7 @@ async fn test_p1_health_snapshot_and_diagnostics() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/alerts/stream")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .header(header::ACCEPT_ENCODING, "gzip")
                 .body(Body::empty())
                 .unwrap(),
@@ -4673,122 +4378,22 @@ async fn test_p1_health_snapshot_and_diagnostics() {
 }
 
 #[tokio::test]
-async fn test_p1_risk_limits_put_validation_and_rbac() {
+async fn test_p1_risk_status_get_and_legacy_put_removed() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
-    let mut settings = test_settings(&db_url);
-    settings.viewer_password = "viewer-secret".to_string();
+    let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
     let admin_tok = login_bearer(&app, "test_password").await;
-    let viewer_tok = login_bearer(&app, "viewer-secret").await;
-
-    // Viewer rejected
-    let v_put = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"max_single_order_usd": 100}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(v_put.status(), StatusCode::FORBIDDEN);
-
-    // Negative value rejected with 400
-    let neg_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"max_single_order_usd": -10}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(neg_resp.status(), StatusCode::BAD_REQUEST);
-
-    let neg_fail_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"max_consecutive_failures": -1}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(neg_fail_resp.status(), StatusCode::BAD_REQUEST);
-
-    // Valid update persists and returns full risk config
-    let put_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "max_consecutive_failures": 8,
-                        "max_single_order_usd": 250.5,
-                        "max_symbol_notional_usd": 1000,
-                        "max_total_notional_usd": 5000,
-                        "max_daily_loss_usd": 300,
-                        "max_hard_slippage_pct": 0.025,
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(put_resp.status(), StatusCode::OK);
-    let put_json: Value =
-        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let pd = &put_json["data"];
-    assert_eq!(pd["max_consecutive_failures"], 8);
-    assert_eq!(pd["max_single_order_usd"], "250.5");
-    assert_eq!(pd["max_symbol_notional_usd"], "1000");
-    assert_eq!(pd["max_total_notional_usd"], "5000");
-    assert_eq!(pd["max_daily_loss_usd"], "300");
-    assert_eq!(pd["max_hard_slippage_pct"], "0.025");
-
-    // Partial update preserves unspecified fields
-    let partial = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"max_daily_loss_usd": "450.25"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(partial.status(), StatusCode::OK);
 
     let get_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/copytrade/risk")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4798,18 +4403,24 @@ async fn test_p1_risk_limits_put_validation_and_rbac() {
     let g_json: Value =
         serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let gd = &g_json["data"];
-    assert_eq!(gd["max_consecutive_failures"], 8);
-    assert_eq!(gd["max_single_order_usd"], "250.5");
-    assert_eq!(gd["max_daily_loss_usd"], "450.25");
+    assert_eq!(gd["manual_paused"], false);
     assert_eq!(gd["total_exposure_usd"], "0");
     assert_eq!(gd["today_realized_loss_usd"], "0");
+    assert!(gd.get("max_single_order_usd").is_none());
 
-    let (audit_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'RISK_LIMITS_UPDATE'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(audit_cnt, 2);
+    let put_resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/risk")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"max_single_order_usd": 100}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test]
@@ -4833,13 +4444,11 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
-    let mut settings = test_settings(&db_url);
-    settings.viewer_password = "viewer-secret".to_string();
+    let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings.clone());
     let app = build_router(state.clone());
 
     let admin_tok = login_bearer(&app, "test_password").await;
-    let viewer_tok = login_bearer(&app, "viewer-secret").await;
 
     // GET defaults
     let get_resp = app
@@ -4847,7 +4456,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .oneshot(
             Request::builder()
                 .uri("/api/v1/settings")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -4858,22 +4467,6 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(def_json["data"]["alerts"]["min_severity"], "info");
     assert_eq!(def_json["data"]["polling"]["default_poll_interval"], 3);
-
-    // Viewer RBAC
-    let v_put = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/api/v1/settings")
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"polling":{"default_poll_interval":5,"r2_sync_interval_sec":30}}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(v_put.status(), StatusCode::FORBIDDEN);
 
     // Validation errors
     for bad_body in [
@@ -5017,8 +4610,7 @@ async fn test_p1_outbox_dead_retry_and_dismiss() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
-    let mut settings = test_settings(&db_url);
-    settings.viewer_password = "viewer-secret".to_string();
+    let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state);
 
@@ -5058,36 +4650,6 @@ async fn test_p1_outbox_dead_retry_and_dismiss() {
     .unwrap();
 
     let admin_tok = login_bearer(&app, "test_password").await;
-    let viewer_tok = login_bearer(&app, "viewer-secret").await;
-
-    // Viewer RBAC forbidden
-    let v_retry = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/v1/copytrade/jobs/{dead1_id}/retry"))
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(v_retry.status(), StatusCode::FORBIDDEN);
-
-    let v_del = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/copytrade/jobs/{dead2_id}"))
-                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(v_del.status(), StatusCode::FORBIDDEN);
 
     // Retrying non-DEAD job returns 404
     let miss = app
@@ -5179,7 +4741,6 @@ async fn test_p2_cursor_pagination_and_kline_etag() {
     let db_path = tmp.path().to_str().unwrap().to_string();
     let mut settings = test_settings(&db_path);
     settings.admin_password = "p2-admin-pass".to_string();
-    settings.viewer_password = "p2-viewer-pass".to_string();
     let pool = create_pool(&settings.database_url).await.unwrap();
 
     let fake_binance = Arc::new(FakeBinance::new());
@@ -5450,111 +5011,19 @@ async fn test_p2_cursor_pagination_and_kline_etag() {
         .collect();
     assert_eq!(n_page_ids, vec![notif_ids[2], notif_ids[1]]);
 
-    // 3. /api/v1/audit-logs cursor pagination (before_id + action/actor + page compatibility)
-    let mut audit_ids = Vec::new();
-    for i in 1..=5 {
-        let action = if i % 2 == 0 {
-            "P2_ACTION_EVEN"
-        } else {
-            "P2_ACTION_ODD"
-        };
-        let res = sqlx::query(
-            r#"
-            INSERT INTO audit_logs (
-                actor, role, ip_addr, action, target_type, target_id, result, created_at
-            ) VALUES ('p2_bot', 'admin', '127.0.0.1', ?1, 'test', ?2, 'SUCCESS', '2026-01-01T00:00:00Z')
-            "#,
-        )
-        .bind(action)
-        .bind(i.to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-        audit_ids.push(res.last_insert_rowid());
-    }
-
-    let a_before_resp = app
+    // 3. /api/v1/audit-logs removed -> 404
+    let a_removed = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!(
-                    "/api/v1/audit-logs?actor=p2_bot&before_id={}&page=4&page_size=2",
-                    audit_ids[3]
-                ))
+                .uri("/api/v1/audit-logs")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(a_before_resp.status(), StatusCode::OK);
-    let a_before: Value = serde_json::from_slice(
-        &a_before_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
-    assert_eq!(a_before["data"]["total"].as_i64().unwrap(), 5);
-    let a_before_ids: Vec<i64> = a_before["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(a_before_ids, vec![audit_ids[2], audit_ids[1]]);
-
-    let a_filtered_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/audit-logs?action=P2_ACTION_ODD&actor=p2_bot&before_id={}&page_size=2",
-                    audit_ids[4]
-                ))
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let a_filtered: Value = serde_json::from_slice(
-        &a_filtered_resp
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-    )
-    .unwrap();
-    assert_eq!(a_filtered["data"]["total"].as_i64().unwrap(), 3);
-    let a_filtered_ids: Vec<i64> = a_filtered["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(a_filtered_ids, vec![audit_ids[2], audit_ids[0]]);
-
-    let a_page_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/audit-logs?actor=p2_bot&page=2&page_size=2")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let a_page: Value = serde_json::from_slice(
-        &a_page_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
-    let a_page_ids: Vec<i64> = a_page["data"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["id"].as_i64().unwrap())
-        .collect();
-    assert_eq!(a_page_ids, vec![audit_ids[2], audit_ids[1]]);
+    assert_eq!(a_removed.status(), StatusCode::NOT_FOUND);
 
     // 4. /api/v1/martin/klines ETag + 304 Not Modified (offline mock BinanceApi)
     let k1_resp = app
@@ -5785,9 +5254,7 @@ async fn test_pbkdf2_hash_verify_and_sql_plain_reset() {
     // Simulate a user opening app.db in DB Browser and setting admin_password_plain
     let creds = AuthCredentialsConfig {
         admin_password_hash: h,
-        viewer_password_hash: String::new(),
         admin_password_plain: Some("SqlResetPass!99".to_string()),
-        viewer_password_plain: None,
     };
     upsert_pretty_config(&pool, KEY_AUTH_CREDENTIALS, &creds, true, "sqlite_gui")
         .await
@@ -6006,6 +5473,7 @@ async fn test_r2_runtime_config_fingerprint_and_if_match_412_conflict_guard() {
 
     #[derive(Clone, Default)]
     struct EtagS3 {
+        #[allow(clippy::type_complexity)]
         objects: Arc<RwLock<HashMap<String, (Vec<u8>, String, Option<String>)>>>,
         seq: Arc<AtomicUsize>,
     }
@@ -6499,5 +5967,75 @@ async fn test_flexible_bool_query_params_accept_1_and_true() {
         .unwrap();
     assert_eq!(upd_resp.status(), StatusCode::OK);
 
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_legacy_v03_runtime_configs_deserialize_compat() {
+    use okx_sentinel_backend::config_store::{
+        hash_password, ConfigStore, KEY_AUTH_CREDENTIALS, KEY_COPYTRADE_STRATEGY,
+        KEY_SECURITY_HTTP,
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("legacy_v03.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let now = Utc::now().to_rfc3339();
+    let admin_hash = hash_password("LegacyAdmin!2026").unwrap();
+
+    let legacy_rows = [
+        (
+            KEY_AUTH_CREDENTIALS,
+            json!({
+                "admin_password_hash": admin_hash,
+                "viewer_password_hash": "legacy_ignored_hash",
+                "viewer_password_plain": null
+            })
+            .to_string(),
+        ),
+        (
+            KEY_COPYTRADE_STRATEGY,
+            json!({
+                "enabled": true,
+                "target_trader_codes": ["1D3C97AE1445E81F"],
+                "notional_multiplier": 10.0,
+                "margin_type": "CROSSED",
+                "max_slippage_pct": 0.015
+            })
+            .to_string(),
+        ),
+        (
+            KEY_SECURITY_HTTP,
+            json!({
+                "allowed_origins": ["https://localhost"],
+                "cookie_secure": true,
+                "session_ttl_days": 7
+            })
+            .to_string(),
+        ),
+    ];
+
+    for (k, v) in legacy_rows {
+        sqlx::query(
+            "INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at) VALUES (?1, ?2, 0, 1, 'legacy', ?3)",
+        )
+        .bind(k)
+        .bind(v)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut s = test_settings("sqlite::memory:");
+    s.app_env = "production".to_string();
+    let store = ConfigStore::from_settings(s);
+    store.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(
+        store.verify_login_password("LegacyAdmin!2026"),
+        Some(("admin", "admin"))
+    );
+    assert!(store.snapshot().binance_copy_trade_enabled);
+    assert_eq!(store.snapshot().session_ttl_days, 7);
     pool.close().await;
 }

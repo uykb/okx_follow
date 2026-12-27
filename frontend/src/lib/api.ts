@@ -2,7 +2,6 @@ import {
   AppAlertsResponse,
   AppSnapshot,
   AppUpdateInfo,
-  AuditLog,
   AuthSessionItem,
   BootstrapPayload,
   CopyRuleConfig,
@@ -16,11 +15,9 @@ import {
   HealthResponse,
   MartinDashboardState,
   MartinKlineBar,
-  MetricsSummary,
   NotificationEvent,
   PageResult,
   R2BackupStatus,
-  RiskLimitsUpdatePayload,
   RiskStatus,
   RuntimeConfigResponse,
   RuntimeConfigUpdatePayload,
@@ -516,23 +513,7 @@ export const api = {
     );
   },
 
-  getAuditLogs: (params?: { action?: string; actor?: string; page?: number; page_size?: number }) => {
-    const sp = new URLSearchParams();
-    if (params?.action) sp.append("action", params.action);
-    if (params?.actor) sp.append("actor", params.actor);
-    if (params?.page) sp.append("page", String(params.page));
-    if (params?.page_size) sp.append("page_size", String(params.page_size));
-    const q = sp.toString();
-    return request<PageResult<AuditLog>>(`/api/v1/audit-logs${q ? `?${q}` : ""}`);
-  },
-
   getRiskStatus: () => request<RiskStatus>("/api/v1/copytrade/risk"),
-
-  updateRiskLimits: (payload: RiskLimitsUpdatePayload) =>
-    request<RiskStatus>("/api/v1/copytrade/risk", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    }),
 
   getAppSnapshot: () => request<AppSnapshot>("/api/v1/app/snapshot"),
 
@@ -619,8 +600,6 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-
-  getMetricsSummary: () => request<MetricsSummary>("/api/v1/metrics/summary"),
 
   getMartinState: () => request<MartinDashboardState>("/api/v1/martin/state"),
 

@@ -13,7 +13,7 @@ use crate::{
         copytrade::CopyTradeService,
         detector::ChangeDetector,
         metrics::MetricsRegistry,
-        notifier::{format_gmt8_now, NotifierBackend},
+        notifier::{format_gmt8_now, NotifierBackend, NotifyOutcome},
     },
 };
 
@@ -27,6 +27,7 @@ pub struct SyncService {
     metrics: Arc<MetricsRegistry>,
     trader_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     error_streaks: Mutex<HashMap<i64, u32>>,
+    last_polled_write: Mutex<HashMap<i64, i64>>,
 }
 
 impl SyncService {
@@ -48,6 +49,7 @@ impl SyncService {
             metrics,
             trader_locks: Mutex::new(HashMap::new()),
             error_streaks: Mutex::new(HashMap::new()),
+            last_polled_write: Mutex::new(HashMap::new()),
         }
     }
 
@@ -70,6 +72,7 @@ impl SyncService {
             metrics,
             trader_locks: Mutex::new(HashMap::new()),
             error_streaks: Mutex::new(HashMap::new()),
+            last_polled_write: Mutex::new(HashMap::new()),
         }
     }
 
@@ -252,18 +255,20 @@ impl SyncService {
             }
         }
 
-        // 2. Atomic SQLite transaction: read previous -> detect changes -> upsert snapshots & events
-        let mut persisted_events: Vec<PositionEvent> = Vec::new();
-        let mut dedup_fallback_closes: Vec<PositionEvent> = Vec::new();
-        let Ok(mut tx) = self.pool.begin().await else {
-            return vec![];
+        let now_ts = Utc::now().timestamp();
+        let should_update_last_polled = {
+            let map = self.last_polled_write.lock().await;
+            map.get(&trader_id)
+                .map(|last| now_ts - *last >= 30)
+                .unwrap_or(true)
         };
 
+        // 2. Read previous positions outside write lock first; skip empty writes when unchanged
         let existing_rows = sqlx::query(
             "SELECT * FROM trader_positions WHERE trader_id = ?1 AND is_deleted = 0",
         )
         .bind(trader_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
 
@@ -282,7 +287,56 @@ impl SyncService {
         let (change_events, closed_sub_pos_ids) =
             ChangeDetector::detect_changes(trader_id, &previous_open, &current_positions);
 
+        let positions_to_upsert: Vec<(&crate::models::StandardPositionDTO, bool, String)> =
+            current_positions
+                .iter()
+                .filter_map(|pos| {
+                    if let Some(prev) = all_db_positions.get(&pos.sub_pos_id) {
+                        let unchanged = prev.sub_pos_status == "open"
+                            && prev.open_avg_px == pos.open_avg_px
+                            && prev.open_time == pos.open_time
+                            && prev.leverage == pos.leverage
+                            && prev.margin_mode == pos.margin_mode
+                            && prev.pos_side == pos.pos_side
+                            && prev.raw_data == pos.raw_data;
+                        if unchanged {
+                            None
+                        } else {
+                            Some((pos, true, pos.raw_data.to_string()))
+                        }
+                    } else {
+                        Some((pos, false, pos.raw_data.to_string()))
+                    }
+                })
+                .collect();
+
+        let has_db_mutations = !closed_sub_pos_ids.is_empty()
+            || !positions_to_upsert.is_empty()
+            || !change_events.is_empty();
+
+        if !has_db_mutations && !should_update_last_polled {
+            return vec![];
+        }
+
+        let mut persisted_events: Vec<PositionEvent> = Vec::new();
+        let mut dedup_fallback_closes: Vec<PositionEvent> = Vec::new();
         let now_str = Utc::now().to_rfc3339();
+
+        if !has_db_mutations {
+            let _ = sqlx::query(
+                "UPDATE monitored_traders SET last_polled_at = ?1, updated_at = ?1 WHERE id = ?2",
+            )
+            .bind(&now_str)
+            .bind(trader_id)
+            .execute(&self.pool)
+            .await;
+            self.last_polled_write.lock().await.insert(trader_id, now_ts);
+            return vec![];
+        }
+
+        let Ok(mut tx) = self.pool.begin().await else {
+            return vec![];
+        };
 
         for closed_id in &closed_sub_pos_ids {
             let _ = sqlx::query(
@@ -295,9 +349,8 @@ impl SyncService {
             .await;
         }
 
-        for pos in &current_positions {
-            let raw_str = pos.raw_data.to_string();
-            if all_db_positions.contains_key(&pos.sub_pos_id) {
+        for (pos, exists, raw_str) in &positions_to_upsert {
+            if *exists {
                 let _ = sqlx::query(
                     r#"
                     UPDATE trader_positions
@@ -312,7 +365,7 @@ impl SyncService {
                 .bind(pos.leverage.to_string())
                 .bind(&pos.margin_mode)
                 .bind(&pos.pos_side)
-                .bind(&raw_str)
+                .bind(raw_str)
                 .bind(&now_str)
                 .bind(trader_id)
                 .bind(&pos.sub_pos_id)
@@ -340,7 +393,7 @@ impl SyncService {
                 .bind(pos.open_time)
                 .bind(&pos.margin_mode)
                 .bind(pos.leverage.to_string())
-                .bind(&raw_str)
+                .bind(raw_str)
                 .bind(&now_str)
                 .execute(&mut *tx)
                 .await;
@@ -414,29 +467,6 @@ impl SyncService {
 
             if let Ok(ev_row) = res {
                 let ev = row_to_event(&ev_row);
-                let okx_px = ws_price_cache
-                    .get(&item.inst_id)
-                    .copied()
-                    .or(item.current_price);
-                let _ = sqlx::query(
-                    r#"
-                    INSERT INTO signal_tape (
-                        recorded_at, trader_id, trader_code, event_type, inst_id,
-                        pos_side, trigger_price, okx_price, signal_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                    "#,
-                )
-                .bind(&now_str)
-                .bind(trader_id)
-                .bind(&trader.unique_code)
-                .bind(&item.event_type)
-                .bind(&item.inst_id)
-                .bind(&item.pos_side)
-                .bind(item.trigger_price.to_string())
-                .bind(okx_px.map(|d| d.to_string()))
-                .bind(&raw_str)
-                .execute(&mut *tx)
-                .await;
                 persisted_events.push(ev);
             }
         }
@@ -452,6 +482,7 @@ impl SyncService {
         if tx.commit().await.is_err() {
             return vec![];
         }
+        self.last_polled_write.lock().await.insert(trader_id, now_ts);
 
         // 3. Dispatch copy-trading + in-app alert outside DB transaction
         for ev in &dedup_fallback_closes {
@@ -469,18 +500,20 @@ impl SyncService {
                 .process_event(ev, &trader.unique_code, &trader_name)
                 .await;
 
-            let sent_ok = self
+            let outcome = self
                 .notifier
-                .send_position_event(ev, &trader_name, &trader.exchange)
+                .send_position_event_outcome(ev, &trader_name, &trader.exchange)
                 .await;
             let sent_now = Utc::now().to_rfc3339();
-            let status_str = if sent_ok { "SENT" } else { "FAILED" };
-            let err_opt = if sent_ok {
-                None
-            } else {
-                Some("Notification dispatch failed")
+            let (status_str, err_opt, sent_at_opt) = match outcome {
+                NotifyOutcome::Sent => ("SENT", None, Some(sent_now.as_str())),
+                NotifyOutcome::Suppressed => (
+                    "SUPPRESSED",
+                    Some("Suppressed by alert preferences"),
+                    None,
+                ),
+                NotifyOutcome::Failed => ("FAILED", Some("Notification dispatch failed"), None),
             };
-            let sent_at_opt = if sent_ok { Some(sent_now.as_str()) } else { None };
 
             let _ = sqlx::query(
                 "UPDATE position_events SET notify_status = ?1, sent_at = ?2, notify_error = ?3, updated_at = ?4 WHERE id = ?5",

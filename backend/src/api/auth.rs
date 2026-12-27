@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use axum::{
     body::Bytes,
-    extract::{Extension, Path, Query, Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    extract::{Extension, Path, Request, State},
+    http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -13,18 +13,17 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::{
     config_store::{BootMode, BootstrapInput},
-    db::{get_datetime, row_to_audit_log},
+    db::get_datetime,
     error::AppError,
-    models::{AuditLog, PageResult, ResponseEnvelope},
+    models::ResponseEnvelope,
     AppState,
 };
 
-pub const AUTH_COOKIE_NAME: &str = "okx_auth_session";
 const MAX_LOGIN_FAILURES: u32 = 5;
 const LOCKOUT_MINUTES: i64 = 15;
 
@@ -36,16 +35,19 @@ pub struct AuthSession {
     pub ip_addr: Option<String>,
 }
 
+type LoginAttemptEntry = (u32, DateTime<Utc>, Option<DateTime<Utc>>);
+
 #[derive(Default)]
 pub struct LoginRateLimiter {
-    attempts: Mutex<HashMap<String, (u32, Option<DateTime<Utc>>)>>,
+    attempts: Mutex<HashMap<String, LoginAttemptEntry>>,
 }
 
 impl LoginRateLimiter {
     pub async fn check_locked(&self, ip: &str) -> Option<i64> {
         let mut map = self.attempts.lock().await;
-        if let Some((_, Some(until))) = map.get(ip) {
-            let rem = (*until - Utc::now()).num_seconds();
+        let now = Utc::now();
+        if let Some((_, _, Some(until))) = map.get(ip) {
+            let rem = (*until - now).num_seconds();
             if rem > 0 {
                 return Some(rem);
             }
@@ -56,10 +58,18 @@ impl LoginRateLimiter {
 
     pub async fn record_failure(&self, ip: &str) -> u32 {
         let mut map = self.attempts.lock().await;
-        let entry = map.entry(ip.to_string()).or_insert((0, None));
+        let now = Utc::now();
+        if map.len() > 256 {
+            let cutoff = now - Duration::minutes(LOCKOUT_MINUTES);
+            map.retain(|_, (_, last_seen, locked_until)| {
+                locked_until.map(|u| u > now).unwrap_or(*last_seen > cutoff)
+            });
+        }
+        let entry = map.entry(ip.to_string()).or_insert((0, now, None));
         entry.0 = entry.0.saturating_add(1);
+        entry.1 = now;
         if entry.0 >= MAX_LOGIN_FAILURES {
-            entry.1 = Some(Utc::now() + Duration::minutes(LOCKOUT_MINUTES));
+            entry.2 = Some(now + Duration::minutes(LOCKOUT_MINUTES));
         }
         entry.0
     }
@@ -120,6 +130,7 @@ pub fn redact_sensitive_json(val: Value) -> Value {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn record_audit_log(
     pool: &SqlitePool,
     actor: &str,
@@ -160,18 +171,6 @@ pub async fn record_audit_log(
     }
 }
 
-pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    for pair in cookie_header.split(';') {
-        if let Some((k, v)) = pair.trim().split_once('=') {
-            if k.trim() == name {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
     let (scheme, token) = raw.split_once(' ')?;
@@ -186,18 +185,14 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn extract_session_token(headers: &HeaderMap) -> Option<String> {
-    extract_bearer_token(headers).or_else(|| extract_cookie(headers, AUTH_COOKIE_NAME))
-}
-
 async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<AuthSession> {
-    let raw_token = extract_session_token(headers)?;
+    let raw_token = extract_bearer_token(headers)?;
     if raw_token.is_empty() {
         return None;
     }
     let token_hash = hash_session_token(&raw_token);
     let row = sqlx::query(
-        "SELECT rowid AS id, username, role, ip_addr, expires_at FROM auth_sessions WHERE token_hash = ?1 LIMIT 1",
+        "SELECT rowid AS id, username, role, ip_addr, expires_at, last_seen_at FROM auth_sessions WHERE token_hash = ?1 LIMIT 1",
     )
     .bind(&token_hash)
     .fetch_optional(pool)
@@ -205,8 +200,9 @@ async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<
     .ok()
     .flatten()?;
 
+    let now = Utc::now();
     let expires_at = get_datetime(&row, "expires_at");
-    if expires_at <= Utc::now() {
+    if expires_at <= now {
         let _ = sqlx::query("DELETE FROM auth_sessions WHERE token_hash = ?1")
             .bind(&token_hash)
             .execute(pool)
@@ -215,12 +211,21 @@ async fn lookup_valid_session(pool: &SqlitePool, headers: &HeaderMap) -> Option<
     }
 
     let session_id: i64 = row.get("id");
-    let now_str = Utc::now().to_rfc3339();
-    let _ = sqlx::query("UPDATE auth_sessions SET last_seen_at = ?1 WHERE rowid = ?2")
-        .bind(&now_str)
-        .bind(session_id)
-        .execute(pool)
-        .await;
+    let should_touch = row
+        .try_get::<Option<String>, _>("last_seen_at")
+        .ok()
+        .flatten()
+        .and_then(|s| crate::db::parse_utc_datetime(&s))
+        .map(|last| (now - last).num_seconds() >= 60)
+        .unwrap_or(true);
+    if should_touch {
+        let now_str = now.to_rfc3339();
+        let _ = sqlx::query("UPDATE auth_sessions SET last_seen_at = ?1 WHERE rowid = ?2")
+            .bind(&now_str)
+            .bind(session_id)
+            .execute(pool)
+            .await;
+    }
 
     Some(AuthSession {
         session_id,
@@ -253,25 +258,6 @@ pub async fn require_auth(
             "未通过身份认证或登录已失效，请重新登录",
         ));
     };
-
-    let is_read_only = matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS);
-    if !is_read_only && session.role != "admin" {
-        let ip = extract_client_ip(req.headers());
-        record_audit_log(
-            &state.pool,
-            &session.username,
-            &session.role,
-            Some(&ip),
-            "ACCESS_DENIED",
-            "http",
-            Some(req.uri().path()),
-            None,
-            None,
-            "DENIED",
-        )
-        .await;
-        return Err(AppError::forbidden("只读角色无权执行写操作"));
-    }
 
     req.extensions_mut().insert(session);
     Ok(next.run(req).await)
@@ -368,7 +354,6 @@ async fn login(
 pub struct BootstrapPayload {
     pub setup_code: String,
     pub admin_password: String,
-    pub viewer_password: Option<String>,
     pub okx_api_key: Option<String>,
     pub okx_secret_key: Option<String>,
     pub okx_passphrase: Option<String>,
@@ -398,7 +383,6 @@ async fn bootstrap(
             BootstrapInput {
                 setup_code: payload.setup_code,
                 admin_password: payload.admin_password,
-                viewer_password: payload.viewer_password,
                 okx_api_key: payload.okx_api_key,
                 okx_secret_key: payload.okx_secret_key,
                 okx_passphrase: payload.okx_passphrase,
@@ -505,17 +489,7 @@ async fn issue_session_response(
     )
     .await;
 
-    let secure_attr = if cfg.cookie_secure {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{AUTH_COOKIE_NAME}={raw_token}; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age={}",
-        ttl_days * 24 * 60 * 60
-    );
-
-    let mut resp = (
+    let resp = (
         StatusCode::OK,
         Json(json!({
             "code": 0,
@@ -530,16 +504,12 @@ async fn issue_session_response(
         })),
     )
         .into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        cookie.parse().expect("Valid cookie header"),
-    );
     Ok(resp)
 }
 
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let ip = extract_client_ip(&headers);
-    if let Some(raw_token) = extract_session_token(&headers) {
+    if let Some(raw_token) = extract_bearer_token(&headers) {
         let token_hash = hash_session_token(&raw_token);
         if let Some(session) = lookup_valid_session(&state.pool, &headers).await {
             record_audit_log(
@@ -562,23 +532,11 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
             .await;
     }
 
-    let secure_attr = if state.config.snapshot().cookie_secure {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie =
-        format!("{AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax{secure_attr}; Max-Age=0");
-    let mut resp = (
+    (
         StatusCode::OK,
         Json(ResponseEnvelope::ok(json!({ "authenticated": false }))),
     )
-        .into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        cookie.parse().expect("Valid cookie header"),
-    );
-    resp
+        .into_response()
 }
 
 async fn me(
@@ -599,72 +557,6 @@ async fn me(
     }
 }
 
-#[derive(Deserialize)]
-pub struct AuditLogsQuery {
-    pub action: Option<String>,
-    pub actor: Option<String>,
-    pub before_id: Option<i64>,
-    #[serde(default = "default_page")]
-    pub page: i64,
-    #[serde(default = "default_page_size")]
-    pub page_size: i64,
-}
-
-fn default_page() -> i64 {
-    1
-}
-
-fn default_page_size() -> i64 {
-    50
-}
-
-async fn list_audit_logs(
-    State(state): State<AppState>,
-    Query(q): Query<AuditLogsQuery>,
-) -> Result<Json<ResponseEnvelope<PageResult<AuditLog>>>, AppError> {
-    let page = q.page.max(1);
-    let page_size = q.page_size.clamp(1, 100);
-    let offset = (page - 1) * page_size;
-    let action_f = q.action.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let actor_f = q.actor.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-    let mut count_qb = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM audit_logs WHERE 1=1");
-    if let Some(act) = action_f {
-        count_qb.push(" AND action = ").push_bind(act);
-    }
-    if let Some(user) = actor_f {
-        count_qb.push(" AND actor = ").push_bind(user);
-    }
-    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
-
-    let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM audit_logs WHERE 1=1");
-    if let Some(act) = action_f {
-        qb.push(" AND action = ").push_bind(act);
-    }
-    if let Some(user) = actor_f {
-        qb.push(" AND actor = ").push_bind(user);
-    }
-    let eff_offset = if let Some(before_id) = q.before_id {
-        qb.push(" AND id < ").push_bind(before_id);
-        0
-    } else {
-        offset
-    };
-    qb.push(" ORDER BY id DESC LIMIT ")
-        .push_bind(page_size)
-        .push(" OFFSET ")
-        .push_bind(eff_offset);
-    let rows = qb.build().fetch_all(&state.pool).await?;
-
-    let items = rows.iter().map(row_to_audit_log).collect();
-    Ok(Json(ResponseEnvelope::ok(PageResult {
-        total,
-        page,
-        page_size,
-        items,
-    })))
-}
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/login", post(login))
@@ -678,36 +570,19 @@ async fn list_sessions(
     Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let now_str = Utc::now().to_rfc3339();
-    let rows = if session.role == "admin" {
-        sqlx::query(
-            r#"
-            SELECT rowid AS id, username, role, ip_addr,
-                   device_name, device_id, platform, app_version,
-                   created_at, last_seen_at, expires_at
-            FROM auth_sessions
-            WHERE expires_at > ?1
-            ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
-            "#,
-        )
-        .bind(&now_str)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            r#"
-            SELECT rowid AS id, username, role, ip_addr,
-                   device_name, device_id, platform, app_version,
-                   created_at, last_seen_at, expires_at
-            FROM auth_sessions
-            WHERE expires_at > ?1 AND username = ?2
-            ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
-            "#,
-        )
-        .bind(&now_str)
-        .bind(&session.username)
-        .fetch_all(&state.pool)
-        .await?
-    };
+    let rows = sqlx::query(
+        r#"
+        SELECT rowid AS id, username, role, ip_addr,
+               device_name, device_id, platform, app_version,
+               created_at, last_seen_at, expires_at
+        FROM auth_sessions
+        WHERE expires_at > ?1
+        ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
+        "#,
+    )
+    .bind(&now_str)
+    .fetch_all(&state.pool)
+    .await?;
 
     let items: Vec<Value> = rows
         .into_iter()
@@ -739,9 +614,6 @@ async fn revoke_session(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if session.role != "admin" {
-        return Err(AppError::forbidden("只读角色无权吊销会话"));
-    }
     let res = sqlx::query("DELETE FROM auth_sessions WHERE rowid = ?1")
         .bind(id)
         .execute(&state.pool)
@@ -781,9 +653,6 @@ async fn logout_all_sessions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if session.role != "admin" {
-        return Err(AppError::forbidden("只读角色无权批量吊销会话"));
-    }
     let payload: LogoutAllPayload = if body.iter().all(|b| b.is_ascii_whitespace()) {
         LogoutAllPayload::default()
     } else {
@@ -826,7 +695,6 @@ async fn logout_all_sessions(
 
 pub fn audit_router() -> Router<AppState> {
     Router::new()
-        .route("/audit-logs", get(list_audit_logs))
         .route("/auth/sessions", get(list_sessions))
         .route("/auth/sessions/:id", delete(revoke_session))
         .route("/auth/logout-all", post(logout_all_sessions))

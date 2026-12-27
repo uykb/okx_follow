@@ -114,20 +114,40 @@ impl OkxWsClient {
     }
 
     pub async fn ensure_subscribed(&self, inst_ids: &[String]) {
-        if !self.config.snapshot().okx_ws_auto_subscribe || inst_ids.is_empty() {
+        if !self.config.snapshot().okx_ws_auto_subscribe {
             return;
         }
-        let mut added = false;
+        let mut changed = false;
+        let mut active_set = std::collections::HashSet::new();
+        for raw in inst_ids {
+            let norm = Self::normalize_inst_id(raw);
+            if !norm.is_empty() {
+                active_set.insert(norm);
+            }
+        }
         {
             let mut subs = self.subscriptions.write().await;
-            for raw in inst_ids {
-                let norm = Self::normalize_inst_id(raw);
-                if !norm.is_empty() && subs.insert(norm) {
-                    added = true;
+            for norm in &active_set {
+                if subs.insert(norm.clone()) {
+                    changed = true;
+                }
+            }
+            if subs.len() > 64 {
+                let before = subs.len();
+                subs.retain(|k| active_set.contains(k));
+                if subs.len() != before {
+                    changed = true;
                 }
             }
         }
-        if added {
+        {
+            let mut tickers = self.tickers.write().await;
+            if tickers.len() > 64 {
+                let cutoff = Utc::now() - chrono::Duration::minutes(30);
+                tickers.retain(|k, v| active_set.contains(k) || v.updated_at > cutoff);
+            }
+        }
+        if changed {
             self.sub_notify.notify_one();
         }
     }

@@ -127,19 +127,67 @@ async fn load_runtime_config_json(pool: &SqlitePool, key: &str) -> Option<String
     row.try_get("value_json").ok()
 }
 
+fn compare_semver_simple(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |v: &str| -> Vec<u32> {
+        v.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    let max_len = pa.len().max(pb.len());
+    for i in 0..max_len {
+        let av = pa.get(i).copied().unwrap_or(0);
+        let bv = pb.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+pub fn effective_app_release_from_settings(settings: &Settings) -> AppReleaseSettings {
+    let mut rel = AppReleaseSettings::from_settings(settings).normalized();
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    if rel.latest_app_version.trim().is_empty()
+        || compare_semver_simple(&rel.latest_app_version, pkg_ver) == std::cmp::Ordering::Less
+    {
+        rel.latest_app_version = pkg_ver.to_string();
+    }
+    rel
+}
+
 pub async fn load_effective_app_release(
     pool: &SqlitePool,
     settings: &Settings,
 ) -> AppReleaseSettings {
-    if let Some(raw) = load_runtime_config_json(pool, KEY_APP_RELEASE).await {
+    let mut rel = if let Some(raw) = load_runtime_config_json(pool, KEY_APP_RELEASE).await {
         if let Ok(parsed) = serde_json::from_str::<AppReleaseSettings>(&raw) {
             let norm = parsed.normalized();
             if norm.validate().is_ok() {
-                return norm;
+                norm
+            } else {
+                AppReleaseSettings::from_settings(settings)
             }
+        } else {
+            AppReleaseSettings::from_settings(settings)
         }
+    } else {
+        AppReleaseSettings::from_settings(settings)
+    };
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    if rel.latest_app_version.trim().is_empty()
+        || compare_semver_simple(&rel.latest_app_version, pkg_ver) == std::cmp::Ordering::Less
+    {
+        rel.latest_app_version = pkg_ver.to_string();
     }
-    AppReleaseSettings::from_settings(settings)
+    rel
 }
 
 async fn load_effective_polling(pool: &SqlitePool, settings: &Settings) -> PollingSettings {
@@ -336,6 +384,10 @@ async fn update_settings(
     };
     upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &rel_row, false, &session.username).await?;
     upsert_pretty_config(&state.pool, KEY_POLLING, &poll_row, false, &session.username).await?;
+    {
+        let mut cache = state.app_update_cache.write().await;
+        *cache = (0, None);
+    }
 
     let _ = state.config.reload_from_db(&state.pool).await;
 
@@ -505,7 +557,6 @@ async fn build_system_config_response(state: &AppState) -> Value {
             "target_trader_codes": cfg.binance_target_trader_codes,
             "notional_multiplier": cfg.binance_notional_multiplier,
             "margin_type": cfg.binance_margin_type,
-            "max_slippage_pct": cfg.binance_max_slippage_pct,
             "max_open_age_sec": cfg.binance_max_open_age_sec,
             "max_add_multiplier": cfg.binance_max_add_multiplier,
             "avg_px_drift_warn_pct": cfg.binance_avg_px_drift_warn_pct,
@@ -520,7 +571,6 @@ async fn build_system_config_response(state: &AppState) -> Value {
         },
         "security_http": {
             "allowed_origins": cfg.allowed_origins,
-            "cookie_secure": cfg.cookie_secure,
             "session_ttl_days": cfg.session_ttl_days,
         },
         "polling": {
@@ -535,7 +585,6 @@ async fn build_system_config_response(state: &AppState) -> Value {
         },
         "auth": {
             "has_admin_password": state.config.has_admin_password(),
-            "has_viewer_password": state.config.has_viewer_password(),
         },
         "r2_boot": {
             "enabled": cfg.r2_enabled(),
@@ -588,7 +637,6 @@ struct CopyTradeStrategyPatch {
     target_trader_codes: Option<Vec<String>>,
     notional_multiplier: Option<f64>,
     margin_type: Option<String>,
-    max_slippage_pct: Option<f64>,
     max_open_age_sec: Option<i64>,
     max_add_multiplier: Option<f64>,
     avg_px_drift_warn_pct: Option<f64>,
@@ -605,7 +653,6 @@ struct CopyTradeStrategyPatch {
 #[derive(Deserialize, Default)]
 struct SecurityHttpPatch {
     allowed_origins: Option<Vec<String>>,
-    cookie_secure: Option<bool>,
     session_ttl_days: Option<i64>,
 }
 
@@ -613,8 +660,6 @@ struct SecurityHttpPatch {
 struct PasswordChangePatch {
     current_password: Option<String>,
     new_admin_password: Option<String>,
-    new_viewer_password: Option<String>,
-    clear_viewer_password: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -736,9 +781,6 @@ async fn update_system_config(
         if let Some(v) = patch.margin_type {
             st.margin_type = v;
         }
-        if let Some(v) = patch.max_slippage_pct {
-            st.max_slippage_pct = v;
-        }
         if let Some(v) = patch.max_open_age_sec {
             st.max_open_age_sec = v;
         }
@@ -792,9 +834,6 @@ async fn update_system_config(
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Some(v) = patch.cookie_secure {
-            sec.cookie_secure = v;
-        }
         if let Some(v) = patch.session_ttl_days {
             sec.session_ttl_days = v.clamp(1, 90);
         }
@@ -833,6 +872,10 @@ async fn update_system_config(
             release_url: norm.release_url,
         };
         upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &row, false, &session.username).await?;
+        {
+            let mut cache = state.app_update_cache.write().await;
+            *cache = (0, None);
+        }
         updated_sections.push(KEY_APP_RELEASE);
     }
 
@@ -842,14 +885,8 @@ async fn update_system_config(
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        let wants_viewer = pwd
-            .new_viewer_password
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let wants_clear_viewer = pwd.clear_viewer_password.unwrap_or(false);
 
-        if wants_admin || wants_viewer || wants_clear_viewer {
+        if wants_admin {
             let current = pwd.current_password.as_deref().unwrap_or("").trim();
             if state.config.verify_login_password(current) != Some(("admin", "admin")) {
                 return Err(AppError::unauthorized(40103, "当前管理员密码验证失败"));
@@ -859,9 +896,7 @@ async fn update_system_config(
                 .auth_credentials()
                 .unwrap_or_else(|| AuthCredentialsConfig {
                     admin_password_hash: hash_password(&before.admin_password).unwrap_or_default(),
-                    viewer_password_hash: String::new(),
                     admin_password_plain: None,
-                    viewer_password_plain: None,
                 });
             if let Some(new_admin) = pwd.new_admin_password.as_deref().map(str::trim) {
                 if !new_admin.is_empty() {
@@ -872,19 +907,7 @@ async fn update_system_config(
                         hash_password(new_admin).map_err(AppError::Internal)?;
                 }
             }
-            if wants_clear_viewer {
-                creds.viewer_password_hash.clear();
-            } else if let Some(new_viewer) = pwd.new_viewer_password.as_deref().map(str::trim) {
-                if !new_viewer.is_empty() {
-                    if new_viewer.len() < 6 {
-                        return Err(AppError::bad_request(42200, "只读密码长度至少为 6 位"));
-                    }
-                    creds.viewer_password_hash =
-                        hash_password(new_viewer).map_err(AppError::Internal)?;
-                }
-            }
             creds.admin_password_plain = None;
-            creds.viewer_password_plain = None;
             upsert_pretty_config(
                 &state.pool,
                 KEY_AUTH_CREDENTIALS,
@@ -1154,11 +1177,7 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
     let repo_slug = parse_github_repo_slug(&configured.release_url);
     let checked_at = Utc::now().to_rfc3339();
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .user_agent("OKX-Sentinel-Updater/1.0")
-        .build();
+    let client = &state.http_client;
 
     let fallback = |err_msg: Option<String>| -> Value {
         let direct_apk = configured
@@ -1187,16 +1206,13 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
         })
     };
 
-    let Ok(client) = client else {
-        return fallback(Some("HTTP 客户端初始化失败".to_string()));
-    };
-
     let latest_api = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
     let mut release_json: Option<Value> = None;
     let mut last_err: Option<String> = None;
 
     match client
         .get(&latest_api)
+        .timeout(std::time::Duration::from_secs(8))
         .header(header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
@@ -1211,6 +1227,7 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
             let list_api = format!("https://api.github.com/repos/{repo_slug}/releases?per_page=1");
             match client
                 .get(&list_api)
+                .timeout(std::time::Duration::from_secs(8))
                 .header(header::ACCEPT, "application/vnd.github+json")
                 .send()
                 .await
@@ -1350,15 +1367,10 @@ async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Resp
         safe_name
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .user_agent("OKX-Sentinel-Updater/1.0")
-        .build()
-        .map_err(|e| AppError::Internal(format!("HTTP 客户端构建失败: {e}")))?;
-
-    let resp = client
+    let resp = state
+        .http_client
         .get(apk_url)
+        .timeout(std::time::Duration::from_secs(300))
         .send()
         .await
         .map_err(|e| AppError::upstream(502, format!("拉取 GitHub APK 失败: {e}")))?;

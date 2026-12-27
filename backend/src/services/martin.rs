@@ -74,6 +74,7 @@ impl MartinState {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().as_str() {
             "WAITING_ENTRY" => Self::WAITING_ENTRY,
@@ -421,7 +422,7 @@ impl MartinStrategyService {
                 })
                 .collect();
             let mut g = self.state_mu.write().await;
-            g.fills = VecDeque::from(list.drain(..).collect::<Vec<_>>());
+            g.fills = VecDeque::from(std::mem::take(&mut list));
         }
 
         if let Ok(alert_rows) =
@@ -1702,7 +1703,16 @@ impl MartinStrategyService {
             self.binance.query_open_orders(Some(MARTIN_SYMBOL)),
             self.binance.get_mark_price(MARTIN_SYMBOL),
         );
+        self.apply_cache_snapshot(bal_res, pos_res, orders, mark_opt).await;
+    }
 
+    async fn apply_cache_snapshot(
+        &self,
+        bal_res: Result<Decimal, String>,
+        pos_res: Result<Vec<Value>, String>,
+        orders: Vec<Value>,
+        mark_opt: Option<Decimal>,
+    ) {
         let pos_opt = pos_res.ok().and_then(|list| {
             list.into_iter().find(|p| {
                 p.get("symbol")
@@ -1728,10 +1738,41 @@ impl MartinStrategyService {
         }
     }
 
-    async fn monitor_position_status(&self) {
+    async fn monitor_and_refresh_tick(&self) {
         if !self.binance.has_credentials() {
             return;
         }
+        let (bal_res, pos_res, orders, mark_opt) = tokio::join!(
+            self.get_wallet_balance(),
+            self.binance.get_position_risk(Some(MARTIN_SYMBOL)),
+            self.binance.query_open_orders(Some(MARTIN_SYMBOL)),
+            self.binance.get_mark_price(MARTIN_SYMBOL),
+        );
+
+        let pos_ok = pos_res.is_ok();
+        let parsed_pos = pos_res.as_ref().ok().and_then(|list| {
+            list.iter().find_map(|p| {
+                let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                if !sym.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                    return None;
+                }
+                let amt = Self::parse_dec(p.get("positionAmt"));
+                if amt == Decimal::ZERO {
+                    return None;
+                }
+                let entry_px = Self::parse_dec(p.get("entryPrice"));
+                let mark_px = Self::parse_dec(p.get("markPrice"));
+                Some((amt, entry_px, mark_px))
+            })
+        });
+
+        self.apply_cache_snapshot(bal_res, pos_res, orders.clone(), mark_opt)
+            .await;
+
+        if !pos_ok {
+            return;
+        }
+
         let (state, cycle_id, grid_placed, tp_order_id) = {
             let g = self.state_mu.read().await;
             (
@@ -1745,23 +1786,17 @@ impl MartinStrategyService {
             return;
         }
 
-        let live_pos = match self.get_live_hype_position().await {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-
-        let Some((amt, _, _)) = live_pos else {
+        let Some((amt, _, _)) = parsed_pos else {
             self.clean_cycle_and_reset_to_idle(cycle_id).await;
             return;
         };
 
-        let open_orders = self.binance.query_open_orders(Some(MARTIN_SYMBOL)).await;
         let rules = self.get_rules().await;
         let half_step = rules.step_size / Decimal::from(2);
 
         let mut sell_tps: Vec<(String, Decimal)> = Vec::new();
         let mut buy_count = 0usize;
-        for o in &open_orders {
+        for o in &orders {
             if Self::is_copytrade_order(o) {
                 continue;
             }
@@ -1777,7 +1812,7 @@ impl MartinStrategyService {
         }
 
         // Sync grid_filled_count if WS missed a safety fill (only when exchange returned orders)
-        if grid_placed && !open_orders.is_empty() {
+        if grid_placed && !orders.is_empty() {
             let inferred_filled = MAX_SAFETY_ORDERS.saturating_sub(buy_count);
             let mut g = self.state_mu.write().await;
             if inferred_filled > g.grid_filled_count {
@@ -1995,11 +2030,6 @@ impl MartinStrategyService {
     pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
         let svc = Arc::clone(self);
         tokio::spawn(async move {
-            svc.init_and_sync_state().await;
-            svc.refresh_cache().await;
-            svc.sync_fills_from_exchange().await;
-
-            let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
             let (dummy_tx, dummy_rx) = tokio::sync::watch::channel(0u64);
             let ws_reload_rx = svc
                 .config
@@ -2013,8 +2043,43 @@ impl MartinStrategyService {
                 .unwrap_or(dummy_rx);
             let _keep_dummy = dummy_tx;
 
+            let binance_fingerprint = |store: &Option<Arc<crate::config_store::ConfigStore>>| {
+                store.as_ref().map(|c| {
+                    let s = c.snapshot();
+                    (
+                        s.binance_api_key.clone(),
+                        s.binance_secret_key.clone(),
+                        s.binance_futures_base_url.clone(),
+                    )
+                })
+            };
+
+            // Gate initial sync on BootMode::Ready so SetupRequired never spams Binance/alerts
+            while svc
+                .config
+                .as_ref()
+                .map(|c| c.boot_mode() == crate::config_store::BootMode::SetupRequired)
+                .unwrap_or(false)
+            {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    res = loop_reload_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let mut last_binance_fp = binance_fingerprint(&svc.config);
+            svc.init_and_sync_state().await;
+            svc.refresh_cache().await;
+            svc.sync_fills_from_exchange().await;
+
+            let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
             spawn_binance_user_stream_with_reload(
                 svc.binance.clone(),
+                svc.config.clone(),
                 MARTIN_SYMBOL.to_string(),
                 tx,
                 cancel.clone(),
@@ -2049,11 +2114,15 @@ impl MartinStrategyService {
                     _ = cancel.cancelled() => break,
                     res = loop_reload_rx.changed() => {
                         if res.is_ok() {
-                            tracing::info!("MartinStrategyService reloading state after config change");
-                            svc.state_mu.write().await.rules = None;
-                            svc.init_and_sync_state().await;
-                            svc.refresh_cache().await;
-                            svc.sync_fills_from_exchange().await;
+                            let next_fp = binance_fingerprint(&svc.config);
+                            if next_fp != last_binance_fp {
+                                last_binance_fp = next_fp;
+                                tracing::info!("MartinStrategyService reloading state after Binance config change");
+                                svc.state_mu.write().await.rules = None;
+                                svc.init_and_sync_state().await;
+                                svc.refresh_cache().await;
+                                svc.sync_fills_from_exchange().await;
+                            }
                         }
                     }
                     _ = price_tick.tick() => {
@@ -2065,9 +2134,8 @@ impl MartinStrategyService {
                     }
                     _ = monitor_tick.tick() => {
                         monitor_count = monitor_count.wrapping_add(1);
-                        svc.monitor_position_status().await;
-                        svc.refresh_cache().await;
-                        if monitor_count % 6 == 0 {
+                        svc.monitor_and_refresh_tick().await;
+                        if monitor_count.is_multiple_of(6) {
                             svc.sync_fills_from_exchange().await;
                         }
                     }

@@ -1,7 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { Haptics, ImpactStyle } from "@capacitor/haptics";
 import { Preferences } from "@capacitor/preferences";
-import { StatusBar, Style } from "@capacitor/status-bar";
 
 export interface AlertServiceStatus {
   enabled: boolean;
@@ -57,8 +56,6 @@ export interface ApkDownloadProgress {
   message?: string;
 }
 
-export type ScreenOrientationMode = "portrait" | "landscape" | "unspecified";
-
 interface AlertBridgePlugin {
   setSystemBarTheme(options: { dark: boolean }): Promise<{ ok: boolean }>;
   saveSecureToken(options: { token: string }): Promise<{ ok: boolean }>;
@@ -93,10 +90,14 @@ interface AlertBridgePlugin {
     expectedSha256?: string;
     authToken?: string;
   }): Promise<ApkInstallResult>;
-  setScreenOrientation(options: { mode: ScreenOrientationMode }): Promise<{ ok: boolean }>;
+  openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
   addListener(
     eventName: "deepLink",
     listenerFunc: (event: { route: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "authExpired",
+    listenerFunc: () => void
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: "apkDownloadProgress",
@@ -112,7 +113,8 @@ const ALERTS_ENABLED_KEY = "okx_native_alerts_enabled";
 const AUTO_CHECK_UPDATE_KEY = "okx_auto_check_update";
 const DEVICE_ID_KEY = "okx_device_id";
 
-const WEB_APP_VERSION = (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.3.2";
+export const WEB_APP_VERSION =
+  (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.4.0";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
@@ -341,13 +343,6 @@ export async function syncNativeStatusBar(theme: "light" | "dark"): Promise<void
   } catch {
     // ignore if native bridge is unavailable
   }
-  try {
-    await StatusBar.setOverlaysWebView({ overlay: false });
-    await StatusBar.setStyle({ style: theme === "dark" ? Style.Dark : Style.Light });
-    await StatusBar.setBackgroundColor({ color: theme === "dark" ? "#0b0e11" : "#f7f8fa" });
-  } catch {
-    // ignore on unsupported WebViews
-  }
 }
 
 export async function getNativeAlertsEnabled(): Promise<boolean> {
@@ -423,7 +418,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   const fallback: AppInfo = {
     versionName: cachedAppVersion || WEB_APP_VERSION,
     versionCode: 0,
-    packageName: isNativeApp() ? "com.okx.sentinel" : "web",
+    packageName: isNativeApp() ? "com.uykb.okxsentinel" : "web",
     ignoringBatteryOptimizations: false,
   };
   if (!isNativeApp()) return fallback;
@@ -678,13 +673,46 @@ export async function setAutoCheckUpdateEnabled(enabled: boolean): Promise<void>
   }
 }
 
-export async function setScreenOrientation(
-  mode: ScreenOrientationMode
-): Promise<{ ok: boolean }> {
-  if (!isNativeApp()) return { ok: false };
-  try {
-    return await AlertBridge.setScreenOrientation({ mode });
-  } catch {
-    return { ok: false };
+export function onNativeAuthExpired(cb: () => void): () => void {
+  if (!isNativeApp()) return () => {};
+  let disposed = false;
+  let listenerHandle: PluginListenerHandle | null = null;
+
+  AlertBridge.addListener("authExpired", () => {
+    if (!disposed) {
+      cb();
+    }
+  })
+    .then((handle) => {
+      if (disposed) {
+        void handle.remove();
+      } else {
+        listenerHandle = handle;
+      }
+    })
+    .catch(() => {
+      // ignore if native listener unavailable
+    });
+
+  return () => {
+    disposed = true;
+    if (listenerHandle) {
+      void listenerHandle.remove();
+      listenerHandle = null;
+    }
+  };
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed) return;
+  if (isNativeApp()) {
+    try {
+      await AlertBridge.openExternalUrl({ url: trimmed });
+      return;
+    } catch {
+      // fallback to window.open below
+    }
   }
+  window.open(trimmed, "_blank", "noopener,noreferrer");
 }

@@ -191,12 +191,21 @@ public final class SecureTokenStore {
         }
     }
 
-    @Nullable
-    private static String decryptLocked(String encoded) {
+    private static final class DecryptResult {
+        final String plaintext;
+        final boolean permanentFailure;
+
+        DecryptResult(String plaintext, boolean permanentFailure) {
+            this.plaintext = plaintext;
+            this.permanentFailure = permanentFailure;
+        }
+    }
+
+    private static DecryptResult decryptLocked(String encoded) {
         try {
             byte[] combined = Base64.decode(encoded, Base64.NO_WRAP);
             if (combined.length <= GCM_IV_LENGTH) {
-                return null;
+                return new DecryptResult(null, true);
             }
             byte[] iv = Arrays.copyOfRange(combined, 0, GCM_IV_LENGTH);
             byte[] ciphertext = Arrays.copyOfRange(combined, GCM_IV_LENGTH, combined.length);
@@ -205,10 +214,16 @@ public final class SecureTokenStore {
             GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, iv);
             cipher.init(Cipher.DECRYPT_MODE, key, spec);
             byte[] plaintext = cipher.doFinal(ciphertext);
-            return new String(plaintext, StandardCharsets.UTF_8);
+            return new DecryptResult(new String(plaintext, StandardCharsets.UTF_8), false);
+        } catch (IllegalArgumentException
+                | javax.crypto.AEADBadTagException
+                | android.security.keystore.KeyPermanentlyInvalidatedException ex) {
+            Log.w(TAG, "Permanent token decryption failure: " + ex.getMessage());
+            return new DecryptResult(null, true);
         } catch (Exception ex) {
-            Log.w(TAG, "Failed to decrypt token: " + ex.getMessage());
-            return null;
+            // Preserve ciphertext on transient Keystore/IPC/locked errors so next unlock can retry.
+            Log.w(TAG, "Transient token decryption failure (keeping ciphertext): " + ex.getMessage());
+            return new DecryptResult(null, false);
         }
     }
 
@@ -243,13 +258,15 @@ public final class SecureTokenStore {
             if (encoded == null || encoded.isEmpty()) {
                 return null;
             }
-            String decrypted = decryptLocked(encoded);
-            if (decrypted == null) {
-                // Drop unreadable ciphertext (e.g., invalidated key) so the user can re-authenticate cleanly.
-                prefs.edit().remove(KEY_AUTH_TOKEN_ENC).commit();
+            DecryptResult res = decryptLocked(encoded);
+            if (res.plaintext == null) {
+                if (res.permanentFailure) {
+                    // Drop permanently unreadable ciphertext so the user can re-authenticate cleanly.
+                    prefs.edit().remove(KEY_AUTH_TOKEN_ENC).commit();
+                }
                 return null;
             }
-            String trimmed = decrypted.trim();
+            String trimmed = res.plaintext.trim();
             return trimmed.isEmpty() ? null : trimmed;
         }
     }

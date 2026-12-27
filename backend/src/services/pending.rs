@@ -111,6 +111,7 @@ impl PendingOrderService {
         Decimal::ZERO
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn insert_order_log(
         &self,
         trader_id: i64,
@@ -188,9 +189,7 @@ impl PendingOrderService {
         .ok()
         .flatten();
 
-        let Some(r) = row else {
-            return None;
-        };
+        let r = row?;
         let pos = row_to_copy_position(&r);
         let total_qty = pos.binance_qty + delta_qty;
         let weighted_px = if total_qty > Decimal::ZERO {
@@ -550,12 +549,18 @@ impl PendingOrderService {
                                 Some("EXPIRED_FILLED"),
                             )
                             .await;
+                        let mkt_oid = mkt_res.data.get("orderId").and_then(|v| {
+                            v.as_str()
+                                .map(|s| s.to_string())
+                                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        });
                         self.insert_order_log(
                             pending.trader_id,
                             &pending.sub_pos_id,
                             "LIMIT_EXPIRE_MARKET",
                             &pending.binance_symbol,
-                            mkt_res.data.get("orderId").and_then(|v| v.as_str()),
+                            mkt_oid.as_deref(),
                             mkt_res.data.get("clientOrderId").and_then(|v| v.as_str()),
                             &pending.side,
                             unfilled_qty,

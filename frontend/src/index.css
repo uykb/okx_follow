@@ -28,6 +28,12 @@ html.dark {
   --scroll-thumb-hover: #3c4452;
 }
 
+html,
+body {
+  overscroll-behavior-y: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
 body {
   background-color: var(--bg-canvas);
   color: var(--text-main);
@@ -37,7 +43,7 @@ body {
   text-rendering: optimizeLegibility;
   margin: 0;
   padding: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
@@ -402,6 +408,7 @@ html.dark .glass-login-grid {
   }
   .animate-fade-in,
   .animate-modal-in,
+  .animate-sheet-in,
   .motion-delta-up,
   .motion-delta-down,
   .motion-island-enter,

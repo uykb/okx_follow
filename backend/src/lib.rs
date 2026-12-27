@@ -65,6 +65,7 @@ pub struct AppState {
     pub live_binance_sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub public_ip_cache: Arc<tokio::sync::RwLock<(i64, Option<String>)>>,
     pub app_update_cache: Arc<tokio::sync::RwLock<(i64, Option<Value>)>>,
+    pub http_client: reqwest::Client,
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
 }
@@ -139,6 +140,12 @@ impl AppState {
         ));
         let scheduler = Arc::new(Scheduler::new(sync_service.clone()));
 
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .user_agent("OKX-Sentinel-Backend/1.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             pool,
             config,
@@ -166,6 +173,7 @@ impl AppState {
             live_binance_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             public_ip_cache: Arc::new(tokio::sync::RwLock::new((0, None))),
             app_update_cache: Arc::new(tokio::sync::RwLock::new((0, None))),
+            http_client,
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
         }

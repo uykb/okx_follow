@@ -1,48 +1,69 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { App as CapApp } from "@capacitor/app";
 import type { PluginListenerHandle } from "@capacitor/core";
 import { isNativeApp } from "@/lib/native";
 
-export function useAppActive(): boolean {
-  const [docVisible, setDocVisible] = useState(() =>
-    typeof document === "undefined" ? true : !document.hidden
-  );
-  const [nativeActive, setNativeActive] = useState(true);
+let docVisible = typeof document === "undefined" ? true : !document.hidden;
+let nativeActive = true;
+let initialized = false;
+let nativeHandle: PluginListenerHandle | null = null;
+const listeners = new Set<() => void>();
 
-  useEffect(() => {
-    const onVisibilityChange = () => {
-      setDocVisible(!document.hidden);
-    };
-    document.addEventListener("visibilitychange", onVisibilityChange);
+function notifyListeners() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
 
-    let disposed = false;
-    let handle: PluginListenerHandle | null = null;
-    if (isNativeApp()) {
-      void CapApp.addListener("appStateChange", ({ isActive }) => {
-        if (!disposed) {
-          setNativeActive(isActive);
-        }
-      })
-        .then((h) => {
-          if (disposed) {
-            void h.remove();
-          } else {
-            handle = h;
-          }
-        })
-        .catch(() => {
-          // ignore listener errors on unsupported environments
-        });
+function ensureInitialized() {
+  if (initialized || typeof document === "undefined") return;
+  initialized = true;
+
+  document.addEventListener("visibilitychange", () => {
+    const next = !document.hidden;
+    if (next !== docVisible) {
+      docVisible = next;
+      notifyListeners();
     }
+  });
 
-    return () => {
-      disposed = true;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      if (handle) {
-        void handle.remove();
+  if (isNativeApp()) {
+    void CapApp.addListener("appStateChange", ({ isActive }) => {
+      if (isActive !== nativeActive) {
+        nativeActive = isActive;
+        notifyListeners();
       }
-    };
-  }, []);
+    })
+      .then((h) => {
+        nativeHandle = h;
+      })
+      .catch(() => {
+        // ignore listener errors on unsupported environments
+      });
+  }
+}
 
+function subscribe(listener: () => void): () => void {
+  ensureInitialized();
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): boolean {
+  ensureInitialized();
   return docVisible && nativeActive;
+}
+
+export function disposeAppActiveListenerForTests(): void {
+  if (nativeHandle) {
+    void nativeHandle.remove();
+    nativeHandle = null;
+  }
+  initialized = false;
+}
+
+export function useAppActive(): boolean {
+  return useSyncExternalStore(subscribe, getSnapshot, () => true);
 }

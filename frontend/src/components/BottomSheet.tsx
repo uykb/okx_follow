@@ -66,7 +66,7 @@ export function BottomSheet({
       aria-label={title || "操作面板"}
     >
       <div
-        className={`glass-panel w-full ${maxWidthClass} rounded-t-3xl sm:rounded-2xl max-h-[88vh] flex flex-col overflow-hidden animate-sheet-in sm:animate-modal-in pb-[env(safe-area-inset-bottom)] sm:pb-0`}
+        className={`glass-panel w-full ${maxWidthClass} rounded-t-3xl sm:rounded-2xl max-h-[88dvh] flex flex-col overflow-hidden animate-sheet-in sm:animate-modal-in pb-[env(safe-area-inset-bottom)] sm:pb-0`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Drag Handle (mobile) */}

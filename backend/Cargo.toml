@@ -1,6 +1,6 @@
 [package]
 name = "okx-sentinel-backend"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "High-performance OKX CopyTrading Monitor, In-App Alert Hub, and Binance Copy-Trading Engine in Rust/Axum"
 
@@ -19,7 +19,6 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
-regex = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 dotenvy = "0.15"

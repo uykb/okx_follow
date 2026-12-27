@@ -23,7 +23,6 @@ use crate::{
     services::{
         copytrade::CopyTradeService,
         notifier::NotifierBackend,
-        risk::RiskLimitsUpdate,
         rules::CopyRuleConfig,
     },
     AppState,
@@ -279,7 +278,32 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
                     )
                 });
 
-                let _ = sqlx::query(
+            let resolved_trader_id: Option<i64> = if trader_id > 0 {
+                let exists: Option<(i64,)> = sqlx::query_as(
+                    "SELECT id FROM monitored_traders WHERE id = ?1 LIMIT 1",
+                )
+                .bind(trader_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten();
+                exists.map(|(id,)| id)
+            } else {
+                None
+            };
+            let resolved_trader_id = match resolved_trader_id {
+                Some(id) => Some(id),
+                None => sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM monitored_traders WHERE is_deleted = 0 ORDER BY id ASC LIMIT 1",
+                )
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten(),
+            };
+
+            if let Some(valid_trader_id) = resolved_trader_id {
+                if let Err(err) = sqlx::query(
                     r#"
                     INSERT INTO copy_trade_positions (
                         user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
@@ -292,7 +316,7 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
                     )
                     "#,
                 )
-                .bind(trader_id)
+                .bind(valid_trader_id)
                 .bind(&sub_pos_id)
                 .bind(&inst_id)
                 .bind(&live.symbol)
@@ -303,7 +327,21 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
                 .bind(live.notional_usd.to_string())
                 .bind(&now_str)
                 .execute(&state.pool)
-                .await;
+                .await
+                {
+                    tracing::warn!(
+                        symbol = %live.symbol,
+                        trader_id = valid_trader_id,
+                        error = %err,
+                        "reconcile_with_binance failed inserting copy_trade_position"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    symbol = %live.symbol,
+                    "reconcile_with_binance skipped inserting unmatched live position: no monitored_traders row exists"
+                );
+            }
             }
         }
     }
@@ -431,7 +469,6 @@ async fn get_copytrade_status(
         "target_trader_codes": s.binance_target_trader_codes,
         "margin_type": s.binance_margin_type,
         "notional_multiplier": s.binance_notional_multiplier,
-        "max_slippage_pct": s.binance_max_slippage_pct,
         "max_open_age_sec": s.binance_max_open_age_sec,
         "max_add_multiplier": s.binance_max_add_multiplier,
         "avg_px_drift_warn_pct": s.binance_avg_px_drift_warn_pct,
@@ -684,62 +721,6 @@ async fn get_risk_status(
         "circuit_broken_at": cfg.circuit_broken_at,
         "max_consecutive_failures": cfg.max_consecutive_failures,
         "consecutive_failures": cfg.consecutive_failures,
-        "max_single_order_usd": cfg.max_single_order_usd.to_string(),
-        "max_symbol_notional_usd": cfg.max_symbol_notional_usd.to_string(),
-        "max_total_notional_usd": cfg.max_total_notional_usd.to_string(),
-        "max_daily_loss_usd": cfg.max_daily_loss_usd.to_string(),
-        "max_hard_slippage_pct": cfg.max_hard_slippage_pct.to_string(),
-        "total_exposure_usd": total_exposure_usd.to_string(),
-        "today_realized_loss_usd": today_realized_loss_usd.to_string(),
-    }))))
-}
-
-async fn update_risk_limits(
-    State(state): State<AppState>,
-    Extension(session): Extension<AuthSession>,
-    headers: HeaderMap,
-    Json(payload): Json<RiskLimitsUpdate>,
-) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let prev = state.risk.get_config().await;
-    let before = serde_json::to_value(&prev).ok();
-
-    let updated = state
-        .risk
-        .update_limits(payload)
-        .await
-        .map_err(|e| AppError::bad_request(42200, e))?;
-    let after = serde_json::to_value(&updated).ok();
-
-    let ip = extract_client_ip(&headers);
-    record_audit_log(
-        &state.pool,
-        &session.username,
-        &session.role,
-        Some(&ip),
-        "RISK_LIMITS_UPDATE",
-        "risk",
-        Some("1"),
-        before,
-        after,
-        "SUCCESS",
-    )
-    .await;
-    state.r2_backup.trigger_sync();
-
-    let (_, total_exposure_usd, today_realized_loss_usd) =
-        state.risk.get_exposure_snapshot("").await;
-    Ok(Json(ResponseEnvelope::ok(json!({
-        "manual_paused": updated.manual_paused,
-        "circuit_broken": updated.circuit_broken,
-        "circuit_reason": updated.circuit_reason,
-        "circuit_broken_at": updated.circuit_broken_at,
-        "max_consecutive_failures": updated.max_consecutive_failures,
-        "consecutive_failures": updated.consecutive_failures,
-        "max_single_order_usd": updated.max_single_order_usd.to_string(),
-        "max_symbol_notional_usd": updated.max_symbol_notional_usd.to_string(),
-        "max_total_notional_usd": updated.max_total_notional_usd.to_string(),
-        "max_daily_loss_usd": updated.max_daily_loss_usd.to_string(),
-        "max_hard_slippage_pct": updated.max_hard_slippage_pct.to_string(),
         "total_exposure_usd": total_exposure_usd.to_string(),
         "today_realized_loss_usd": today_realized_loss_usd.to_string(),
     }))))
@@ -1074,50 +1055,13 @@ async fn update_copy_rules(
     }))))
 }
 
-async fn get_metrics_summary(
-    State(state): State<AppState>,
-) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let snap = state.metrics.snapshot();
-    let ws = state.okx_ws.status().await;
-    let pending_outbox_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_jobs WHERE status IN ('PENDING', 'RUNNING')",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
-    let dead_outbox_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD'",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(0);
-
-    Ok(Json(ResponseEnvelope::ok(json!({
-        "signal_latency_p50_ms": snap.signal_latency_p50_ms,
-        "signal_latency_p95_ms": snap.signal_latency_p95_ms,
-        "signal_latency_samples": snap.signal_latency_samples,
-        "avg_slippage_bps": snap.avg_slippage_bps,
-        "slippage_samples": snap.slippage_samples,
-        "orders_filled": snap.orders_filled,
-        "orders_failed": snap.orders_failed,
-        "orders_skipped": snap.orders_skipped,
-        "risk_rejected": snap.risk_rejected,
-        "okx_poll_errors": snap.okx_poll_errors,
-        "order_success_rate_pct": snap.order_success_rate_pct,
-        "pending_outbox_count": pending_outbox_count,
-        "dead_outbox_count": dead_outbox_count,
-        "ws_connected": ws.connected,
-        "ws_last_rx_age_sec": ws.last_rx_age_sec,
-    }))))
-}
-
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/copytrade/status", get(get_copytrade_status))
         .route("/copytrade/positions", get(list_copytrade_positions))
         .route("/copytrade/orders", get(list_copytrade_orders))
         .route("/copytrade/pending-orders", get(list_copytrade_pending_orders))
-        .route("/copytrade/risk", get(get_risk_status).put(update_risk_limits))
+        .route("/copytrade/risk", get(get_risk_status))
         .route("/copytrade/risk/pause", post(pause_copytrade))
         .route("/copytrade/risk/resume", post(resume_copytrade))
         .route("/copytrade/risk/reset-circuit", post(reset_risk_circuit))
@@ -1126,5 +1070,4 @@ pub fn router() -> Router<AppState> {
         .route("/copytrade/jobs/:id/retry", post(retry_dead_outbox_job))
         .route("/copytrade/jobs/:id", delete(dismiss_dead_outbox_job))
         .route("/copytrade/rules", get(get_copy_rules).put(update_copy_rules))
-        .route("/metrics/summary", get(get_metrics_summary))
 }

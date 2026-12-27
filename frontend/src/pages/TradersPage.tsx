@@ -33,7 +33,7 @@ export function TradersPage() {
 
   const { data: tradersData, isLoading } = useQuery({
     queryKey: ["traders"],
-    queryFn: () => api.getTraders({ page: 1, page_size: 50 }),
+    queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
     refetchInterval: appActive ? 3000 : false,
   });
 
