@@ -23,7 +23,7 @@ use crate::{
     services::{
         copytrade::CopyTradeService,
         notifier::NotifierBackend,
-        rules::CopyRuleConfig,
+        rules::{CopyRuleConfig, TraderCopyRule},
     },
     AppState,
 };
@@ -1057,6 +1057,91 @@ async fn update_copy_rules(
     }))))
 }
 
+async fn list_trader_copy_rules(
+    State(state): State<AppState>,
+) -> Result<Json<ResponseEnvelope<Vec<TraderCopyRule>>>, AppError> {
+    Ok(Json(ResponseEnvelope::ok(
+        state.rules.list_trader_rules().await,
+    )))
+}
+
+async fn upsert_trader_copy_rule(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(trader_id): Path<i64>,
+    Json(mut payload): Json<TraderCopyRule>,
+) -> Result<Json<ResponseEnvelope<TraderCopyRule>>, AppError> {
+    let exists: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(trader_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if exists.is_none() {
+        return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
+    }
+
+    payload.trader_id = trader_id;
+    let updated = state
+        .rules
+        .upsert_trader_rule(payload)
+        .await
+        .map_err(|e| AppError::bad_request(42200, e))?;
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "TRADER_RULE_UPDATE",
+        "trader_copy_rules",
+        Some(&trader_id.to_string()),
+        None,
+        serde_json::to_value(&updated).ok(),
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+
+    Ok(Json(ResponseEnvelope::ok(updated)))
+}
+
+async fn delete_trader_copy_rule(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(trader_id): Path<i64>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let deleted = state
+        .rules
+        .delete_trader_rule(trader_id)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "TRADER_RULE_DELETE",
+        "trader_copy_rules",
+        Some(&trader_id.to_string()),
+        None,
+        Some(json!({ "deleted": deleted })),
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "deleted": deleted,
+        "trader_id": trader_id,
+    }))))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/copytrade/status", get(get_copytrade_status))
@@ -1072,4 +1157,9 @@ pub fn router() -> Router<AppState> {
         .route("/copytrade/jobs/:id/retry", post(retry_dead_outbox_job))
         .route("/copytrade/jobs/:id", delete(dismiss_dead_outbox_job))
         .route("/copytrade/rules", get(get_copy_rules).put(update_copy_rules))
+        .route("/copytrade/trader-rules", get(list_trader_copy_rules))
+        .route(
+            "/copytrade/trader-rules/:trader_id",
+            axum::routing::put(upsert_trader_copy_rule).delete(delete_trader_copy_rule),
+        )
 }

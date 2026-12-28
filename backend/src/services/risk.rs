@@ -62,6 +62,10 @@ impl RiskEngine {
         self.plugins.enabled_guard_ids()
     }
 
+    pub fn is_plugin_enabled(&self, id: &str) -> bool {
+        self.plugins.is_enabled(id)
+    }
+
     pub async fn is_strategy_reserved_symbol(&self, symbol: &str) -> bool {
         self.plugins.is_strategy_reserved_symbol(symbol).await
     }

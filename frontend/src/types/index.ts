@@ -134,6 +134,11 @@ export interface CopyTradePosition {
   pending_order_id?: string | null;
   pending_status?: string | null;
   pending_expire_at?: string | null;
+  is_reversed?: boolean;
+  tp_pct?: string | null;
+  sl_pct?: string | null;
+  tp_price?: string | null;
+  sl_price?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -216,6 +221,77 @@ export interface CopyRuleUpdatePayload {
   symbol_blacklist?: string[];
 }
 
+export interface TraderCopyRule {
+  trader_id: number;
+  enabled: boolean;
+  notional_multiplier: number | null;
+  direction_filter: string | null;
+  reverse_copy: boolean;
+  take_profit_pct: number | null;
+  stop_loss_pct: number | null;
+  symbol_whitelist: string[];
+  symbol_blacklist: string[];
+}
+
+export interface MartinSlotConfig {
+  slot_id: string;
+  symbol: string;
+  base_ratio: number;
+  min_order_value: number;
+  tp_multiplier: number;
+  grid_pcts: number[];
+  safety_allocations: number[];
+  entry_timeout_secs: number;
+  tp_cooldown_secs: number;
+}
+
+export interface MartinSlotSummary {
+  slot_id: string;
+  symbol: string;
+  paused: boolean;
+  state: string;
+  state_label: string;
+  has_position: boolean;
+  unrealized_pnl: number;
+  cycle_id: number;
+  config: MartinSlotConfig;
+}
+
+export interface MartinBacktestRequest {
+  symbol?: string;
+  interval: string;
+  limit: number;
+  initial_balance: number;
+  leverage: number;
+  maker_fee_bps?: number;
+  taker_fee_bps?: number;
+  base_ratio?: number;
+  min_order_value?: number;
+  tp_multiplier?: number;
+  grid_pcts?: number[];
+  safety_allocations?: number[];
+}
+
+export interface MartinBacktestResult {
+  symbol: string;
+  interval: string;
+  bars_tested: number;
+  initial_balance: number;
+  final_equity: number;
+  net_pnl: number;
+  return_pct: number;
+  annualized_return_pct: number;
+  completed_cycles: number;
+  total_safety_fills: number;
+  max_grid_level_reached: number;
+  total_fees: number;
+  max_drawdown_pct: number;
+  max_margin_used_pct: number;
+  unclosed_pnl: number;
+  liquidated: boolean;
+  equity_curve: { time: number; equity: number }[];
+}
+
 export interface MartinPositionInfo {
   has_position: boolean;
   side: string;
@@ -262,6 +338,7 @@ export interface MartinAlertInfo {
 }
 
 export interface MartinDashboardState {
+  slot_id?: string;
   running: boolean;
   paused: boolean;
   state: "IDLE" | "WAITING_ENTRY" | "PLACING_GRID" | "IN_POSITION" | "CLOSING" | string;
@@ -276,6 +353,7 @@ export interface MartinDashboardState {
   grid: MartinGridInfo;
   fills: MartinFillInfo[];
   alerts: MartinAlertInfo[];
+  config?: MartinSlotConfig;
   updated_at: number;
 }
 

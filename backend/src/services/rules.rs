@@ -2,6 +2,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
+use crate::db::get_opt_decimal;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CopyRuleConfig {
     pub direction_filter: String,
@@ -17,6 +19,42 @@ impl Default for CopyRuleConfig {
             symbol_blacklist: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TraderCopyRule {
+    pub trader_id: i64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub notional_multiplier: Option<f64>,
+    #[serde(default)]
+    pub direction_filter: Option<String>,
+    #[serde(default)]
+    pub reverse_copy: bool,
+    #[serde(default)]
+    pub take_profit_pct: Option<f64>,
+    #[serde(default)]
+    pub stop_loss_pct: Option<f64>,
+    #[serde(default)]
+    pub symbol_whitelist: Vec<String>,
+    #[serde(default)]
+    pub symbol_blacklist: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectiveTraderRule {
+    pub notional_multiplier: Option<f64>,
+    pub direction_filter: String,
+    pub reverse_copy: bool,
+    pub take_profit_pct: Option<f64>,
+    pub stop_loss_pct: Option<f64>,
+    pub symbol_whitelist: Vec<String>,
+    pub symbol_blacklist: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,28 +157,219 @@ impl CopyRuleEngine {
         Ok(cfg)
     }
 
+    fn row_to_trader_rule(r: &sqlx::sqlite::SqliteRow) -> TraderCopyRule {
+        let whitelist_raw: String = r
+            .try_get::<String, _>("symbol_whitelist")
+            .unwrap_or_else(|_| "[]".to_string());
+        let blacklist_raw: String = r
+            .try_get::<String, _>("symbol_blacklist")
+            .unwrap_or_else(|_| "[]".to_string());
+        let dec_to_opt = |col: &str| {
+            get_opt_decimal(r, col).and_then(|d| d.to_string().parse::<f64>().ok())
+        };
+        TraderCopyRule {
+            trader_id: r.try_get("trader_id").unwrap_or(0),
+            enabled: r.try_get("enabled").unwrap_or(true),
+            notional_multiplier: dec_to_opt("notional_multiplier"),
+            direction_filter: r.try_get("direction_filter").ok().flatten(),
+            reverse_copy: r.try_get("reverse_copy").unwrap_or(false),
+            take_profit_pct: dec_to_opt("take_profit_pct"),
+            stop_loss_pct: dec_to_opt("stop_loss_pct"),
+            symbol_whitelist: Self::parse_symbol_list(&whitelist_raw),
+            symbol_blacklist: Self::parse_symbol_list(&blacklist_raw),
+        }
+    }
+
+    pub async fn list_trader_rules(&self) -> Vec<TraderCopyRule> {
+        let rows = sqlx::query("SELECT * FROM trader_copy_rules ORDER BY trader_id ASC")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        rows.iter().map(Self::row_to_trader_rule).collect()
+    }
+
+    pub async fn get_trader_rule(&self, trader_id: i64) -> Option<TraderCopyRule> {
+        let row = sqlx::query("SELECT * FROM trader_copy_rules WHERE trader_id = ?1 LIMIT 1")
+            .bind(trader_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()?;
+        Some(Self::row_to_trader_rule(&row))
+    }
+
+    pub async fn upsert_trader_rule(
+        &self,
+        mut rule: TraderCopyRule,
+    ) -> Result<TraderCopyRule, String> {
+        if rule.trader_id <= 0 {
+            return Err("trader_id must be positive".to_string());
+        }
+        if let Some(m) = rule.notional_multiplier {
+            if !m.is_finite() || !(0.01..=100.0).contains(&m) {
+                return Err("notional_multiplier must be in 0.01..=100.0".to_string());
+            }
+        }
+        if let Some(ref dir) = rule.direction_filter {
+            let norm = dir.trim().to_ascii_uppercase();
+            if norm.is_empty() {
+                rule.direction_filter = None;
+            } else if matches!(norm.as_str(), "BOTH" | "LONG_ONLY" | "SHORT_ONLY") {
+                rule.direction_filter = Some(norm);
+            } else {
+                return Err("direction_filter must be BOTH, LONG_ONLY, or SHORT_ONLY".to_string());
+            }
+        }
+        for (label, opt) in [
+            ("take_profit_pct", rule.take_profit_pct),
+            ("stop_loss_pct", rule.stop_loss_pct),
+        ] {
+            if let Some(v) = opt {
+                if !v.is_finite() || !(0.1..=500.0).contains(&v) {
+                    return Err(format!("{label} must be in 0.1..=500.0"));
+                }
+            }
+        }
+
+        rule.symbol_whitelist = Self::normalize_symbols(rule.symbol_whitelist);
+        rule.symbol_blacklist = Self::normalize_symbols(rule.symbol_blacklist);
+        let wl_json =
+            serde_json::to_string(&rule.symbol_whitelist).unwrap_or_else(|_| "[]".to_string());
+        let bl_json =
+            serde_json::to_string(&rule.symbol_blacklist).unwrap_or_else(|_| "[]".to_string());
+        let now_str = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            INSERT INTO trader_copy_rules (
+                trader_id, enabled, notional_multiplier, direction_filter,
+                reverse_copy, take_profit_pct, stop_loss_pct,
+                symbol_whitelist, symbol_blacklist, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(trader_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                notional_multiplier = excluded.notional_multiplier,
+                direction_filter = excluded.direction_filter,
+                reverse_copy = excluded.reverse_copy,
+                take_profit_pct = excluded.take_profit_pct,
+                stop_loss_pct = excluded.stop_loss_pct,
+                symbol_whitelist = excluded.symbol_whitelist,
+                symbol_blacklist = excluded.symbol_blacklist,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(rule.trader_id)
+        .bind(rule.enabled)
+        .bind(rule.notional_multiplier.map(|v| format!("{v:.4}")))
+        .bind(rule.direction_filter.as_deref())
+        .bind(rule.reverse_copy)
+        .bind(rule.take_profit_pct.map(|v| format!("{v:.4}")))
+        .bind(rule.stop_loss_pct.map(|v| format!("{v:.4}")))
+        .bind(&wl_json)
+        .bind(&bl_json)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("Failed saving trader copy rule: {e}"))?;
+
+        Ok(rule)
+    }
+
+    pub async fn delete_trader_rule(&self, trader_id: i64) -> Result<bool, String> {
+        let res = sqlx::query("DELETE FROM trader_copy_rules WHERE trader_id = ?1")
+            .bind(trader_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("Failed deleting trader copy rule: {e}"))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn resolve_for_trader(&self, trader_id: i64) -> EffectiveTraderRule {
+        let global = self.get_config().await;
+        let Some(ov) = self.get_trader_rule(trader_id).await.filter(|r| r.enabled) else {
+            return EffectiveTraderRule {
+                notional_multiplier: None,
+                direction_filter: global.direction_filter,
+                reverse_copy: false,
+                take_profit_pct: None,
+                stop_loss_pct: None,
+                symbol_whitelist: global.symbol_whitelist,
+                symbol_blacklist: global.symbol_blacklist,
+            };
+        };
+
+        let mut merged_bl = global.symbol_blacklist;
+        for sym in ov.symbol_blacklist {
+            if !merged_bl.contains(&sym) {
+                merged_bl.push(sym);
+            }
+        }
+        let wl = if !ov.symbol_whitelist.is_empty() {
+            ov.symbol_whitelist
+        } else {
+            global.symbol_whitelist
+        };
+        EffectiveTraderRule {
+            notional_multiplier: ov.notional_multiplier,
+            direction_filter: ov.direction_filter.unwrap_or(global.direction_filter),
+            reverse_copy: ov.reverse_copy,
+            take_profit_pct: ov.take_profit_pct,
+            stop_loss_pct: ov.stop_loss_pct,
+            symbol_whitelist: wl,
+            symbol_blacklist: merged_bl,
+        }
+    }
+
+    fn evaluate_against(
+        direction_filter: &str,
+        whitelist: &[String],
+        blacklist: &[String],
+        binance_symbol: &str,
+        pos_side: &str,
+    ) -> RuleVerdict {
+        let sym = binance_symbol.trim().to_uppercase();
+        if blacklist.iter().any(|s| s == &sym) {
+            return RuleVerdict::Skip(format!("Symbol {sym} is in copy rule blacklist"));
+        }
+        if !whitelist.is_empty() && !whitelist.iter().any(|s| s == &sym) {
+            return RuleVerdict::Skip(format!("Symbol {sym} is not in copy rule whitelist"));
+        }
+        let is_long = pos_side.eq_ignore_ascii_case("long");
+        let is_short = pos_side.eq_ignore_ascii_case("short");
+        if direction_filter == "LONG_ONLY" && is_short {
+            return RuleVerdict::Skip("Direction filter is LONG_ONLY".to_string());
+        }
+        if direction_filter == "SHORT_ONLY" && is_long {
+            return RuleVerdict::Skip("Direction filter is SHORT_ONLY".to_string());
+        }
+        RuleVerdict::Allow
+    }
+
     /// Evaluate copy rules for OPEN / ADD entries only. REDUCE / CLOSE must never call this.
     pub async fn evaluate_entry(&self, binance_symbol: &str, pos_side: &str) -> RuleVerdict {
         let cfg = self.get_config().await;
-        let sym = binance_symbol.trim().to_uppercase();
+        Self::evaluate_against(
+            &cfg.direction_filter,
+            &cfg.symbol_whitelist,
+            &cfg.symbol_blacklist,
+            binance_symbol,
+            pos_side,
+        )
+    }
 
-        if cfg.symbol_blacklist.iter().any(|s| s == &sym) {
-            return RuleVerdict::Skip(format!("Symbol {sym} is in copy rule blacklist"));
-        }
-
-        if !cfg.symbol_whitelist.is_empty() && !cfg.symbol_whitelist.iter().any(|s| s == &sym) {
-            return RuleVerdict::Skip(format!("Symbol {sym} is not in copy rule whitelist"));
-        }
-
-        let is_long = pos_side.eq_ignore_ascii_case("long");
-        let is_short = pos_side.eq_ignore_ascii_case("short");
-        if cfg.direction_filter == "LONG_ONLY" && is_short {
-            return RuleVerdict::Skip("Direction filter is LONG_ONLY".to_string());
-        }
-        if cfg.direction_filter == "SHORT_ONLY" && is_long {
-            return RuleVerdict::Skip("Direction filter is SHORT_ONLY".to_string());
-        }
-
-        RuleVerdict::Allow
+    pub async fn evaluate_entry_for_trader(
+        &self,
+        trader_id: i64,
+        binance_symbol: &str,
+        effective_pos_side: &str,
+    ) -> RuleVerdict {
+        let eff = self.resolve_for_trader(trader_id).await;
+        Self::evaluate_against(
+            &eff.direction_filter,
+            &eff.symbol_whitelist,
+            &eff.symbol_blacklist,
+            binance_symbol,
+            effective_pos_side,
+        )
     }
 }

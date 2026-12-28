@@ -32,6 +32,7 @@ use crate::{
         copytrade::CopyTradeService,
         locks::SymbolLockRegistry,
         martin::MartinStrategyService,
+        martin_manager::MartinSlotManager,
         metrics::MetricsRegistry,
         notifier::AppNotifier,
         outbox::OutboxWorker,
@@ -63,6 +64,7 @@ pub struct AppState {
     pub r2_backup: Arc<R2BackupService>,
     pub copytrade: Arc<CopyTradeService>,
     pub martin: Arc<MartinStrategyService>,
+    pub martin_manager: Arc<MartinSlotManager>,
     pub sync_service: Arc<SyncService>,
     pub scheduler: Arc<Scheduler>,
     pub login_limiter: Arc<LoginRateLimiter>,
@@ -142,7 +144,15 @@ impl AppState {
             )
             .with_user_stream(user_stream.clone()),
         );
-        plugins.register_strategy_provider(martin.clone());
+        let martin_manager = MartinSlotManager::new(
+            pool.clone(),
+            config.clone(),
+            binance.clone(),
+            notifier.clone(),
+            user_stream.clone(),
+            martin.clone(),
+        );
+        plugins.register_strategy_provider(martin_manager.clone());
         let sync_service = Arc::new(SyncService::with_config(
             pool.clone(),
             config.clone(),
@@ -182,6 +192,7 @@ impl AppState {
             r2_backup,
             copytrade,
             martin,
+            martin_manager,
             sync_service,
             scheduler,
             login_limiter: Arc::new(LoginRateLimiter::default()),

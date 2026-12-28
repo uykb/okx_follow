@@ -272,6 +272,19 @@ impl PluginRegistry {
             validator: None,
         });
 
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "risk.local_tpsl_monitor".to_string(),
+                kind: PluginKind::RiskGuard,
+                name: "本地止盈止损".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: false,
+            },
+            default_config: json!({}),
+            validator: None,
+        });
+
         reg
     }
 

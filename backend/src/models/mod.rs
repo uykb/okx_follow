@@ -152,6 +152,16 @@ pub struct CopyTradePosition {
     pub pending_order_id: Option<String>,
     pub pending_status: Option<String>,
     pub pending_expire_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_reversed: bool,
+    #[serde(default)]
+    pub tp_pct: Option<Decimal>,
+    #[serde(default)]
+    pub sl_pct: Option<Decimal>,
+    #[serde(default)]
+    pub tp_price: Option<Decimal>,
+    #[serde(default)]
+    pub sl_price: Option<Decimal>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

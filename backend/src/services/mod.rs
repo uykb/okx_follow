@@ -2,6 +2,8 @@ pub mod copytrade;
 pub mod detector;
 pub mod locks;
 pub mod martin;
+pub mod martin_backtest;
+pub mod martin_manager;
 pub mod metrics;
 pub mod notifier;
 pub mod outbox;

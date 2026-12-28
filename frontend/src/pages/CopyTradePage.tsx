@@ -18,6 +18,7 @@ import {
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
 import { confirmBiometricIfEnabled } from "@/lib/native";
 import { BottomSheet } from "@/components/BottomSheet";
+import { TraderRulesPanel } from "@/components/TraderRulesPanel";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
@@ -66,6 +67,7 @@ export function CopyTradePage() {
   const [tab, setTab] = useState<"positions" | "pending" | "orders">("positions");
   const [posStatus, setPosStatus] = useState<string>("all");
   const [showRuleEditor, setShowRuleEditor] = useState(false);
+  const [ruleTab, setRuleTab] = useState<"global" | "trader">("global");
   const [showDeadJobsSheet, setShowDeadJobsSheet] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmActionType | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
@@ -600,17 +602,43 @@ export function CopyTradePage() {
         </div>
 
         {showRuleEditor && (
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              updateRulesMutation.mutate({
-                direction_filter: ruleForm.direction_filter,
-                symbol_whitelist: ruleForm.symbol_whitelist,
-                symbol_blacklist: ruleForm.symbol_blacklist,
-              });
-            }}
-            className="animate-fade-in rounded-xl bg-surface-subtle/80 border border-surface-border p-3.5 space-y-3 text-xs"
-          >
+          <div className="animate-fade-in rounded-xl bg-surface-subtle/80 border border-surface-border p-3.5 space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { id: "global", label: "全局规则" },
+                  { id: "trader", label: "交易员规则" },
+                ] as const
+              ).map((rt) => (
+                <button
+                  key={rt.id}
+                  type="button"
+                  onClick={() => setRuleTab(rt.id)}
+                  className={`py-1.5 rounded-lg font-semibold border transition-colors ${
+                    ruleTab === rt.id
+                      ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                      : "bg-surface text-gray-600 dark:text-gray-300 border-surface-border"
+                  }`}
+                >
+                  {rt.label}
+                </button>
+              ))}
+            </div>
+
+            {ruleTab === "trader" ? (
+              <TraderRulesPanel traders={tradersData?.items || []} />
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  updateRulesMutation.mutate({
+                    direction_filter: ruleForm.direction_filter,
+                    symbol_whitelist: ruleForm.symbol_whitelist,
+                    symbol_blacklist: ruleForm.symbol_blacklist,
+                  });
+                }}
+                className="space-y-3"
+              >
             {/* Segmented direction chips */}
             <div className="space-y-1.5">
               <span className="text-gray-500 dark:text-gray-400 block font-medium">
@@ -769,7 +797,9 @@ export function CopyTradePage() {
                 {updateRulesMutation.isPending ? "保存中..." : "保存规则"}
               </button>
             </div>
-          </form>
+              </form>
+            )}
+          </div>
         )}
       </div>
 
@@ -950,6 +980,21 @@ export function CopyTradePage() {
                         >
                           {isOpen ? "OPEN" : "已平仓"}
                         </span>
+                        {p.is_reversed && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold border bg-[#fef9e8] text-[#b45309] border-[#fde68a] dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30">
+                            反向
+                          </span>
+                        )}
+                        {p.tp_pct && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
+                            TP {parseFloat(p.tp_pct)}%
+                          </span>
+                        )}
+                        {p.sl_pct && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono border bg-[#fef1f2] text-[#e11d48] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30">
+                            SL {parseFloat(p.sl_pct)}%
+                          </span>
+                        )}
                       </div>
                       {p.inst_id && (
                         <div className="text-[11px] font-mono text-gray-400 mt-0.5">

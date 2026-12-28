@@ -13,8 +13,12 @@ import {
   DeadOutboxJob,
   ExchangeTestResponse,
   HealthResponse,
+  MartinBacktestRequest,
+  MartinBacktestResult,
   MartinDashboardState,
   MartinKlineBar,
+  MartinSlotConfig,
+  MartinSlotSummary,
   NotificationEvent,
   PageResult,
   PluginItem,
@@ -26,6 +30,7 @@ import {
   RuntimeSettings,
   SystemDiagnostics,
   Trader,
+  TraderCopyRule,
   TraderCreatePayload,
   TraderPositionsData,
   TraderUpdatePayload,
@@ -603,33 +608,88 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getMartinState: () => request<MartinDashboardState>("/api/v1/martin/state"),
+  getTraderCopyRules: () => request<TraderCopyRule[]>("/api/v1/copytrade/trader-rules"),
 
-  getMartinKlines: (interval = "1h", limit = 200) =>
-    request<MartinKlineBar[]>(
-      `/api/v1/martin/klines?interval=${encodeURIComponent(interval)}&limit=${limit}`
+  upsertTraderCopyRule: (traderId: number, payload: TraderCopyRule) =>
+    request<TraderCopyRule>(`/api/v1/copytrade/trader-rules/${traderId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTraderCopyRule: (traderId: number) =>
+    request<{ deleted: boolean; trader_id: number }>(
+      `/api/v1/copytrade/trader-rules/${traderId}`,
+      { method: "DELETE" }
     ),
 
-  pauseMartin: () =>
-    request<{ paused: boolean }>("/api/v1/martin/pause", {
+  getMartinSlots: () => request<MartinSlotSummary[]>("/api/v1/martin/slots"),
+
+  createMartinSlot: (cfg: MartinSlotConfig) =>
+    request<MartinSlotSummary>("/api/v1/martin/slots", {
       method: "POST",
+      body: JSON.stringify(cfg),
     }),
 
-  resumeMartin: () =>
-    request<{ paused: boolean }>("/api/v1/martin/resume", {
-      method: "POST",
+  updateMartinSlot: (slotId: string, cfg: MartinSlotConfig) =>
+    request<MartinSlotSummary>(`/api/v1/martin/slots/${encodeURIComponent(slotId)}`, {
+      method: "PUT",
+      body: JSON.stringify(cfg),
     }),
 
-  emergencyCloseMartin: () =>
+  deleteMartinSlot: (slotId: string) =>
+    request<{ deleted: boolean; slot_id: string }>(
+      `/api/v1/martin/slots/${encodeURIComponent(slotId)}`,
+      { method: "DELETE" }
+    ),
+
+  runMartinBacktest: (payload: MartinBacktestRequest) =>
+    request<MartinBacktestResult>("/api/v1/martin/backtest", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getMartinState: (slot?: string) =>
+    request<MartinDashboardState>(
+      slot
+        ? `/api/v1/martin/state?slot=${encodeURIComponent(slot)}`
+        : "/api/v1/martin/state"
+    ),
+
+  getMartinKlines: (interval = "1h", limit = 200, slot?: string) => {
+    const qs = new URLSearchParams({ interval, limit: String(limit) });
+    if (slot) qs.set("slot", slot);
+    return request<MartinKlineBar[]>(`/api/v1/martin/klines?${qs.toString()}`);
+  },
+
+  pauseMartin: (slot?: string) =>
+    request<{ paused: boolean }>(
+      slot
+        ? `/api/v1/martin/pause?slot=${encodeURIComponent(slot)}`
+        : "/api/v1/martin/pause",
+      { method: "POST" }
+    ),
+
+  resumeMartin: (slot?: string) =>
+    request<{ paused: boolean }>(
+      slot
+        ? `/api/v1/martin/resume?slot=${encodeURIComponent(slot)}`
+        : "/api/v1/martin/resume",
+      { method: "POST" }
+    ),
+
+  emergencyCloseMartin: (slot?: string) =>
     request<{
       symbol: string;
       cancelled_orders: number;
       closed_qty: string;
       close_price: string;
       paused: boolean;
-    }>("/api/v1/martin/emergency-close", {
-      method: "POST",
-    }),
+    }>(
+      slot
+        ? `/api/v1/martin/emergency-close?slot=${encodeURIComponent(slot)}`
+        : "/api/v1/martin/emergency-close",
+      { method: "POST" }
+    ),
 
   getPlugins: () => request<PluginItem[]>("/api/v1/plugins"),
 

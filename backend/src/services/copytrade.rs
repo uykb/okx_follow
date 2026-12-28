@@ -116,6 +116,36 @@ impl CopyTradeService {
         }
     }
 
+    pub fn compute_tp_sl_prices(
+        side: &str,
+        entry_price: Decimal,
+        tp_pct: Option<Decimal>,
+        sl_pct: Option<Decimal>,
+    ) -> (Option<Decimal>, Option<Decimal>) {
+        if entry_price <= Decimal::ZERO {
+            return (None, None);
+        }
+        let hundred = Decimal::from(100);
+        let is_short = side.eq_ignore_ascii_case("short") || side.eq_ignore_ascii_case("SELL");
+        let tp_price = tp_pct.filter(|&p| p > Decimal::ZERO).map(|p| {
+            let ratio = p / hundred;
+            if is_short {
+                (entry_price * (Decimal::ONE - ratio)).max(Decimal::ZERO)
+            } else {
+                entry_price * (Decimal::ONE + ratio)
+            }
+        });
+        let sl_price = sl_pct.filter(|&p| p > Decimal::ZERO).map(|p| {
+            let ratio = p / hundred;
+            if is_short {
+                entry_price * (Decimal::ONE + ratio)
+            } else {
+                (entry_price * (Decimal::ONE - ratio)).max(Decimal::ZERO)
+            }
+        });
+        (tp_price, sl_price)
+    }
+
     pub fn is_favorable_price(
         order_side: &str,
         okx_price: Decimal,
@@ -568,9 +598,24 @@ impl CopyTradeService {
             tracing::error!(symbol = %binance_symbol, "Cannot get symbol rules");
             return;
         };
+        let eff_rule = self.rules.resolve_for_trader(event.trader_id).await;
+        let raw_side_lower = event.pos_side.to_lowercase();
+        let base_side = if raw_side_lower == "short" || raw_side_lower == "net" {
+            "short"
+        } else {
+            "long"
+        };
+        let effective_pos_side = if eff_rule.reverse_copy {
+            if base_side == "short" { "long" } else { "short" }
+        } else {
+            base_side
+        };
+        let tp_pct_dec = eff_rule.take_profit_pct.and_then(Decimal::from_f64_retain);
+        let sl_pct_dec = eff_rule.stop_loss_pct.and_then(Decimal::from_f64_retain);
+
         if let RuleVerdict::Skip(reason) = self
             .rules
-            .evaluate_entry(binance_symbol, &event.pos_side)
+            .evaluate_entry_for_trader(event.trader_id, binance_symbol, effective_pos_side)
             .await
         {
             tracing::warn!(symbol = %binance_symbol, reason = %reason, "Copy rule skipped open/add signal");
@@ -593,8 +638,10 @@ impl CopyTradeService {
             .await;
             return;
         }
-        let mult = Decimal::from_f64_retain(cfg.binance_notional_multiplier)
-            .unwrap_or(Decimal::from(10));
+        let mult_f64 = eff_rule
+            .notional_multiplier
+            .unwrap_or(cfg.binance_notional_multiplier);
+        let mult = Decimal::from_f64_retain(mult_f64).unwrap_or(Decimal::from(10));
         let base_notional = rules.min_notional * mult;
 
         self.okx_ws
@@ -632,8 +679,7 @@ impl CopyTradeService {
             return;
         }
 
-        let pos_side_lower = event.pos_side.to_lowercase();
-        let order_side = if pos_side_lower == "short" || pos_side_lower == "net" {
+        let order_side = if effective_pos_side == "short" {
             "SELL"
         } else {
             "BUY"
@@ -731,7 +777,7 @@ impl CopyTradeService {
         let risk_ctx = crate::plugins::RiskCheckContext {
             trader_id: event.trader_id,
             binance_symbol: binance_symbol.to_string(),
-            pos_side: event.pos_side.clone(),
+            pos_side: effective_pos_side.to_string(),
             order_side: order_side.to_string(),
             order_notional_usd: total_qty * sizing_price,
             reduce_only: false,
@@ -863,16 +909,28 @@ impl CopyTradeService {
                     avg_px
                 };
                 let new_notional = total_pos_qty * weighted_px;
+                let (tp_px, sl_px) = Self::compute_tp_sl_prices(
+                    &existing.side,
+                    weighted_px,
+                    existing.tp_pct.or(tp_pct_dec),
+                    existing.sl_pct.or(sl_pct_dec),
+                );
                 let _ = sqlx::query(
                     r#"
                     UPDATE copy_trade_positions
-                    SET binance_qty = ?1, open_price = ?2, notional_usd = ?3, updated_at = ?4
-                    WHERE id = ?5
+                    SET binance_qty = ?1, open_price = ?2, notional_usd = ?3,
+                        tp_pct = ?4, sl_pct = ?5, tp_price = ?6, sl_price = ?7,
+                        updated_at = ?8
+                    WHERE id = ?9
                     "#,
                 )
                 .bind(total_pos_qty.to_string())
                 .bind(weighted_px.to_string())
                 .bind(new_notional.to_string())
+                .bind(existing.tp_pct.or(tp_pct_dec).map(|d| d.to_string()))
+                .bind(existing.sl_pct.or(sl_pct_dec).map(|d| d.to_string()))
+                .bind(tp_px.map(|d| d.to_string()))
+                .bind(sl_px.map(|d| d.to_string()))
                 .bind(&now_str)
                 .bind(existing.id)
                 .execute(&self.pool)
@@ -880,16 +938,20 @@ impl CopyTradeService {
                 weighted_px
             } else {
                 let side_label = if order_side == "SELL" { "short" } else { "long" };
+                let (tp_px, sl_px) =
+                    Self::compute_tp_sl_prices(side_label, avg_px, tp_pct_dec, sl_pct_dec);
                 let _ = sqlx::query(
                     r#"
                     INSERT INTO copy_trade_positions (
                         user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
                         side, binance_qty, open_price, leverage, notional_usd,
-                        status, created_at, updated_at, is_deleted
+                        status, is_reversed, tp_pct, sl_pct, tp_price, sl_price,
+                        created_at, updated_at, is_deleted
                     ) VALUES (
                         'default', ?1, ?2, ?3, ?4,
                         ?5, ?6, ?7, ?8, ?9,
-                        'open', ?10, ?10, 0
+                        'open', ?10, ?11, ?12, ?13, ?14,
+                        ?15, ?15, 0
                     )
                     "#,
                 )
@@ -902,6 +964,11 @@ impl CopyTradeService {
                 .bind(avg_px.to_string())
                 .bind(actual_leverage)
                 .bind(real_notional.to_string())
+                .bind(eff_rule.reverse_copy)
+                .bind(tp_pct_dec.map(|d| d.to_string()))
+                .bind(sl_pct_dec.map(|d| d.to_string()))
+                .bind(tp_px.map(|d| d.to_string()))
+                .bind(sl_px.map(|d| d.to_string()))
                 .bind(&now_str)
                 .execute(&self.pool)
                 .await;
@@ -2472,5 +2539,165 @@ impl CopyTradeService {
             "closed": closed_symbols,
             "failed": failed_symbols,
         }))
+    }
+
+    /// Monitor open copy-trade positions with local TP/SL prices and close immediately on trigger.
+    pub async fn check_local_tp_sl_triggers(&self) -> usize {
+        if !self.risk.is_plugin_enabled("risk.local_tpsl_monitor") {
+            return 0;
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_positions
+            WHERE status = 'open' AND is_deleted = 0
+              AND (tp_price IS NOT NULL OR sl_price IS NOT NULL)
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        if rows.is_empty() {
+            return 0;
+        }
+
+        let mut triggered = 0usize;
+        for row in &rows {
+            let pos = row_to_copy_position(row);
+            let live_px = match self.okx_ws.get_price(&pos.inst_id).await {
+                Some(p) if p > Decimal::ZERO => p,
+                _ => match self.binance.get_symbol_price(&pos.binance_symbol).await {
+                    Some(p) if p > Decimal::ZERO => p,
+                    _ => continue,
+                },
+            };
+
+            let is_short = pos.side.eq_ignore_ascii_case("short");
+            let hit_tp = pos.tp_price.map(|tp| {
+                if is_short { live_px <= tp } else { live_px >= tp }
+            }).unwrap_or(false);
+            let hit_sl = pos.sl_price.map(|sl| {
+                if is_short { live_px >= sl } else { live_px <= sl }
+            }).unwrap_or(false);
+
+            if !hit_tp && !hit_sl {
+                continue;
+            }
+            let action = if hit_tp { "LOCAL_TP" } else { "LOCAL_SL" };
+            let lock = self.get_symbol_lock(&pos.binance_symbol).await;
+            let _guard = lock.lock().await;
+
+            // Cancel pending legs first
+            let _ = self
+                .pending_service
+                .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+                .await;
+
+            let step_size = self
+                .binance
+                .get_symbol_rules(&pos.binance_symbol)
+                .await
+                .map(|r| r.step_size)
+                .unwrap_or(Decimal::ZERO);
+
+            let close_qty_raw = match self.fetch_live_position_with_retry(&pos.binance_symbol).await {
+                Ok(Some((amt, _))) => amt.abs().min(pos.binance_qty),
+                Ok(None) => pos.binance_qty,
+                Err(_) => continue,
+            };
+            let close_qty = if step_size > Decimal::ZERO {
+                format_quantity(close_qty_raw, step_size).max(close_qty_raw)
+            } else {
+                close_qty_raw
+            };
+            if close_qty <= Decimal::ZERO {
+                continue;
+            }
+            let close_side = if is_short { "BUY" } else { "SELL" };
+            let cid = make_client_order_id(
+                if hit_tp { "ltp" } else { "lsl" },
+                &format!("{}_{}", pos.id, Utc::now().timestamp()),
+            );
+
+            let res = self
+                .place_reduce_only_market_with_retry(
+                    &pos.binance_symbol,
+                    close_side,
+                    close_qty,
+                    Some(&cid),
+                )
+                .await;
+            if !res.success {
+                tracing::error!(
+                    symbol = %pos.binance_symbol,
+                    action,
+                    error = ?res.error,
+                    "Local TP/SL market close failed"
+                );
+                continue;
+            }
+
+            let fill_px = res
+                .data
+                .get("avgPrice")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Decimal::from_str(s).ok())
+                .filter(|&p| p > Decimal::ZERO)
+                .unwrap_or(live_px);
+            let pnl = if is_short {
+                (pos.open_price - fill_px) * close_qty
+            } else {
+                (fill_px - pos.open_price) * close_qty
+            };
+            let now_str = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_positions
+                SET status = 'closed', close_price = ?1, realized_pnl = ?2,
+                    closed_at = ?3, updated_at = ?3
+                WHERE id = ?4
+                "#,
+            )
+            .bind(fill_px.to_string())
+            .bind(pnl.to_string())
+            .bind(&now_str)
+            .bind(pos.id)
+            .execute(&self.pool)
+            .await;
+
+            self.insert_order_log(
+                pos.trader_id,
+                &pos.sub_pos_id,
+                action,
+                &pos.binance_symbol,
+                res.data.get("orderId").and_then(|v| v.as_str()),
+                Some(&cid),
+                close_side,
+                close_qty,
+                Some(fill_px),
+                Some(close_qty * fill_px),
+                "FILLED",
+                None,
+                &res.data,
+            )
+            .await;
+
+            let title = if hit_tp { "本地止盈成交" } else { "本地止损成交" };
+            let body = format!(
+                "{} {} @ {:.4} | PnL {:.2}U",
+                pos.binance_symbol, close_side, fill_px, pnl
+            );
+            self.notifier
+                .send_structured_alert(
+                    "copytrade",
+                    if hit_tp { "info" } else { "warning" },
+                    title,
+                    &body,
+                )
+                .await;
+            triggered += 1;
+        }
+        triggered
     }
 }

@@ -341,7 +341,30 @@ async fn main() {
     );
     state.pending_service.spawn_background(bg_cancel.clone());
     state.outbox.spawn_background(bg_cancel.clone());
-    state.martin.spawn_background(bg_cancel.clone());
+    state
+        .martin_manager
+        .load_and_spawn_slots(bg_cancel.clone())
+        .await;
+
+    {
+        let tpsl_state = state.clone();
+        let tpsl_token = bg_cancel.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tpsl_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        if tpsl_state.config.boot_mode() != BootMode::Ready {
+                            continue;
+                        }
+                        let _ = tpsl_state.copytrade.check_local_tp_sl_triggers().await;
+                    }
+                }
+            }
+        });
+    }
 
     if config_store.boot_mode() == BootMode::Ready && state.binance.has_credentials() {
         if let Ok(true) = state.binance.check_position_mode_dual().await {
@@ -414,7 +437,7 @@ async fn main() {
         .expect("Failed to bind TCP listener");
 
     let scheduler_for_shutdown = state.scheduler.clone();
-    let martin_for_shutdown = state.martin.clone();
+    let martin_for_shutdown = state.martin_manager.clone();
     let bg_cancel_for_shutdown = bg_cancel.clone();
     let r2_for_shutdown = state.r2_backup.clone();
     let config_for_shutdown = state.config.clone();

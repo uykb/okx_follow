@@ -139,8 +139,105 @@ pub struct MartinAlertInfo {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MartinSlotConfig {
+    #[serde(default = "default_slot_id")]
+    pub slot_id: String,
+    pub symbol: String,
+    #[serde(default = "default_base_ratio")]
+    pub base_ratio: f64,
+    #[serde(default = "default_min_order_value")]
+    pub min_order_value: f64,
+    #[serde(default = "default_tp_multiplier")]
+    pub tp_multiplier: f64,
+    #[serde(default = "default_grid_pcts")]
+    pub grid_pcts: Vec<f64>,
+    #[serde(default = "default_safety_allocations")]
+    pub safety_allocations: Vec<f64>,
+    #[serde(default = "default_entry_timeout_secs")]
+    pub entry_timeout_secs: u64,
+    #[serde(default = "default_tp_cooldown_secs")]
+    pub tp_cooldown_secs: i64,
+}
+
+fn default_slot_id() -> String {
+    "default".to_string()
+}
+fn default_base_ratio() -> f64 {
+    0.06
+}
+fn default_min_order_value() -> f64 {
+    6.0
+}
+fn default_tp_multiplier() -> f64 {
+    1.008
+}
+fn default_grid_pcts() -> Vec<f64> {
+    vec![1.0, 1.0, 1.0, 1.1, 2.1, 2.2, 4.5, 4.8, 7.7]
+}
+fn default_safety_allocations() -> Vec<f64> {
+    vec![0.03, 0.03, 0.05, 0.05, 0.18, 0.32, 0.567, 0.578, 1.16]
+}
+fn default_entry_timeout_secs() -> u64 {
+    ENTRY_TIMEOUT_SECS
+}
+fn default_tp_cooldown_secs() -> i64 {
+    TP_COOLDOWN_SECS
+}
+
+impl MartinSlotConfig {
+    pub fn default_hype() -> Self {
+        Self {
+            slot_id: default_slot_id(),
+            symbol: MARTIN_SYMBOL.to_string(),
+            base_ratio: default_base_ratio(),
+            min_order_value: default_min_order_value(),
+            tp_multiplier: default_tp_multiplier(),
+            grid_pcts: default_grid_pcts(),
+            safety_allocations: default_safety_allocations(),
+            entry_timeout_secs: default_entry_timeout_secs(),
+            tp_cooldown_secs: default_tp_cooldown_secs(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let sym = self.symbol.trim().to_uppercase();
+        if sym.len() < 5 || !sym.ends_with("USDT") || !sym.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("symbol must be an uppercase alphanumeric USDT perpetual (e.g. SOLUSDT)".to_string());
+        }
+        if !self.base_ratio.is_finite() || !(0.005..=0.5).contains(&self.base_ratio) {
+            return Err("base_ratio must be in 0.005..=0.5".to_string());
+        }
+        if !self.min_order_value.is_finite() || self.min_order_value < 5.0 {
+            return Err("min_order_value must be >= 5.0".to_string());
+        }
+        if !self.tp_multiplier.is_finite() || !(1.001..=1.20).contains(&self.tp_multiplier) {
+            return Err("tp_multiplier must be in 1.001..=1.20".to_string());
+        }
+        if self.grid_pcts.is_empty() || self.grid_pcts.len() > 15 {
+            return Err("grid_pcts length must be in 1..=15".to_string());
+        }
+        if self.grid_pcts.len() != self.safety_allocations.len() {
+            return Err("grid_pcts and safety_allocations must have equal length".to_string());
+        }
+        if self.grid_pcts.iter().any(|p| !p.is_finite() || *p <= 0.0 || *p > 50.0) {
+            return Err("grid_pcts items must be in (0, 50]".to_string());
+        }
+        if self.safety_allocations.iter().any(|a| !a.is_finite() || *a <= 0.0 || *a > 10.0) {
+            return Err("safety_allocations items must be in (0, 10]".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn max_safety_orders(&self) -> usize {
+        self.grid_pcts.len()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MartinDashboardState {
+    #[serde(default = "default_slot_id")]
+    pub slot_id: String,
     pub running: bool,
     pub paused: bool,
     pub state: String,
@@ -155,6 +252,7 @@ pub struct MartinDashboardState {
     pub grid: MartinGridInfo,
     pub fills: Vec<MartinFillInfo>,
     pub alerts: Vec<MartinAlertInfo>,
+    pub config: MartinSlotConfig,
     pub updated_at: i64,
 }
 
@@ -213,6 +311,7 @@ pub struct MartinStrategyService {
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     user_stream: Option<Arc<BinanceUserStreamHub>>,
+    slot_config: std::sync::RwLock<MartinSlotConfig>,
     state_mu: RwLock<MartinRuntimeState>,
     grid_mu: Mutex<()>,
     tp_mu: Mutex<()>,
@@ -231,6 +330,7 @@ impl MartinStrategyService {
             binance,
             notifier,
             user_stream: None,
+            slot_config: std::sync::RwLock::new(MartinSlotConfig::default_hype()),
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
             tp_mu: Mutex::new(()),
@@ -244,12 +344,27 @@ impl MartinStrategyService {
         binance: Arc<dyn BinanceApi>,
         notifier: Arc<dyn NotifierBackend>,
     ) -> Self {
+        Self::with_slot_config(pool, config, binance, notifier, MartinSlotConfig::default_hype())
+    }
+
+    pub fn with_slot_config(
+        pool: SqlitePool,
+        config: Arc<crate::config_store::ConfigStore>,
+        binance: Arc<dyn BinanceApi>,
+        notifier: Arc<dyn NotifierBackend>,
+        mut slot_cfg: MartinSlotConfig,
+    ) -> Self {
+        slot_cfg.symbol = slot_cfg.symbol.trim().to_uppercase();
+        if slot_cfg.slot_id.trim().is_empty() {
+            slot_cfg.slot_id = default_slot_id();
+        }
         Self {
             pool,
             config: Some(config),
             binance,
             notifier,
             user_stream: None,
+            slot_config: std::sync::RwLock::new(slot_cfg),
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
             tp_mu: Mutex::new(()),
@@ -260,6 +375,45 @@ impl MartinStrategyService {
     pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
         self.user_stream = Some(user_stream);
         self
+    }
+
+    pub fn slot_id(&self) -> String {
+        self.slot_config.read().unwrap().slot_id.clone()
+    }
+
+    pub fn symbol(&self) -> String {
+        self.slot_config.read().unwrap().symbol.clone()
+    }
+
+    pub fn slot_config(&self) -> MartinSlotConfig {
+        self.slot_config.read().unwrap().clone()
+    }
+
+    pub fn update_slot_config(&self, mut next: MartinSlotConfig) -> Result<(), String> {
+        next.symbol = self.symbol();
+        next.slot_id = self.slot_id();
+        next.validate()?;
+        *self.slot_config.write().unwrap() = next;
+        Ok(())
+    }
+
+    pub fn make_slot_cid(slot_id: &str, leg: &str, cycle_id: u64) -> String {
+        if slot_id == "default" {
+            return Self::make_martin_cid(leg, cycle_id);
+        }
+        let slot_clean: String = slot_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(6)
+            .collect();
+        let leg_clean: String = leg
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(4)
+            .collect();
+        let ts = Utc::now().timestamp_millis() % 100_000_000;
+        let raw = format!("martin_{slot_clean}_{leg_clean}_{cycle_id}_{ts}");
+        raw.chars().take(32).collect()
     }
 
     pub fn make_martin_cid(leg: &str, cycle_id: u64) -> String {
@@ -312,20 +466,24 @@ impl MartinStrategyService {
         if let Some(r) = self.state_mu.read().await.rules.clone() {
             return r;
         }
-        if let Some(fetched) = self.binance.get_symbol_rules(MARTIN_SYMBOL).await {
+        let sym = self.symbol();
+        if let Some(fetched) = self.binance.get_symbol_rules(&sym).await {
             self.state_mu.write().await.rules = Some(fetched.clone());
             return fetched;
         }
         Self::default_rules()
     }
 
-    fn compute_qty(notional: Decimal, price: Decimal, rules: &SymbolRules) -> Decimal {
+    fn compute_qty_with_min(
+        notional: Decimal,
+        price: Decimal,
+        rules: &SymbolRules,
+        cfg_min_val: Decimal,
+    ) -> Decimal {
         if price <= Decimal::ZERO {
             return Decimal::ZERO;
         }
-        let min_val = Decimal::from_str(MIN_ORDER_VALUE_STR)
-            .unwrap()
-            .max(rules.min_notional);
+        let min_val = cfg_min_val.max(rules.min_notional);
         let mut qty = format_quantity(notional / price, rules.step_size);
         if qty < rules.min_qty {
             qty = rules.min_qty;
@@ -341,6 +499,9 @@ impl MartinStrategyService {
     }
 
     async fn persist_state(&self) {
+        let slot_id = self.slot_id();
+        let sym = self.symbol();
+        let cfg_json = serde_json::to_string(&self.slot_config()).unwrap_or_else(|_| "{}".to_string());
         let snap = {
             let g = self.state_mu.read().await;
             (
@@ -357,49 +518,101 @@ impl MartinStrategyService {
             )
         };
         let now_str = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
-            r#"
-            INSERT INTO martin_state (
-                id, paused, state, cycle_id, initial_entry_price,
-                current_tp_order_id, last_tp_qty, last_tp_price,
-                grid_placed, grid_filled_count, last_tp_fill_at, updated_at
-            ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            ON CONFLICT(id) DO UPDATE SET
-                paused = excluded.paused,
-                state = excluded.state,
-                cycle_id = excluded.cycle_id,
-                initial_entry_price = excluded.initial_entry_price,
-                current_tp_order_id = excluded.current_tp_order_id,
-                last_tp_qty = excluded.last_tp_qty,
-                last_tp_price = excluded.last_tp_price,
-                grid_placed = excluded.grid_placed,
-                grid_filled_count = excluded.grid_filled_count,
-                last_tp_fill_at = excluded.last_tp_fill_at,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(snap.0)
-        .bind(&snap.1)
-        .bind(snap.2)
-        .bind(&snap.3)
-        .bind(&snap.4)
-        .bind(&snap.5)
-        .bind(&snap.6)
-        .bind(snap.7)
-        .bind(snap.8)
-        .bind(&snap.9)
-        .bind(&now_str)
-        .execute(&self.pool)
-        .await;
+        if slot_id == "default" {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO martin_state (
+                    id, paused, state, cycle_id, initial_entry_price,
+                    current_tp_order_id, last_tp_qty, last_tp_price,
+                    grid_placed, grid_filled_count, last_tp_fill_at, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    paused = excluded.paused,
+                    state = excluded.state,
+                    cycle_id = excluded.cycle_id,
+                    initial_entry_price = excluded.initial_entry_price,
+                    current_tp_order_id = excluded.current_tp_order_id,
+                    last_tp_qty = excluded.last_tp_qty,
+                    last_tp_price = excluded.last_tp_price,
+                    grid_placed = excluded.grid_placed,
+                    grid_filled_count = excluded.grid_filled_count,
+                    last_tp_fill_at = excluded.last_tp_fill_at,
+                    updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(snap.0)
+            .bind(&snap.1)
+            .bind(snap.2)
+            .bind(&snap.3)
+            .bind(&snap.4)
+            .bind(&snap.5)
+            .bind(&snap.6)
+            .bind(snap.7)
+            .bind(snap.8)
+            .bind(&snap.9)
+            .bind(&now_str)
+            .execute(&self.pool)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO martin_slots (
+                    slot_id, symbol, config_json, paused, state, cycle_id, initial_entry_price,
+                    current_tp_order_id, last_tp_qty, last_tp_price,
+                    grid_placed, grid_filled_count, last_tp_fill_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+                ON CONFLICT(slot_id) DO UPDATE SET
+                    paused = excluded.paused,
+                    state = excluded.state,
+                    cycle_id = excluded.cycle_id,
+                    initial_entry_price = excluded.initial_entry_price,
+                    current_tp_order_id = excluded.current_tp_order_id,
+                    last_tp_qty = excluded.last_tp_qty,
+                    last_tp_price = excluded.last_tp_price,
+                    grid_placed = excluded.grid_placed,
+                    grid_filled_count = excluded.grid_filled_count,
+                    last_tp_fill_at = excluded.last_tp_fill_at,
+                    updated_at = excluded.updated_at
+                "#,
+            )
+            .bind(&slot_id)
+            .bind(&sym)
+            .bind(&cfg_json)
+            .bind(snap.0)
+            .bind(&snap.1)
+            .bind(snap.2)
+            .bind(&snap.3)
+            .bind(&snap.4)
+            .bind(&snap.5)
+            .bind(&snap.6)
+            .bind(snap.7)
+            .bind(snap.8)
+            .bind(&snap.9)
+            .bind(&now_str)
+            .execute(&self.pool)
+            .await;
+        }
     }
 
     async fn load_persisted_from_db(&self) {
-        if let Ok(Some(r)) = sqlx::query("SELECT * FROM martin_state WHERE id = 1 LIMIT 1")
-            .fetch_optional(&self.pool)
-            .await
-        {
+        let slot_id = self.slot_id();
+        let row_opt = if slot_id == "default" {
+            sqlx::query("SELECT * FROM martin_state WHERE id = 1 LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            sqlx::query("SELECT * FROM martin_slots WHERE slot_id = ?1 LIMIT 1")
+                .bind(&slot_id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+        };
+        if let Some(r) = row_opt {
             let mut g = self.state_mu.write().await;
-            g.paused = r.try_get("paused").unwrap_or(false);
+            g.paused = r.try_get("paused").unwrap_or(slot_id != "default");
             g.cycle_id = r.try_get::<i64, _>("cycle_id").unwrap_or(0).max(0) as u64;
             g.initial_entry_price = get_decimal(&r, "initial_entry_price");
             g.current_tp_order_id = r.try_get("current_tp_order_id").ok().flatten();
@@ -410,10 +623,12 @@ impl MartinStrategyService {
             g.last_tp_fill = get_opt_datetime(&r, "last_tp_fill_at");
         }
 
-        if let Ok(fill_rows) =
-            sqlx::query("SELECT * FROM martin_fills ORDER BY created_at DESC, id DESC LIMIT 20")
-                .fetch_all(&self.pool)
-                .await
+        if let Ok(fill_rows) = sqlx::query(
+            "SELECT * FROM martin_fills WHERE slot_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 20",
+        )
+        .bind(&slot_id)
+        .fetch_all(&self.pool)
+        .await
         {
             let mut list: Vec<MartinFillInfo> = fill_rows
                 .into_iter()
@@ -434,10 +649,12 @@ impl MartinStrategyService {
             g.fills = VecDeque::from(std::mem::take(&mut list));
         }
 
-        if let Ok(alert_rows) =
-            sqlx::query("SELECT * FROM martin_alerts ORDER BY id DESC LIMIT 50")
-                .fetch_all(&self.pool)
-                .await
+        if let Ok(alert_rows) = sqlx::query(
+            "SELECT * FROM martin_alerts WHERE slot_id = ?1 ORDER BY id DESC LIMIT 50",
+        )
+        .bind(&slot_id)
+        .fetch_all(&self.pool)
+        .await
         {
             let list: Vec<MartinAlertInfo> = alert_rows
                 .into_iter()
@@ -466,10 +683,12 @@ impl MartinStrategyService {
     ) {
         let now = Utc::now();
         let cycle_id = self.state_mu.read().await.cycle_id;
+        let slot_id = self.slot_id();
 
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO martin_fills (cycle_id, side, fill_type, price, quantity, created_at, order_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO martin_fills (slot_id, cycle_id, side, fill_type, price, quantity, created_at, order_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
+        .bind(&slot_id)
         .bind(cycle_id as i64)
         .bind(side)
         .bind(fill_type)
@@ -505,10 +724,11 @@ impl MartinStrategyService {
         if !self.binance.has_credentials() {
             return;
         }
-        let trades = match self.binance.get_user_trades(MARTIN_SYMBOL, 50).await {
+        let sym = self.symbol();
+        let trades = match self.binance.get_user_trades(&sym, 50).await {
             Ok(list) => list,
             Err(err) => {
-                tracing::debug!(error = %err, "Failed fetching HYPEUSDT userTrades for Martin fill sync");
+                tracing::debug!(error = %err, symbol = %sym, "Failed fetching userTrades for Martin fill sync");
                 return;
             }
         };
@@ -655,9 +875,11 @@ impl MartinStrategyService {
                 g.alerts.pop_front();
             }
         }
+        let slot_id = self.slot_id();
         let _ = sqlx::query(
-            "INSERT INTO martin_alerts (level, message, created_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO martin_alerts (slot_id, level, message, created_at) VALUES (?1, ?2, ?3, ?4)",
         )
+        .bind(&slot_id)
         .bind(level)
         .bind(&msg)
         .bind(now.to_rfc3339())
@@ -671,8 +893,11 @@ impl MartinStrategyService {
     }
 
     async fn calc_base_notional(&self) -> Decimal {
-        let ratio = Decimal::from_str(BASE_RATIO_STR).unwrap();
-        let min_val = Decimal::from_str(MIN_ORDER_VALUE_STR).unwrap();
+        let cfg = self.slot_config();
+        let ratio = Decimal::from_f64_retain(cfg.base_ratio)
+            .unwrap_or_else(|| Decimal::from_str(BASE_RATIO_STR).unwrap());
+        let min_val = Decimal::from_f64_retain(cfg.min_order_value)
+            .unwrap_or_else(|| Decimal::from_str(MIN_ORDER_VALUE_STR).unwrap());
         match self.get_wallet_balance().await {
             Ok(bal) if bal > Decimal::ZERO => (bal * ratio).max(min_val),
             Ok(_) => min_val,
@@ -684,10 +909,11 @@ impl MartinStrategyService {
     }
 
     async fn get_live_hype_position(&self) -> Result<Option<(Decimal, Decimal, Value)>, String> {
-        let list = self.binance.get_position_risk(Some(MARTIN_SYMBOL)).await?;
+        let sym_target = self.symbol();
+        let list = self.binance.get_position_risk(Some(&sym_target)).await?;
         for p in list {
             let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-            if !sym.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+            if !sym.eq_ignore_ascii_case(&sym_target) {
                 continue;
             }
             let amt = Self::parse_dec(p.get("positionAmt"));
@@ -700,14 +926,15 @@ impl MartinStrategyService {
     }
 
     async fn cancel_martin_open_orders(&self) -> usize {
-        let open_orders = self.binance.query_open_orders(Some(MARTIN_SYMBOL)).await;
+        let sym = self.symbol();
+        let open_orders = self.binance.query_open_orders(Some(&sym)).await;
         let mut cancelled = 0usize;
         for o in open_orders {
             if Self::is_copytrade_order(&o) {
                 continue;
             }
             if let Some(oid) = Self::extract_order_id(&o) {
-                let res = self.binance.cancel_order(MARTIN_SYMBOL, Some(&oid), None).await;
+                let res = self.binance.cancel_order(&sym, Some(&oid), None).await;
                 if res.success {
                     cancelled += 1;
                 }
@@ -718,7 +945,9 @@ impl MartinStrategyService {
 
     pub async fn init_and_sync_state(self: &Arc<Self>) {
         self.load_persisted_from_db().await;
-        if let Some(rules) = self.binance.get_symbol_rules(MARTIN_SYMBOL).await {
+        let sym = self.symbol();
+        let max_so = self.slot_config().max_safety_orders();
+        if let Some(rules) = self.binance.get_symbol_rules(&sym).await {
             self.state_mu.write().await.rules = Some(rules);
         }
 
@@ -730,7 +959,7 @@ impl MartinStrategyService {
         let live_pos = match self.get_live_hype_position().await {
             Ok(p) => p,
             Err(err) => {
-                tracing::error!(error = %err, "Martin init_and_sync_state: failed querying position");
+                tracing::error!(error = %err, symbol = %sym, "Martin init_and_sync_state: failed querying position");
                 self.add_alert("ERROR", format!("冷启动查询持仓失败: {err}")).await;
                 return;
             }
@@ -739,7 +968,7 @@ impl MartinStrategyService {
         let rules = self.get_rules().await;
 
         if let Some((amt, entry_px, pos_val)) = live_pos {
-            let open_orders = self.binance.query_open_orders(Some(MARTIN_SYMBOL)).await;
+            let open_orders = self.binance.query_open_orders(Some(&sym)).await;
             let mut valid_tp: Option<(String, Decimal, Decimal)> = None;
             let mut extra_tp_ids: Vec<String> = Vec::new();
             let mut buy_ids: Vec<String> = Vec::new();
@@ -768,19 +997,18 @@ impl MartinStrategyService {
             }
 
             for oid in extra_tp_ids {
-                let _ = self.binance.cancel_order(MARTIN_SYMBOL, Some(&oid), None).await;
+                let _ = self.binance.cancel_order(&sym, Some(&oid), None).await;
             }
 
-            let filled_count = if buy_ids.len() > MAX_SAFETY_ORDERS {
-                for oid in &buy_ids[MAX_SAFETY_ORDERS..] {
-                    let _ = self.binance.cancel_order(MARTIN_SYMBOL, Some(oid), None).await;
+            let filled_count = if buy_ids.len() > max_so {
+                for oid in &buy_ids[max_so..] {
+                    let _ = self.binance.cancel_order(&sym, Some(oid), None).await;
                 }
                 0
             } else if buy_ids.is_empty() && valid_tp.is_none() {
-                // Do not infer 9/9 filled when open orders query returned empty (e.g. transient API failure)
                 0
             } else {
-                MAX_SAFETY_ORDERS.saturating_sub(buy_ids.len())
+                max_so.saturating_sub(buy_ids.len())
             };
 
             let need_tp_repair = valid_tp.is_none();
@@ -808,10 +1036,10 @@ impl MartinStrategyService {
             self.add_alert(
                 "INFO",
                 format!(
-                    "冷启动同步到持仓 {} HYPE（均价 {}），已保留安全网格 ({} 买单)",
+                    "冷启动同步到持仓 {} {sym}（均价 {}），已保留安全网格 ({} 买单)",
                     amt.abs(),
                     entry_px,
-                    buy_ids.len().min(MAX_SAFETY_ORDERS)
+                    buy_ids.len().min(max_so)
                 ),
             )
             .await;
@@ -842,13 +1070,17 @@ impl MartinStrategyService {
             return;
         }
 
+        let cfg = self.slot_config();
+        let sym = cfg.symbol.clone();
+        let slot_id = cfg.slot_id.clone();
+        let cooldown = cfg.tp_cooldown_secs;
         let (cycle_id, entry_gen) = {
             let mut g = self.state_mu.write().await;
             if g.state != MartinState::IDLE || g.paused {
                 return;
             }
             if let Some(last_tp) = g.last_tp_fill {
-                if (Utc::now() - last_tp).num_seconds() < TP_COOLDOWN_SECS {
+                if (Utc::now() - last_tp).num_seconds() < cooldown {
                     return;
                 }
             }
@@ -864,13 +1096,15 @@ impl MartinStrategyService {
         let rules = self.get_rules().await;
         let base_notional = self.calc_base_notional().await;
         let limit_px = format_price(price + Decimal::from(2) * rules.tick_size, rules.tick_size);
-        let base_qty = Self::compute_qty(base_notional, limit_px, &rules);
+        let min_val = Decimal::from_f64_retain(cfg.min_order_value)
+            .unwrap_or_else(|| Decimal::from_str(MIN_ORDER_VALUE_STR).unwrap());
+        let base_qty = Self::compute_qty_with_min(base_notional, limit_px, &rules, min_val);
 
-        let cid = Self::make_martin_cid("b", cycle_id);
+        let cid = Self::make_slot_cid(&slot_id, "b", cycle_id);
         let limit_res = self
             .binance
             .place_limit_order_with_cid(
-                MARTIN_SYMBOL,
+                &sym,
                 "BUY",
                 base_qty,
                 limit_px,
@@ -884,13 +1118,14 @@ impl MartinStrategyService {
         if !limit_res.success {
             tracing::warn!(
                 error = ?limit_res.error,
+                symbol = %sym,
                 "Martin base Maker limit failed; falling back to Market BUY"
             );
-            let mkt_cid = Self::make_martin_cid("bm", cycle_id);
+            let mkt_cid = Self::make_slot_cid(&slot_id, "bm", cycle_id);
             let mkt_res = self
                 .binance
                 .place_market_order_with_cid(
-                    MARTIN_SYMBOL,
+                    &sym,
                     "BUY",
                     base_qty,
                     "BOTH",
@@ -915,7 +1150,7 @@ impl MartinStrategyService {
             }
             self.add_alert(
                 "INFO",
-                format!("首仓限价挂单失败，已市价补开 {base_qty} {MARTIN_SYMBOL}"),
+                format!("首仓限价挂单失败，已市价补开 {base_qty} {sym}"),
             )
             .await;
         } else {
@@ -930,7 +1165,7 @@ impl MartinStrategyService {
             )
             .await;
 
-            // Spawn 10s entry timeout fallback
+            // Spawn entry timeout fallback
             let svc = Arc::clone(self);
             tokio::spawn(async move {
                 svc.wait_for_entry_timeout(cycle_id, entry_gen, base_qty, oid)
@@ -952,7 +1187,11 @@ impl MartinStrategyService {
         base_qty: Decimal,
         my_order_id_opt: Option<String>,
     ) {
-        sleep(Duration::from_secs(ENTRY_TIMEOUT_SECS)).await;
+        let cfg = self.slot_config();
+        let sym = cfg.symbol;
+        let slot_id = cfg.slot_id;
+        let timeout_secs = cfg.entry_timeout_secs.max(3);
+        sleep(Duration::from_secs(timeout_secs)).await;
 
         let should_proceed = {
             let g = self.state_mu.read().await;
@@ -968,7 +1207,7 @@ impl MartinStrategyService {
         if let Some(ref oid) = my_order_id_opt {
             let cancel_res = self
                 .binance
-                .cancel_order(MARTIN_SYMBOL, Some(oid), None)
+                .cancel_order(&sym, Some(oid), None)
                 .await;
             if !cancel_res.success {
                 if let Ok(Some(_)) = self.get_live_hype_position().await {
@@ -987,11 +1226,11 @@ impl MartinStrategyService {
             return;
         }
 
-        let mkt_cid = Self::make_martin_cid("bm", cycle_id);
+        let mkt_cid = Self::make_slot_cid(&slot_id, "bm", cycle_id);
         let res = self
             .binance
             .place_market_order_with_cid(
-                MARTIN_SYMBOL,
+                &sym,
                 "BUY",
                 base_qty,
                 "BOTH",
@@ -1013,7 +1252,7 @@ impl MartinStrategyService {
         } else {
             self.add_alert(
                 "INFO",
-                format!("首仓 10s 未成交，已撤单并市价追单 {base_qty} {MARTIN_SYMBOL}"),
+                format!("首仓 {timeout_secs}s 未成交，已撤单并市价追单 {base_qty} {sym}"),
             )
             .await;
         }
@@ -1073,7 +1312,10 @@ impl MartinStrategyService {
     }
 
     pub async fn handle_order_update(self: &Arc<Self>, upd: UserOrderUpdate) {
-        if !upd.symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+        let cfg = self.slot_config();
+        let sym = cfg.symbol.clone();
+        let max_so = cfg.max_safety_orders();
+        if !upd.symbol.eq_ignore_ascii_case(&sym) {
             return;
         }
         if upd.status != "FILLED" {
@@ -1108,11 +1350,11 @@ impl MartinStrategyService {
                 self.persist_state().await;
                 self.add_alert(
                     "SUCCESS",
-                    format!("马丁首仓成交 {exec_qty} @ {exec_px}，开始放置 9 层网格"),
+                    format!("马丁首仓成交 {exec_qty} @ {exec_px}，开始放置 {max_so} 层网格"),
                 )
                 .await;
                 let msg = format!(
-                    "🎯 <b>【马丁策略 - 首仓成交】</b>\n🪙 标的: <code>{MARTIN_SYMBOL}</code>\n📊 数量: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
+                    "🎯 <b>【马丁策略 - 首仓成交】</b>\n🪙 标的: <code>{sym}</code>\n📊 数量: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
                     format_gmt8_now()
                 );
                 self.notifier.send_html_message(&msg).await;
@@ -1126,7 +1368,7 @@ impl MartinStrategyService {
                     .await;
                 let filled_lvl = {
                     let mut g = self.state_mu.write().await;
-                    if g.grid_filled_count < MAX_SAFETY_ORDERS {
+                    if g.grid_filled_count < max_so {
                         g.grid_filled_count += 1;
                     }
                     g.state = MartinState::IN_POSITION;
@@ -1139,7 +1381,7 @@ impl MartinStrategyService {
                 )
                 .await;
                 let msg = format!(
-                    "🧱 <b>【马丁策略 - 安全单 L{filled_lvl} 成交】</b>\n🪙 标的: <code>{MARTIN_SYMBOL}</code>\n📊 补仓: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
+                    "🧱 <b>【马丁策略 - 安全单 L{filled_lvl} 成交】</b>\n🪙 标的: <code>{sym}</code>\n📊 补仓: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
                     format_gmt8_now()
                 );
                 self.notifier.send_html_message(&msg).await;
@@ -1162,7 +1404,7 @@ impl MartinStrategyService {
             self.add_alert("SUCCESS", format!("止盈/平仓成交 {exec_qty} @ {exec_px}"))
                 .await;
             let msg = format!(
-                "🎉 <b>【马丁策略 - 止盈平仓成交】</b>\n🪙 标的: <code>{MARTIN_SYMBOL}</code>\n📊 平仓: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
+                "🎉 <b>【马丁策略 - 止盈平仓成交】</b>\n🪙 标的: <code>{sym}</code>\n📊 平仓: <code>{exec_qty}</code> @ <code>{exec_px}</code>\n⏱ 时间: {} (GMT+8)",
                 format_gmt8_now()
             );
             self.notifier.send_html_message(&msg).await;
@@ -1178,8 +1420,12 @@ impl MartinStrategyService {
         if self.state_mu.read().await.grid_placed {
             return;
         }
+        let cfg = self.slot_config();
+        let sym = cfg.symbol.clone();
+        let slot_id = cfg.slot_id.clone();
+        let max_so = cfg.max_safety_orders();
 
-        let open_orders = self.binance.query_open_orders(Some(MARTIN_SYMBOL)).await;
+        let open_orders = self.binance.query_open_orders(Some(&sym)).await;
         let existing_buys: Vec<String> = open_orders
             .iter()
             .filter(|o| !Self::is_copytrade_order(o))
@@ -1192,7 +1438,7 @@ impl MartinStrategyService {
             .filter_map(Self::extract_order_id)
             .collect();
 
-        if existing_buys.len() == MAX_SAFETY_ORDERS {
+        if existing_buys.len() == max_so {
             {
                 let mut g = self.state_mu.write().await;
                 g.grid_placed = true;
@@ -1211,7 +1457,7 @@ impl MartinStrategyService {
         }
 
         for oid in existing_buys {
-            let _ = self.binance.cancel_order(MARTIN_SYMBOL, Some(&oid), None).await;
+            let _ = self.binance.cancel_order(&sym, Some(&oid), None).await;
         }
 
         let entry_price = if exec_price > Decimal::ZERO {
@@ -1224,10 +1470,13 @@ impl MartinStrategyService {
         };
 
         let rules = self.get_rules().await;
+        let min_val = Decimal::from_f64_retain(cfg.min_order_value)
+            .unwrap_or_else(|| Decimal::from_str(MIN_ORDER_VALUE_STR).unwrap());
+        let base_ratio = Decimal::from_f64_retain(cfg.base_ratio)
+            .unwrap_or_else(|| Decimal::from_str(BASE_RATIO_STR).unwrap());
         let balance = match self.get_wallet_balance().await {
             Ok(b) if b > Decimal::ZERO => b,
-            _ => Decimal::from_str(MIN_ORDER_VALUE_STR).unwrap()
-                / Decimal::from_str(BASE_RATIO_STR).unwrap(),
+            _ => min_val / base_ratio,
         };
 
         let cycle_id = self.state_mu.read().await.cycle_id;
@@ -1235,23 +1484,23 @@ impl MartinStrategyService {
         let mut current_px_level = entry_price;
         let mut success_count = 0usize;
 
-        for idx in 0..MAX_SAFETY_ORDERS {
-            let pct = Decimal::from_str(GRID_PCTS[idx]).unwrap();
+        for idx in 0..max_so {
+            let pct = Decimal::from_f64_retain(cfg.grid_pcts[idx]).unwrap_or(Decimal::ONE);
             let raw_px = current_px_level * (Decimal::ONE - pct / hundred);
             current_px_level = raw_px;
             let grid_px = format_price(raw_px, rules.tick_size);
 
-            let alloc = Decimal::from_str(SAFETY_ORDER_ALLOCATIONS[idx]).unwrap();
+            let alloc = Decimal::from_f64_retain(cfg.safety_allocations[idx]).unwrap_or(Decimal::ZERO);
             let order_notional = balance * alloc;
-            let qty = Self::compute_qty(order_notional, grid_px, &rules);
+            let qty = Self::compute_qty_with_min(order_notional, grid_px, &rules, min_val);
 
             let mut placed = false;
             for attempt in 0..3u64 {
-                let cid = Self::make_martin_cid(&format!("g{}", idx + 1), cycle_id);
+                let cid = Self::make_slot_cid(&slot_id, &format!("g{}", idx + 1), cycle_id);
                 let res = self
                     .binance
                     .place_limit_order_with_cid(
-                        MARTIN_SYMBOL,
+                        &sym,
                         "BUY",
                         qty,
                         grid_px,
@@ -1277,7 +1526,7 @@ impl MartinStrategyService {
 
         {
             let mut g = self.state_mu.write().await;
-            if success_count == MAX_SAFETY_ORDERS {
+            if success_count == max_so {
                 g.grid_placed = true;
                 g.state = MartinState::IN_POSITION;
                 g.grid_filled_count = 0;
@@ -1287,12 +1536,12 @@ impl MartinStrategyService {
         }
         self.persist_state().await;
 
-        if success_count == MAX_SAFETY_ORDERS {
-            self.add_alert("INFO", "9 层安全单网格全部放置完成").await;
+        if success_count == max_so {
+            self.add_alert("INFO", format!("{max_so} 层安全单网格全部放置完成")).await;
         } else {
             self.add_alert(
                 "WARN",
-                format!("网格放置不完整 ({success_count}/{MAX_SAFETY_ORDERS})，允许下次重试"),
+                format!("网格放置不完整 ({success_count}/{max_so})，允许下次重试"),
             )
             .await;
         }
@@ -1318,7 +1567,8 @@ impl MartinStrategyService {
     }
 
     async fn find_live_tp(&self) -> Option<(String, Decimal, Decimal)> {
-        let open_orders = self.binance.query_open_orders(Some(MARTIN_SYMBOL)).await;
+        let sym = self.symbol();
+        let open_orders = self.binance.query_open_orders(Some(&sym)).await;
         let mut tp_list: Vec<(String, Decimal, Decimal)> = Vec::new();
         for o in open_orders {
             if Self::is_copytrade_order(&o) {
@@ -1341,7 +1591,7 @@ impl MartinStrategyService {
             for (extra_id, _, _) in tp_list.iter().skip(1) {
                 let _ = self
                     .binance
-                    .cancel_order(MARTIN_SYMBOL, Some(extra_id), None)
+                    .cancel_order(&sym, Some(extra_id), None)
                     .await;
             }
         }
@@ -1349,10 +1599,13 @@ impl MartinStrategyService {
     }
 
     async fn update_tp(&self) {
+        let cfg = self.slot_config();
+        let sym = cfg.symbol.clone();
+        let slot_id = cfg.slot_id.clone();
         let live_pos = match self.get_live_hype_position().await {
             Ok(p) => p,
             Err(err) => {
-                tracing::error!(error = %err, "Martin update_tp failed getting position");
+                tracing::error!(error = %err, symbol = %sym, "Martin update_tp failed getting position");
                 return;
             }
         };
@@ -1401,15 +1654,17 @@ impl MartinStrategyService {
             return;
         }
 
-        let tp_mult = Decimal::from_str(TP_MULTIPLIER_STR).unwrap();
+        let tp_mult = Decimal::from_f64_retain(cfg.tp_multiplier)
+            .unwrap_or_else(|| Decimal::from_str(TP_MULTIPLIER_STR).unwrap());
         let tp_price = format_price(avg_price * tp_mult, rules.tick_size);
 
         // Anti-chasing guard: skip if tpPrice <= marketPrice so reduceOnly limit SELL won't cross spread immediately
-        let Some(market_px) = self.binance.get_symbol_price(MARTIN_SYMBOL).await else {
+        let Some(market_px) = self.binance.get_symbol_price(&sym).await else {
             return;
         };
         if tp_price <= market_px {
             tracing::warn!(
+                symbol = %sym,
                 tp_price = %tp_price,
                 market_px = %market_px,
                 "Martin TP price <= market price, skipping update to avoid taker chase"
@@ -1420,7 +1675,7 @@ impl MartinStrategyService {
         if let Some(ref oid) = old_tp_id {
             let mod_res = self
                 .binance
-                .modify_limit_order(MARTIN_SYMBOL, oid, "SELL", new_qty, tp_price)
+                .modify_limit_order(&sym, oid, "SELL", new_qty, tp_price)
                 .await;
             if mod_res.success {
                 let new_oid = Self::extract_order_id(&mod_res.data).unwrap_or_else(|| oid.clone());
@@ -1438,7 +1693,7 @@ impl MartinStrategyService {
                 if idle_now {
                     let _ = self
                         .binance
-                        .cancel_order(MARTIN_SYMBOL, Some(&new_oid), None)
+                        .cancel_order(&sym, Some(&new_oid), None)
                         .await;
                 } else {
                     self.persist_state().await;
@@ -1467,22 +1722,22 @@ impl MartinStrategyService {
                     if idle_now {
                         let _ = self
                             .binance
-                            .cancel_order(MARTIN_SYMBOL, Some(&live_id), None)
+                            .cancel_order(&sym, Some(&live_id), None)
                             .await;
                     } else {
                         self.persist_state().await;
                     }
                     return;
                 }
-                let _ = self.binance.cancel_order(MARTIN_SYMBOL, Some(oid), None).await;
+                let _ = self.binance.cancel_order(&sym, Some(oid), None).await;
             }
         }
 
-        let cid = Self::make_martin_cid("tp", cycle_id);
+        let cid = Self::make_slot_cid(&slot_id, "tp", cycle_id);
         let mut res = self
             .binance
             .place_limit_order_with_cid(
-                MARTIN_SYMBOL,
+                &sym,
                 "SELL",
                 new_qty,
                 tp_price,
@@ -1494,11 +1749,11 @@ impl MartinStrategyService {
             .await;
         if !res.success {
             sleep(Duration::from_millis(500)).await;
-            let retry_cid = Self::make_martin_cid("tp2", cycle_id);
+            let retry_cid = Self::make_slot_cid(&slot_id, "tp2", cycle_id);
             res = self
                 .binance
                 .place_limit_order_with_cid(
-                    MARTIN_SYMBOL,
+                    &sym,
                     "SELL",
                     new_qty,
                     tp_price,
@@ -1530,7 +1785,7 @@ impl MartinStrategyService {
             if idle_now {
                 let _ = self
                     .binance
-                    .cancel_order(MARTIN_SYMBOL, Some(&new_oid), None)
+                    .cancel_order(&sym, Some(&new_oid), None)
                     .await;
             } else {
                 self.persist_state().await;
@@ -1608,6 +1863,9 @@ impl MartinStrategyService {
     }
 
     pub async fn emergency_close(&self, actor: &str) -> Result<Value, String> {
+        let cfg = self.slot_config();
+        let sym = cfg.symbol;
+        let slot_id = cfg.slot_id;
         {
             let mut g = self.state_mu.write().await;
             g.paused = true;
@@ -1625,11 +1883,11 @@ impl MartinStrategyService {
             let rules = self.get_rules().await;
             let qty = format_quantity(amt.abs(), rules.step_size).max(amt.abs());
             let side = if amt > Decimal::ZERO { "SELL" } else { "BUY" };
-            let cid = Self::make_martin_cid("emg", self.state_mu.read().await.cycle_id);
+            let cid = Self::make_slot_cid(&slot_id, "emg", self.state_mu.read().await.cycle_id);
             let res = self
                 .binance
                 .place_market_order_with_cid(
-                    MARTIN_SYMBOL,
+                    &sym,
                     side,
                     qty,
                     "BOTH",
@@ -1663,17 +1921,18 @@ impl MartinStrategyService {
         self.persist_state().await;
 
         let summary = format!(
-            "操作人 {actor} 执行紧急平仓撤单：撤单 {cancelled} 笔，市价平仓 {closed_qty} {MARTIN_SYMBOL}"
+            "操作人 {actor} 执行紧急平仓撤单：撤单 {cancelled} 笔，市价平仓 {closed_qty} {sym}"
         );
         self.add_alert("WARN", summary.clone()).await;
         let tg = format!(
-            "🚨 <b>【马丁策略 - 紧急平仓撤单】</b>\n👤 操作人: <b>{actor}</b>\n🪙 标的: <code>{MARTIN_SYMBOL}</code>\n🧹 撤销挂单: <b>{cancelled} 笔</b>\n📊 平仓数量: <code>{closed_qty}</code>\n⏸ 已自动暂停新开仓。\n⏱ 时间: {} (GMT+8)",
+            "🚨 <b>【马丁策略 - 紧急平仓撤单】</b>\n👤 操作人: <b>{actor}</b>\n🪙 标的: <code>{sym}</code>\n🧹 撤销挂单: <b>{cancelled} 笔</b>\n📊 平仓数量: <code>{closed_qty}</code>\n⏸ 已自动暂停新开仓。\n⏱ 时间: {} (GMT+8)",
             format_gmt8_now()
         );
         self.notifier.send_html_message(&tg).await;
 
         Ok(serde_json::json!({
-            "symbol": MARTIN_SYMBOL,
+            "slot_id": slot_id,
+            "symbol": sym,
             "cancelled_orders": cancelled,
             "closed_qty": closed_qty.to_string(),
             "close_price": close_px.to_string(),
@@ -1706,11 +1965,12 @@ impl MartinStrategyService {
         if !self.binance.has_credentials() {
             return;
         }
+        let sym = self.symbol();
         let (bal_res, pos_res, orders, mark_opt) = tokio::join!(
             self.get_wallet_balance(),
-            self.binance.get_position_risk(Some(MARTIN_SYMBOL)),
-            self.binance.query_open_orders(Some(MARTIN_SYMBOL)),
-            self.binance.get_mark_price(MARTIN_SYMBOL),
+            self.binance.get_position_risk(Some(&sym)),
+            self.binance.query_open_orders(Some(&sym)),
+            self.binance.get_mark_price(&sym),
         );
         self.apply_cache_snapshot(bal_res, pos_res, orders, mark_opt).await;
     }
@@ -1722,11 +1982,12 @@ impl MartinStrategyService {
         orders: Vec<Value>,
         mark_opt: Option<Decimal>,
     ) {
+        let sym_target = self.symbol();
         let pos_opt = pos_res.ok().and_then(|list| {
             list.into_iter().find(|p| {
                 p.get("symbol")
                     .and_then(|v| v.as_str())
-                    .map(|s| s.eq_ignore_ascii_case(MARTIN_SYMBOL))
+                    .map(|s| s.eq_ignore_ascii_case(&sym_target))
                     .unwrap_or(false)
             })
         });
@@ -1751,18 +2012,20 @@ impl MartinStrategyService {
         if !self.binance.has_credentials() {
             return;
         }
+        let sym_target = self.symbol();
+        let max_so = self.slot_config().max_safety_orders();
         let (bal_res, pos_res, orders, mark_opt) = tokio::join!(
             self.get_wallet_balance(),
-            self.binance.get_position_risk(Some(MARTIN_SYMBOL)),
-            self.binance.query_open_orders(Some(MARTIN_SYMBOL)),
-            self.binance.get_mark_price(MARTIN_SYMBOL),
+            self.binance.get_position_risk(Some(&sym_target)),
+            self.binance.query_open_orders(Some(&sym_target)),
+            self.binance.get_mark_price(&sym_target),
         );
 
         let pos_ok = pos_res.is_ok();
         let parsed_pos = pos_res.as_ref().ok().and_then(|list| {
             list.iter().find_map(|p| {
                 let sym = p.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
-                if !sym.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                if !sym.eq_ignore_ascii_case(&sym_target) {
                     return None;
                 }
                 let amt = Self::parse_dec(p.get("positionAmt"));
@@ -1822,7 +2085,7 @@ impl MartinStrategyService {
 
         // Sync grid_filled_count if WS missed a safety fill (only when exchange returned orders)
         if grid_placed && !orders.is_empty() {
-            let inferred_filled = MAX_SAFETY_ORDERS.saturating_sub(buy_count);
+            let inferred_filled = max_so.saturating_sub(buy_count);
             let mut g = self.state_mu.write().await;
             if inferred_filled > g.grid_filled_count {
                 g.grid_filled_count = inferred_filled;
@@ -1843,9 +2106,10 @@ impl MartinStrategyService {
     }
 
     pub async fn get_klines(&self, interval_str: &str, limit: usize) -> Result<Vec<Value>, String> {
+        let sym = self.symbol();
         let raw = self
             .binance
-            .get_klines(MARTIN_SYMBOL, interval_str, limit)
+            .get_klines(&sym, interval_str, limit)
             .await?;
         let mut out = Vec::with_capacity(raw.len());
         for bar in raw {
@@ -2000,10 +2264,12 @@ impl MartinStrategyService {
             }
         }
 
+        let cfg = self.slot_config();
+        let max_so = cfg.max_safety_orders();
         let (filled_levels, placed_levels) = if pos_info.has_position {
-            let filled = g.grid_filled_count.min(MAX_SAFETY_ORDERS);
+            let filled = g.grid_filled_count.min(max_so);
             let placed = if g.grid_placed {
-                (filled + pending_buys).min(MAX_SAFETY_ORDERS)
+                (filled + pending_buys).min(max_so)
             } else {
                 0
             };
@@ -2013,11 +2279,12 @@ impl MartinStrategyService {
         };
 
         MartinDashboardState {
+            slot_id: cfg.slot_id.clone(),
             running: !g.paused,
             paused: g.paused,
             state: g.state.as_str().to_string(),
             state_label: g.state.label().to_string(),
-            symbol: MARTIN_SYMBOL.to_string(),
+            symbol: cfg.symbol.clone(),
             cycle_id: g.cycle_id,
             balance,
             equity,
@@ -2026,12 +2293,13 @@ impl MartinStrategyService {
             tp_order,
             grid: MartinGridInfo {
                 placed: g.grid_placed,
-                max_levels: MAX_SAFETY_ORDERS,
+                max_levels: max_so,
                 filled_levels,
                 placed_levels,
             },
             fills: g.fills.iter().cloned().collect(),
             alerts: g.alerts.iter().cloned().collect(),
+            config: cfg,
             updated_at: Utc::now().timestamp(),
         }
     }
@@ -2086,10 +2354,12 @@ impl MartinStrategyService {
             svc.sync_fills_from_exchange().await;
 
             let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
+            let sym_stream = svc.symbol();
             if let Some(hub) = svc.user_stream.clone() {
                 let mut hub_rx = hub.subscribe();
                 let cancel_fan = cancel.clone();
                 let tx_fan = tx.clone();
+                let sym_filter = sym_stream.clone();
                 tokio::spawn(async move {
                     loop {
                         tokio::select! {
@@ -2097,7 +2367,7 @@ impl MartinStrategyService {
                             res = hub_rx.recv() => {
                                 match res {
                                     Ok(upd) => {
-                                        if upd.symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                                        if upd.symbol.eq_ignore_ascii_case(&sym_filter) {
                                             let _ = tx_fan.send(upd).await;
                                         }
                                     }
@@ -2112,7 +2382,7 @@ impl MartinStrategyService {
                 spawn_binance_user_stream_with_reload(
                     svc.binance.clone(),
                     svc.config.clone(),
-                    MARTIN_SYMBOL.to_string(),
+                    sym_stream.clone(),
                     tx,
                     cancel.clone(),
                     ws_reload_rx,
@@ -2160,7 +2430,8 @@ impl MartinStrategyService {
                     }
                     _ = price_tick.tick() => {
                         if svc.binance.has_credentials() {
-                            if let Some(px) = svc.binance.get_symbol_price(MARTIN_SYMBOL).await {
+                            let sym_now = svc.symbol();
+                            if let Some(px) = svc.binance.get_symbol_price(&sym_now).await {
                                 svc.handle_tick(px).await;
                             }
                         }
@@ -2193,8 +2464,8 @@ impl StrategyPositionProvider for MartinStrategyService {
                 .unwrap_or(false);
             let active = has_pos || g.grid_placed || g.state != MartinState::IDLE;
             vec![ActiveStrategyPosition {
-                strategy_id: "martin".to_string(),
-                symbol: MARTIN_SYMBOL.to_string(),
+                strategy_id: format!("martin:{}", self.slot_id()),
+                symbol: self.symbol(),
                 side: "long".to_string(),
                 has_active_position: active,
                 reserved: true,

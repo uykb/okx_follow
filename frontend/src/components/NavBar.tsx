@@ -70,7 +70,7 @@ export function NavBar() {
 
   const { data: martinState } = useQuery({
     queryKey: ["martinState"],
-    queryFn: api.getMartinState,
+    queryFn: () => api.getMartinState(),
     staleTime: 10000,
     retry: false,
     enabled: !isLogin,

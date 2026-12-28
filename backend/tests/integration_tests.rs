@@ -6725,3 +6725,447 @@ async fn test_phase1_adaptive_scheduler_burst_normal_eco() {
     assert_eq!(b4.tier, "burst");
     assert_eq!(b4.effective_interval_sec, 1);
 }
+
+#[tokio::test]
+async fn test_phase2_martin_multi_slot_crud_and_conflict_guard() {
+    use okx_sentinel_backend::plugins::RiskCheckContext;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // 1. Create custom SOLUSDT slot via API (must default to paused=true)
+    let create_payload = json!({
+        "slot_id": "slot_sol",
+        "symbol": "SOLUSDT",
+        "base_ratio": 0.05,
+        "min_order_value": 6.0,
+        "tp_multiplier": 1.01,
+        "grid_pcts": [1.0, 2.0, 3.0],
+        "safety_allocations": [0.05, 0.1, 0.2]
+    });
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/slots")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let c_json: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(c_json["data"]["symbol"], "SOLUSDT");
+    assert_eq!(c_json["data"]["paused"], true);
+
+    // 2. List slots includes default HYPEUSDT + SOLUSDT
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/slots")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let l_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(l_json["data"].as_array().unwrap().len(), 2);
+
+    // 3. Conflict guard automatically reserves SOLUSDT for CopyTrade
+    let sol_ctx = RiskCheckContext {
+        trader_id: 1,
+        binance_symbol: "SOLUSDT".into(),
+        pos_side: "short".into(),
+        order_side: "SELL".into(),
+        order_notional_usd: Decimal::from(50),
+        reduce_only: false,
+        event_type: "OPEN".into(),
+    };
+    match state.risk.evaluate_pre_trade_ctx(&sol_ctx).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "MARTIN_SYMBOL_RESERVED"),
+        other => panic!("expected SOLUSDT MARTIN_SYMBOL_RESERVED, got {other:?}"),
+    }
+
+    // 4. Update custom slot config
+    let upd_payload = json!({
+        "slot_id": "slot_sol",
+        "symbol": "SOLUSDT",
+        "base_ratio": 0.04,
+        "min_order_value": 10.0,
+        "tp_multiplier": 1.015,
+        "grid_pcts": [1.5, 2.5],
+        "safety_allocations": [0.08, 0.15]
+    });
+    let upd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/martin/slots/slot_sol")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upd_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+    let u_json: Value =
+        serde_json::from_slice(&upd_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(u_json["data"]["config"]["grid_pcts"].as_array().unwrap().len(), 2);
+
+    // 5. Delete default slot rejected; delete custom slot succeeds
+    let del_def = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/martin/slots/default")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_def.status(), StatusCode::BAD_REQUEST);
+
+    let del_sol = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/martin/slots/slot_sol")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_sol.status(), StatusCode::OK);
+    assert!(!state.plugins.is_strategy_reserved_symbol("SOLUSDT").await);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase2_martin_backtest_engine_and_api() {
+    use okx_sentinel_backend::services::{
+        martin::MartinSlotConfig,
+        martin_backtest::{run_martin_backtest, MartinBacktestRequest},
+    };
+
+    let cfg = MartinSlotConfig::default_hype();
+    let req = MartinBacktestRequest {
+        symbol: Some("HYPEUSDT".into()),
+        interval: "15m".into(),
+        limit: 100,
+        initial_balance: 1000.0,
+        leverage: 10.0,
+        maker_fee_bps: 2.0,
+        taker_fee_bps: 5.0,
+        base_ratio: None,
+        min_order_value: None,
+        tp_multiplier: None,
+        grid_pcts: None,
+        safety_allocations: None,
+    };
+
+    // 1. Dip fills safety layers then rebound completes TP cycle with positive PnL
+    let rebound_bars = vec![
+        json!([1000, "100.0", "100.2", "97.5", "98.0"]),
+        json!([2000, "98.0", "102.0", "97.8", "101.5"]),
+        json!([3000, "101.5", "103.0", "101.0", "102.5"]),
+    ];
+    let res = run_martin_backtest(&rebound_bars, &req, &cfg).unwrap();
+    assert!(res.completed_cycles >= 1);
+    assert!(res.max_grid_level_reached >= 1);
+    assert!(res.net_pnl > 0.0);
+    assert!(!res.liquidated);
+
+    // 2. Extreme crash triggers liquidation detection
+    let crash_bars = vec![
+        json!([1000, "100.0", "100.0", "10.0", "10.0"]),
+        json!([2000, "10.0", "10.0", "5.0", "5.0"]),
+    ];
+    let crash_res = run_martin_backtest(&crash_bars, &req, &cfg).unwrap();
+    assert!(crash_res.liquidated);
+    assert_eq!(crash_res.final_equity, 0.0);
+
+    // 3. API endpoint /api/v1/martin/backtest works with FakeBinance klines
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let fake_binance = Arc::new(FakeBinance::new());
+    *fake_binance.klines.lock().await = rebound_bars;
+    let mut state = AppState::build(pool.clone(), settings);
+    state.binance = fake_binance;
+    let app = build_router(state);
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    let api_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/backtest")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"symbol":"HYPEUSDT","interval":"15m","limit":100,"initial_balance":1000,"leverage":10}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&api_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["data"]["completed_cycles"].as_u64().unwrap() >= 1);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase2_per_trader_rules_multiplier_and_reverse_copy() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings.clone());
+    let app = build_router(state);
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // 1. PUT per-trader rule: multiplier 20, reverse_copy true, TP 5%, SL 3%
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/copytrade/trader-rules/1")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"trader_id":1,"enabled":true,"notional_multiplier":20,"reverse_copy":true,"take_profit_pct":5,"stop_loss_pct":3}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    // 2. GET lists the saved rule
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/trader-rules")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let lj: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(lj["data"].as_array().unwrap().len(), 1);
+    assert_eq!(lj["data"][0]["reverse_copy"], true);
+
+    // 3. Process OKX LONG event -> opens SHORT (SELL) on Binance with 20x min_notional (100U) & TP/SL stored
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2000), None)
+        .await;
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    risk.ensure_initialized().await;
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let svc = CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance.clone(),
+        notifier,
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        metrics,
+    );
+
+    let open_ev = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2000),
+        "SUB_REV_1",
+        Some(Decimal::from(1)),
+        None,
+    );
+    svc.process_event(&open_ev, "TRADER_TEST_1", "YANGMING.C").await;
+
+    let orders = binance.orders.lock().await;
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].1, "SELL");
+    drop(orders);
+
+    let (side, is_rev, tp_px, sl_px, notional): (String, bool, Option<String>, Option<String>, String) =
+        sqlx::query_as(
+            "SELECT side, is_reversed, CAST(tp_price AS TEXT), CAST(sl_price AS TEXT), CAST(notional_usd AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'SUB_REV_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(side, "short");
+    assert!(is_rev);
+    assert!(Decimal::from_str(&notional).unwrap() >= Decimal::from(99));
+    // Short TP is 2000 * 0.95 = 1900, SL is 2000 * 1.03 = 2060
+    assert_eq!(Decimal::from_str(&tp_px.unwrap()).unwrap(), Decimal::from(1900));
+    assert_eq!(Decimal::from_str(&sl_px.unwrap()).unwrap(), Decimal::from(2060));
+
+    // 4. DELETE resets trader rule
+    let del_resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/copytrade/trader-rules/1")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase2_local_tp_sl_trigger_closes_position() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from_str("0.05").unwrap());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    // Price hits TP (2100 >= 2080)
+    okx_ws
+        .seed_ticker("ETH-USDT-SWAP", Decimal::from(2100), None)
+        .await;
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    risk.ensure_initialized().await;
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let svc = CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance.clone(),
+        notifier,
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        metrics,
+    );
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, is_reversed, tp_pct, sl_pct, tp_price, sl_price,
+            created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_TPSL_1', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'long', '0.05', '2000', 20, '100',
+            'open', 0, '4', '3', '2080', '1940',
+            ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let triggered = svc.check_local_tp_sl_triggers().await;
+    assert_eq!(triggered, 1);
+
+    let (status,): (String,) = sqlx::query_as(
+        "SELECT status FROM copy_trade_positions WHERE sub_pos_id = 'SUB_TPSL_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "closed");
+
+    let (action,): (String,) = sqlx::query_as(
+        "SELECT action FROM copy_trade_orders WHERE sub_pos_id = 'SUB_TPSL_1' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(action, "LOCAL_TP");
+
+    pool.close().await;
+}

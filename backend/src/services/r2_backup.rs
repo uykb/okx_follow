@@ -583,6 +583,64 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         hasher.update(line.as_bytes());
     }
 
+    let slots = sqlx::query(
+        r#"
+        SELECT slot_id, symbol, config_json, paused, state, cycle_id, grid_placed, grid_filled_count
+        FROM martin_slots
+        ORDER BY slot_id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !slots.is_empty() {
+        hasher.update(b"MS2:");
+        for r in slots {
+            let line = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<String, _>("slot_id").unwrap_or_default(),
+                r.try_get::<String, _>("symbol").unwrap_or_default(),
+                r.try_get::<String, _>("config_json").unwrap_or_default(),
+                r.try_get::<bool, _>("paused").unwrap_or(true),
+                r.try_get::<String, _>("state").unwrap_or_default(),
+                r.try_get::<i64, _>("cycle_id").unwrap_or(0),
+                r.try_get::<bool, _>("grid_placed").unwrap_or(false),
+                r.try_get::<i64, _>("grid_filled_count").unwrap_or(0),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let tcr = sqlx::query(
+        r#"
+        SELECT trader_id, enabled, notional_multiplier, direction_filter, reverse_copy,
+               take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist
+        FROM trader_copy_rules
+        ORDER BY trader_id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !tcr.is_empty() {
+        hasher.update(b"TCR:");
+        for r in tcr {
+            let line = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<i64, _>("trader_id").unwrap_or(0),
+                r.try_get::<bool, _>("enabled").unwrap_or(true),
+                r.try_get::<Option<String>, _>("notional_multiplier").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("direction_filter").ok().flatten().unwrap_or_default(),
+                r.try_get::<bool, _>("reverse_copy").unwrap_or(false),
+                r.try_get::<Option<String>, _>("take_profit_pct").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("stop_loss_pct").ok().flatten().unwrap_or_default(),
+                r.try_get::<String, _>("symbol_whitelist").unwrap_or_default(),
+                r.try_get::<String, _>("symbol_blacklist").unwrap_or_default(),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
     Ok(hex::encode(hasher.finalize()))
 }
 

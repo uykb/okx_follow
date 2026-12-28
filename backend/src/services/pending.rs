@@ -279,6 +279,12 @@ impl PendingOrderService {
             fill_price
         };
         let new_notional = total_qty * weighted_px;
+        let (recalc_tp, recalc_sl) = crate::services::copytrade::CopyTradeService::compute_tp_sl_prices(
+            &pos.side,
+            weighted_px,
+            pos.tp_pct,
+            pos.sl_pct,
+        );
 
         let clear_order_id = remaining_pending <= Decimal::ZERO;
         let _ = if clear_order_id {
@@ -286,14 +292,17 @@ impl PendingOrderService {
                 r#"
                 UPDATE copy_trade_positions
                 SET binance_qty = ?1, open_price = ?2, notional_usd = ?3,
-                    pending_qty = '0', pending_status = ?4, updated_at = ?5
-                WHERE id = ?6
+                    pending_qty = '0', pending_status = ?4,
+                    tp_price = ?5, sl_price = ?6, updated_at = ?7
+                WHERE id = ?8
                 "#,
             )
             .bind(total_qty.to_string())
             .bind(weighted_px.to_string())
             .bind(new_notional.to_string())
             .bind(new_pending_status)
+            .bind(recalc_tp.map(|d| d.to_string()))
+            .bind(recalc_sl.map(|d| d.to_string()))
             .bind(&now_str)
             .bind(pos.id)
             .execute(&self.pool)
@@ -303,8 +312,9 @@ impl PendingOrderService {
                 r#"
                 UPDATE copy_trade_positions
                 SET binance_qty = ?1, open_price = ?2, notional_usd = ?3,
-                    pending_qty = ?4, pending_status = ?5, updated_at = ?6
-                WHERE id = ?7
+                    pending_qty = ?4, pending_status = ?5,
+                    tp_price = ?6, sl_price = ?7, updated_at = ?8
+                WHERE id = ?9
                 "#,
             )
             .bind(total_qty.to_string())
@@ -312,6 +322,8 @@ impl PendingOrderService {
             .bind(new_notional.to_string())
             .bind(remaining_pending.to_string())
             .bind(new_pending_status)
+            .bind(recalc_tp.map(|d| d.to_string()))
+            .bind(recalc_sl.map(|d| d.to_string()))
             .bind(&now_str)
             .bind(pos.id)
             .execute(&self.pool)

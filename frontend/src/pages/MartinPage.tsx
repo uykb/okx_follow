@@ -19,6 +19,8 @@ import { useAppActive } from "@/lib/appVisibility";
 import { confirmBiometricIfEnabled } from "@/lib/native";
 import { useTheme } from "@/lib/theme";
 import { BottomSheet } from "@/components/BottomSheet";
+import { MartinBacktestSheet } from "@/components/MartinBacktestSheet";
+import { MartinSlotSheet } from "@/components/MartinSlotSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
@@ -27,9 +29,11 @@ import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import {
   AlertTriangle,
   CandlestickChart,
+  FlaskConical,
   Grid3x3,
   PauseCircle,
   PlayCircle,
+  Plus,
   PowerOff,
   RefreshCw,
   ShieldCheck,
@@ -282,6 +286,9 @@ export function MartinPage() {
   const { theme } = useTheme();
   const appActive = useAppActive();
   const [interval, setInterval] = useState("1h");
+  const [activeSlot, setActiveSlot] = useState("default");
+  const [showBacktest, setShowBacktest] = useState(false);
+  const [showNewSlot, setShowNewSlot] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
@@ -310,9 +317,15 @@ export function MartinPage() {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
 
+  const { data: slots = [] } = useQuery({
+    queryKey: ["martinSlots"],
+    queryFn: api.getMartinSlots,
+    refetchInterval: appActive ? 5000 : false,
+  });
+
   const { data: state } = useQuery({
-    queryKey: ["martinState"],
-    queryFn: api.getMartinState,
+    queryKey: ["martinState", activeSlot],
+    queryFn: () => api.getMartinState(activeSlot),
     refetchInterval: appActive ? 2000 : false,
   });
 
@@ -321,17 +334,19 @@ export function MartinPage() {
     isFetching: fetchingKlines,
     refetch: refetchKlines,
   } = useQuery({
-    queryKey: ["martinKlines", interval],
-    queryFn: () => api.getMartinKlines(interval, 200),
+    queryKey: ["martinKlines", activeSlot, interval],
+    queryFn: () => api.getMartinKlines(interval, 200, activeSlot),
     refetchOnWindowFocus: false,
   });
 
   const invalidateAll = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["martinState"] });
+    await queryClient.invalidateQueries({ queryKey: ["martinState", activeSlot] });
+    await queryClient.invalidateQueries({ queryKey: ["martinSlots"] });
   };
 
   const pauseMutation = useMutation({
-    mutationFn: (pause: boolean) => (pause ? api.pauseMartin() : api.resumeMartin()),
+    mutationFn: (pause: boolean) =>
+      pause ? api.pauseMartin(activeSlot) : api.resumeMartin(activeSlot),
     onSuccess: async (_, pause) => {
       emitIsland({
         message: pause ? "马丁策略已暂停（保留已有持仓与挂单）" : "马丁策略已恢复自动运行",
@@ -355,7 +370,7 @@ export function MartinPage() {
       if (!auth.authenticated) {
         throw new Error(auth.reason || "身份验证未通过");
       }
-      return api.emergencyCloseMartin();
+      return api.emergencyCloseMartin(activeSlot);
     },
     onSuccess: async (res) => {
       emitIsland({
@@ -510,7 +525,7 @@ export function MartinPage() {
       activeController = controller;
 
       void openAuthorizedSseStream(
-        `/api/v1/martin/kline-stream?interval=${encodeURIComponent(interval)}`,
+        `/api/v1/martin/kline-stream?interval=${encodeURIComponent(interval)}&slot=${encodeURIComponent(activeSlot)}`,
         {
           signal: controller.signal,
           onOpen: () => {
@@ -569,7 +584,7 @@ export function MartinPage() {
       disposed = true;
       disconnect();
     };
-  }, [interval, appActive]);
+  }, [interval, activeSlot, appActive]);
 
   // Strategy Overlays (Entry Avg, TP Target, Safety Grid Orders)
   useEffect(() => {
@@ -722,26 +737,33 @@ export function MartinPage() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowBacktest(true)}
+              title="回测"
+              aria-label="回测"
+              className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+            >
+              <FlaskConical className="w-4 h-4" />
+            </button>
+
             <GlassPopover
               align="end"
-              ariaLabel="查看双向隔离说明"
+              ariaLabel="隔离状态"
               trigger={
                 <span
-                  title="HYPEUSDT 跟单隔离中（互不干扰）"
+                  title="策略隔离"
                   className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-[#eafaf3] dark:bg-[#00c076]/15 border border-[#a3e9cb] dark:border-[#00c076]/30 text-[#008a52] dark:text-[#00c076] cursor-pointer transition-transform active:scale-95"
                 >
                   <ShieldCheck className="w-4 h-4" />
                 </span>
               }
               content={
-                <div className="space-y-1.5">
-                  <div className="font-bold text-[#008a52] dark:text-[#00c076] flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>HYPEUSDT 双向隔离运行中</span>
+                <div className="space-y-1 text-[11px] font-mono text-gray-700 dark:text-gray-200">
+                  <div className="font-sans font-bold text-[#008a52] dark:text-[#00c076]">
+                    {state?.symbol || "HYPEUSDT"} 隔离
                   </div>
-                  <p className="text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
-                    马丁挂单统一使用 <code className="font-mono font-semibold">martin_</code> 前缀，OKX 跟单引擎自动跳过 HYPEUSDT，撤单与风控互不干扰。
-                  </p>
+                  <div>前缀 martin_</div>
                 </div>
               }
             />
@@ -781,7 +803,62 @@ export function MartinPage() {
             </button>
           </div>
         </div>
+
+        {/* Slot switcher pills */}
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {(slots.length > 0
+            ? slots
+            : [
+                {
+                  slot_id: activeSlot,
+                  symbol: state?.symbol || "HYPEUSDT",
+                  paused: Boolean(state?.paused),
+                },
+              ]
+          ).map((s) => {
+            const selected = s.slot_id === activeSlot;
+            return (
+              <button
+                key={s.slot_id}
+                type="button"
+                onClick={() => setActiveSlot(s.slot_id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-semibold border shrink-0 transition-colors ${
+                  selected
+                    ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                    : "bg-surface-subtle text-gray-600 dark:text-gray-300 border-surface-border hover:bg-surface-hover"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    s.paused ? "bg-amber-400" : "bg-[#00c076]"
+                  }`}
+                />
+                <span>{s.symbol}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setShowNewSlot(true)}
+            aria-label="新增槽位"
+            className="inline-flex items-center justify-center w-6 h-6 rounded-full border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300 shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
+
+      <MartinBacktestSheet
+        open={showBacktest}
+        onClose={() => setShowBacktest(false)}
+        defaultSymbol={state?.symbol || "HYPEUSDT"}
+        defaultConfig={state?.config}
+      />
+      <MartinSlotSheet
+        open={showNewSlot}
+        onClose={() => setShowNewSlot(false)}
+        onCreated={(id) => setActiveSlot(id)}
+      />
 
       {/* Position Detail (Unified Responsive Card) */}
       <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">

@@ -235,6 +235,11 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     ensure_column_exists(pool, "copy_trade_positions", "pending_order_id", "VARCHAR(64) NULL").await?;
     ensure_column_exists(pool, "copy_trade_positions", "pending_status", "VARCHAR(24) NULL").await?;
     ensure_column_exists(pool, "copy_trade_positions", "pending_expire_at", "DATETIME NULL").await?;
+    ensure_column_exists(pool, "copy_trade_positions", "is_reversed", "BOOLEAN NOT NULL DEFAULT 0").await?;
+    ensure_column_exists(pool, "copy_trade_positions", "tp_pct", "NUMERIC(10, 4) NULL").await?;
+    ensure_column_exists(pool, "copy_trade_positions", "sl_pct", "NUMERIC(10, 4) NULL").await?;
+    ensure_column_exists(pool, "copy_trade_positions", "tp_price", "NUMERIC(24, 8) NULL").await?;
+    ensure_column_exists(pool, "copy_trade_positions", "sl_price", "NUMERIC(24, 8) NULL").await?;
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS ix_copy_trade_trader_subpos ON copy_trade_positions (trader_id, sub_pos_id, status)",
@@ -580,6 +585,62 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_app_notifications_unread ON app_notifications (read_at)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS martin_slots (
+            slot_id VARCHAR(64) PRIMARY KEY,
+            symbol VARCHAR(32) NOT NULL UNIQUE,
+            config_json TEXT NOT NULL,
+            paused BOOLEAN NOT NULL DEFAULT 1,
+            state VARCHAR(32) NOT NULL DEFAULT 'IDLE',
+            cycle_id INTEGER NOT NULL DEFAULT 0,
+            initial_entry_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+            current_tp_order_id VARCHAR(64) NULL,
+            last_tp_qty NUMERIC(24, 8) NOT NULL DEFAULT '0',
+            last_tp_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+            grid_placed BOOLEAN NOT NULL DEFAULT 0,
+            grid_filled_count INTEGER NOT NULL DEFAULT 0,
+            last_tp_fill_at DATETIME NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    ensure_column_exists(pool, "martin_fills", "slot_id", "VARCHAR(64) NOT NULL DEFAULT 'default'").await?;
+    ensure_column_exists(pool, "martin_alerts", "slot_id", "VARCHAR(64) NOT NULL DEFAULT 'default'").await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_martin_fills_slot ON martin_fills (slot_id, id DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_martin_alerts_slot ON martin_alerts (slot_id, id DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS trader_copy_rules (
+            trader_id INTEGER PRIMARY KEY REFERENCES monitored_traders(id) ON DELETE CASCADE,
+            enabled BOOLEAN NOT NULL DEFAULT 1,
+            notional_multiplier NUMERIC(12, 4) NULL,
+            direction_filter VARCHAR(16) NULL,
+            reverse_copy BOOLEAN NOT NULL DEFAULT 0,
+            take_profit_pct NUMERIC(10, 4) NULL,
+            stop_loss_pct NUMERIC(10, 4) NULL,
+            symbol_whitelist TEXT NOT NULL DEFAULT '[]',
+            symbol_blacklist TEXT NOT NULL DEFAULT '[]',
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
     )
     .execute(pool)
     .await?;
@@ -946,6 +1007,11 @@ pub fn row_to_copy_position(row: &SqliteRow) -> CopyTradePosition {
         pending_order_id: row.try_get("pending_order_id").ok().flatten(),
         pending_status: row.try_get("pending_status").ok().flatten(),
         pending_expire_at: get_opt_datetime(row, "pending_expire_at"),
+        is_reversed: row.try_get("is_reversed").unwrap_or(false),
+        tp_pct: get_opt_decimal(row, "tp_pct"),
+        sl_pct: get_opt_decimal(row, "sl_pct"),
+        tp_price: get_opt_decimal(row, "tp_price"),
+        sl_price: get_opt_decimal(row, "sl_price"),
         created_at: get_datetime(row, "created_at"),
         updated_at: get_datetime(row, "updated_at"),
     }
