@@ -4539,7 +4539,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     let h_json: Value =
         serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["latest_app_version"], "0.5.2");
+    assert_eq!(h_json["latest_app_version"], "0.5.3");
     assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
 
     // Suppressed: muted category "signal" (even critical)
@@ -8087,4 +8087,105 @@ async fn test_phase4_r2_compressed_pitr_rollback_and_sse_state_delta() {
         RestoreOutcome::Restored { bytes, .. } => assert!(bytes >= 4096),
         other => panic!("expected transparent gzip restore, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_trader_slot_no_reuse_on_delete() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("slots.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    let addrs = [
+        "0x1111111111111111111111111111111111111111",
+        "0x2222222222222222222222222222222222222222",
+        "0x3333333333333333333333333333333333333333",
+        "0x4444444444444444444444444444444444444444",
+    ];
+    let mut created_ids = Vec::new();
+    for (idx, addr) in addrs[..3].iter().enumerate() {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/traders")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "exchange": "hyperliquid", "unique_code": addr }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["data"]["slot_no"], (idx + 1) as i64);
+        created_ids.push(body["data"]["id"].as_i64().unwrap());
+    }
+
+    // Delete #2
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/traders/{}", created_ids[1]))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    // Add 4th trader -> reuses slot_no = 2 while DB id = 4
+    let r4 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "hyperliquid", "unique_code": addrs[3] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::CREATED);
+    let b4: Value =
+        serde_json::from_slice(&r4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b4["data"]["slot_no"], 2);
+    assert_eq!(b4["data"]["id"], 4);
+
+    // List returns slots sorted ascending: [1, 2, 3]
+    let list_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let slots: Vec<i64> = list_json["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["slot_no"].as_i64().unwrap())
+        .collect();
+    assert_eq!(slots, vec![1, 2, 3]);
+
+    pool.close().await;
 }

@@ -106,7 +106,7 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
         >
           {traders.map((t) => (
             <option key={t.id} value={t.id}>
-              #{t.id} {t.nick_name || t.unique_code.slice(-6)}
+              #{t.slot_no ?? t.id} {t.nick_name || t.unique_code.slice(-6)}
             </option>
           ))}
         </select>

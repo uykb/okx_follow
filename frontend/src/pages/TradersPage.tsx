@@ -29,7 +29,6 @@ export function TradersPage() {
     exchange: "okx",
     unique_code: "",
     nick_name: "",
-    poll_interval: 3,
   });
 
   const { data: tradersData, isLoading } = useQuery({
@@ -43,7 +42,7 @@ export function TradersPage() {
     onSuccess: (created) => {
       queryClient.invalidateQueries({ queryKey: ["traders"] });
       setIsModalOpen(false);
-      setFormData({ exchange: "okx", unique_code: "", nick_name: "", poll_interval: 3 });
+      setFormData({ exchange: "okx", unique_code: "", nick_name: "" });
       setFormError(null);
       emitIsland({
         message: `已添加监控: ${created.nick_name || created.unique_code}`,
@@ -167,7 +166,9 @@ export function TradersPage() {
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-gray-400">#{t.id}</span>
+                    <span className="font-mono text-xs font-bold text-gray-400">
+                      #{t.slot_no ?? t.id}
+                    </span>
                     <span className="text-base font-bold text-gray-900 dark:text-white truncate">
                       {t.nick_name || (
                         <span className="text-gray-400 italic font-normal">未命名交易员</span>
@@ -204,17 +205,17 @@ export function TradersPage() {
                 <div>
                   <span className="text-gray-400 block text-[11px]">轮询频率</span>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
-                      {t.poll_interval} 秒/次
-                    </span>
-                    {t.poll_tier === "burst" && t.effective_poll_interval != null && (
+                    {t.poll_tier === "burst" && t.effective_poll_interval != null ? (
                       <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
                         极速 {t.effective_poll_interval}s
                       </span>
-                    )}
-                    {t.poll_tier === "eco" && t.effective_poll_interval != null && (
+                    ) : t.poll_tier === "eco" && t.effective_poll_interval != null ? (
                       <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-surface-subtle text-gray-500 dark:text-gray-400 border border-surface-border">
                         节能 {t.effective_poll_interval}s
+                      </span>
+                    ) : (
+                      <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
+                        自适应 {t.effective_poll_interval ?? t.poll_interval}s
                       </span>
                     )}
                   </div>
@@ -326,43 +327,11 @@ export function TradersPage() {
               </label>
               <input
                 type="text"
-                placeholder="留空则自动从 OKX 拉取官方昵称"
+                placeholder="留空则自动拉取官方昵称"
                 value={formData.nick_name}
                 onChange={(e) => setFormData({ ...formData, nick_name: e.target.value })}
                 className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"
               />
-            </div>
-
-            <div>
-              <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold mb-1">
-                独立轮询间隔 (2~60 秒)
-              </label>
-              <input
-                type="number"
-                min={2}
-                max={60}
-                value={formData.poll_interval}
-                onChange={(e) =>
-                  setFormData({ ...formData, poll_interval: parseInt(e.target.value) || 3 })
-                }
-                className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-              />
-              <div className="flex items-center gap-1.5 mt-2">
-                {[2, 3, 5, 10].map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    onClick={() => setFormData({ ...formData, poll_interval: sec })}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border transition-colors ${
-                      formData.poll_interval === sec
-                        ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                        : "bg-surface-subtle border-surface-border text-gray-600 dark:text-gray-300 hover:bg-surface-hover"
-                    }`}
-                  >
-                    {sec}s
-                  </button>
-                ))}
-              </div>
             </div>
 
             <div className="flex items-center justify-end space-x-2 pt-3 border-t border-surface-border">

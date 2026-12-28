@@ -7,6 +7,7 @@ export interface PageResult<T> {
 
 export interface Trader {
   id: number;
+  slot_no?: number | null;
   exchange: string;
   unique_code: string;
   nick_name: string;
@@ -24,7 +25,7 @@ export interface TraderCreatePayload {
   exchange: string;
   unique_code: string;
   nick_name?: string;
-  poll_interval: number;
+  poll_interval?: number;
 }
 
 export interface TraderUpdatePayload {

@@ -455,6 +455,43 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     ensure_column_exists(pool, "monitored_traders", "consecutive_errors", "INTEGER NOT NULL DEFAULT 0").await?;
     ensure_column_exists(pool, "monitored_traders", "last_error", "TEXT NULL").await?;
+    ensure_column_exists(pool, "monitored_traders", "slot_no", "INTEGER NULL").await?;
+
+    // Clear stale display slot numbers on soft-deleted rows and backfill active rows cleanly.
+    let _ = sqlx::query(
+        "UPDATE monitored_traders SET slot_no = NULL WHERE is_deleted = 1 AND slot_no IS NOT NULL",
+    )
+    .execute(pool)
+    .await;
+    let missing_ids: Vec<(i64,)> = sqlx::query_as(
+        "SELECT id FROM monitored_traders WHERE is_deleted = 0 AND slot_no IS NULL ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !missing_ids.is_empty() {
+        let mut used: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
+            "SELECT slot_no FROM monitored_traders WHERE is_deleted = 0 AND slot_no IS NOT NULL",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        let mut next = 1i64;
+        for (tid,) in missing_ids {
+            while used.contains(&next) {
+                next += 1;
+            }
+            let _ = sqlx::query("UPDATE monitored_traders SET slot_no = ?1 WHERE id = ?2")
+                .bind(next)
+                .bind(tid)
+                .execute(pool)
+                .await;
+            used.insert(next);
+            next += 1;
+        }
+    }
 
     sqlx::query(
         r#"
@@ -957,6 +994,7 @@ pub fn get_opt_datetime(row: &SqliteRow, col: &str) -> Option<DateTime<Utc>> {
 pub fn row_to_trader(row: &SqliteRow) -> MonitoredTrader {
     MonitoredTrader {
         id: row.get("id"),
+        slot_no: row.try_get("slot_no").ok().flatten(),
         user_id: row.try_get("user_id").unwrap_or_else(|_| "default".to_string()),
         exchange: row.get("exchange"),
         unique_code: row.get("unique_code"),

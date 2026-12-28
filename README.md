@@ -1,6 +1,6 @@
 # OKX Sentinel
 
-基于 **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2 快照)** 纯后端 API（`debian:bookworm-slim`）与 **React 18 + Capacitor 7 独立 Android APK** 构建的 OKX 交易员信号监控、本机实时告警、币安 USDⓈ-M 合约自动跟单与 `HYPEUSDT` 马丁网格系统（`v0.5.2`）。
+基于 **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2 快照)** 纯后端 API（`debian:bookworm-slim`）与 **React 18 + Capacitor 7 独立 Android APK** 构建的 OKX 交易员信号监控、本机实时告警、币安 USDⓈ-M 合约自动跟单与 `HYPEUSDT` 马丁网格系统（`v0.5.3`）。
 
 ## 核心能力
 

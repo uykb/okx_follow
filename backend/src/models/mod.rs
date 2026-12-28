@@ -31,6 +31,8 @@ pub struct PageResult<T: Serialize> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitoredTrader {
     pub id: i64,
+    #[serde(default)]
+    pub slot_no: Option<i64>,
     pub user_id: String,
     pub exchange: String,
     pub unique_code: String,
@@ -46,6 +48,8 @@ pub struct MonitoredTrader {
 #[derive(Debug, Clone, Serialize)]
 pub struct TraderListItemDTO {
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_no: Option<i64>,
     pub exchange: String,
     pub unique_code: String,
     pub nick_name: String,

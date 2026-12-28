@@ -42,6 +42,7 @@ fn default_page_size() -> i64 {
 fn to_response_dto(t: MonitoredTrader) -> Value {
     json!({
         "id": t.id,
+        "slot_no": t.slot_no,
         "exchange": t.exchange,
         "unique_code": t.unique_code,
         "nick_name": t.nick_name,
@@ -51,6 +52,23 @@ fn to_response_dto(t: MonitoredTrader) -> Value {
         "created_at": t.created_at,
         "updated_at": t.updated_at,
     })
+}
+
+async fn next_free_slot_no(pool: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
+    let used: Vec<i64> = sqlx::query_scalar(
+        "SELECT slot_no FROM monitored_traders WHERE is_deleted = 0 AND slot_no IS NOT NULL ORDER BY slot_no ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut candidate = 1i64;
+    for slot in used {
+        if slot == candidate {
+            candidate += 1;
+        } else if slot > candidate {
+            break;
+        }
+    }
+    Ok(candidate)
 }
 
 async fn create_trader(
@@ -119,17 +137,19 @@ async fn create_trader(
         nick_name = format!("交易员_{tail}");
     }
 
+    let slot_no = next_free_slot_no(&state.pool).await?;
     let now_str = Utc::now().to_rfc3339();
     let row = sqlx::query(
         r#"
         INSERT INTO monitored_traders (
-            user_id, exchange, unique_code, nick_name, is_active, poll_interval,
+            user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval,
             created_at, updated_at, is_deleted
         ) VALUES (
-            'default', ?1, ?2, ?3, 1, ?4, ?5, ?5, 0
+            'default', ?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, 0
         ) RETURNING *
         "#,
     )
+    .bind(slot_no)
     .bind(&exchange_norm)
     .bind(&profile.unique_code)
     .bind(&nick_name)
@@ -184,7 +204,7 @@ async fn list_traders(
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM monitored_traders WHERE is_deleted = 0 AND is_active = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                "SELECT * FROM monitored_traders WHERE is_deleted = 0 AND is_active = ?1 ORDER BY COALESCE(slot_no, id) ASC LIMIT ?2 OFFSET ?3",
             )
             .bind(active)
             .bind(page_size)
@@ -199,7 +219,7 @@ async fn list_traders(
                     .fetch_one(&state.pool)
                     .await?;
             let rows = sqlx::query(
-                "SELECT * FROM monitored_traders WHERE is_deleted = 0 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+                "SELECT * FROM monitored_traders WHERE is_deleted = 0 ORDER BY COALESCE(slot_no, id) ASC LIMIT ?1 OFFSET ?2",
             )
             .bind(page_size)
             .bind(offset)
@@ -239,6 +259,7 @@ async fn list_traders(
                 poll_tier: rt.map(|r| r.tier.clone()),
                 effective_poll_interval: rt.map(|r| r.effective_interval_sec),
                 id: t.id,
+                slot_no: t.slot_no,
                 exchange: t.exchange,
                 unique_code: t.unique_code,
                 nick_name: t.nick_name,
@@ -360,7 +381,7 @@ async fn delete_trader(
     let now_str = Utc::now().to_rfc3339();
     let mut tx = state.pool.begin().await?;
     sqlx::query(
-        "UPDATE monitored_traders SET is_deleted = 1, is_active = 0, updated_at = ?1 WHERE id = ?2",
+        "UPDATE monitored_traders SET is_deleted = 1, is_active = 0, slot_no = NULL, updated_at = ?1 WHERE id = ?2",
     )
     .bind(&now_str)
     .bind(trader_id)
