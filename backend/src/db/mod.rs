@@ -704,6 +704,24 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS binance_shadow_ledger (
+            portfolio_id VARCHAR(64) PRIMARY KEY,
+            position_show BOOLEAN NOT NULL DEFAULT 1,
+            initialized BOOLEAN NOT NULL DEFAULT 0,
+            last_order_time INTEGER NOT NULL DEFAULT 0,
+            seen_fingerprints_json TEXT NOT NULL DEFAULT '[]',
+            positions_json TEXT NOT NULL DEFAULT '{}',
+            drift_flag BOOLEAN NOT NULL DEFAULT 0,
+            drift_reason TEXT NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     prune_historical_tables(pool).await;
 
     Ok(())

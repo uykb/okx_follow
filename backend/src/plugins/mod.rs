@@ -142,6 +142,35 @@ fn validate_hyperliquid_config(cfg: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_binance_lead_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(u) = obj.get("base_url") {
+        let s = u
+            .as_str()
+            .ok_or_else(|| "base_url must be a string".to_string())?
+            .trim();
+        if !s.starts_with("http://") && !s.starts_with("https://") {
+            return Err("base_url must start with http:// or https://".to_string());
+        }
+    }
+    if let Some(m) = obj.get("mode") {
+        let s = m
+            .as_str()
+            .ok_or_else(|| "mode must be a string".to_string())?;
+        if !matches!(s, "auto" | "positions" | "shadow_ledger") {
+            return Err("mode must be 'auto', 'positions', or 'shadow_ledger'".to_string());
+        }
+    }
+    if let Some(f) = obj.get("fail_closed_on_drift") {
+        if !f.is_boolean() {
+            return Err("fail_closed_on_drift must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_webhook_config(cfg: &Value) -> Result<(), String> {
     let Some(obj) = cfg.as_object() else {
         return Err("config must be a JSON object".to_string());
@@ -445,6 +474,23 @@ impl PluginRegistry {
                 "info_url": "https://api.hyperliquid.xyz/info",
             }),
             validator: Some(validate_hyperliquid_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "source.binance_lead".to_string(),
+                kind: PluginKind::SignalSource,
+                name: "币安带单".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "base_url": "https://www.binance.com",
+                "mode": "auto",
+                "fail_closed_on_drift": true,
+            }),
+            validator: Some(validate_binance_lead_config),
         });
 
         reg.register_descriptor(DescriptorPlugin {

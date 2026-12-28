@@ -19,6 +19,7 @@ export interface Trader {
   active_position_count?: number;
   poll_tier?: "burst" | "normal" | "eco" | "fixed" | string;
   effective_poll_interval?: number;
+  source_mode?: "positions" | "shadow_ledger" | "drift" | string;
 }
 
 export interface TraderCreatePayload {

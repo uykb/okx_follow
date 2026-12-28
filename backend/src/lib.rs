@@ -20,6 +20,7 @@ use crate::{
     api::{auth::LoginRateLimiter, copytrade::LiveBinanceSnapshot},
     collectors::{
         binance::{BinanceApi, BinanceFuturesClient},
+        binance_lead::BinanceLeadAdapter,
         binance_ws::BinanceUserStreamHub,
         hyperliquid::HyperliquidAdapter,
         okx::OKXExchangeAdapter,
@@ -54,6 +55,7 @@ pub struct AppState {
     pub okx: Arc<OKXExchangeAdapter>,
     pub okx_ws: Arc<OkxWsClient>,
     pub hyperliquid: Arc<HyperliquidAdapter>,
+    pub binance_lead: Arc<BinanceLeadAdapter>,
     pub binance: Arc<dyn BinanceApi>,
     pub binance_client: Arc<BinanceFuturesClient>,
     pub notifier: Arc<AppNotifier>,
@@ -112,6 +114,7 @@ impl AppState {
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
         let plugins = PluginRegistry::new(pool.clone());
         let hyperliquid = Arc::new(HyperliquidAdapter::new(plugins.clone()));
+        let binance_lead = Arc::new(BinanceLeadAdapter::new(pool.clone(), plugins.clone()));
         let user_stream = BinanceUserStreamHub::new();
         let risk = Arc::new(RiskEngine::with_plugins(pool.clone(), plugins.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
@@ -207,7 +210,8 @@ impl AppState {
                 notifier.clone(),
                 metrics.clone(),
             )
-            .with_hyperliquid(hyperliquid.clone(), plugins.clone()),
+            .with_hyperliquid(hyperliquid.clone(), plugins.clone())
+            .with_binance_lead(binance_lead.clone()),
         );
         let scheduler = Arc::new(Scheduler::with_plugins(
             sync_service.clone(),
@@ -220,6 +224,7 @@ impl AppState {
             okx,
             okx_ws,
             hyperliquid,
+            binance_lead,
             binance,
             binance_client,
             notifier,

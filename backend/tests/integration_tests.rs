@@ -4539,7 +4539,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     let h_json: Value =
         serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["latest_app_version"], "0.5.3");
+    assert_eq!(h_json["latest_app_version"], "0.6.0");
     assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
 
     // Suppressed: muted category "signal" (even critical)
@@ -8186,6 +8186,236 @@ async fn test_trader_slot_no_reuse_on_delete() {
         .map(|it| it["slot_no"].as_i64().unwrap())
         .collect();
     assert_eq!(slots, vec![1, 2, 3]);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_binance_lead_public_and_hidden_shadow_ledger() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use axum::{
+        extract::{Query as AxumQuery, State as AxumState},
+        routing::{get, post},
+        Json as AxumJson, Router,
+    };
+
+    #[derive(Clone, Default)]
+    struct MockBapi {
+        aoying_closed: Arc<AtomicBool>,
+        aoying_order_blocked: Arc<AtomicBool>,
+    }
+
+    async fn mock_detail(AxumQuery(q): AxumQuery<HashMap<String, String>>) -> AxumJson<Value> {
+        let pid = q.get("portfolioId").map(|s| s.as_str()).unwrap_or("");
+        if pid == "5365500429297838337" {
+            AxumJson(json!({
+                "code": "000000",
+                "data": { "nickname": "明犀资本", "positionShow": true, "lastTradeTime": 1735300000000i64 }
+            }))
+        } else if pid == "5075281354358777856" {
+            AxumJson(json!({
+                "code": "000000",
+                "data": { "nickname": "熬鹰资本", "positionShow": false, "lastTradeTime": 1735300005000i64 }
+            }))
+        } else {
+            AxumJson(json!({ "code": "000001", "message": "not found", "data": null }))
+        }
+    }
+
+    async fn mock_positions(AxumQuery(q): AxumQuery<HashMap<String, String>>) -> AxumJson<Value> {
+        let pid = q.get("portfolioId").map(|s| s.as_str()).unwrap_or("");
+        if pid == "5365500429297838337" {
+            AxumJson(json!({
+                "code": "000000",
+                "data": [
+                    { "symbol": "BTCUSDT", "positionAmount": "0.5", "positionSide": "LONG", "entryPrice": "94000", "leverage": 5 },
+                    { "symbol": "ETHUSDT", "positionAmount": "0", "positionSide": "BOTH", "entryPrice": "0", "leverage": 10 }
+                ]
+            }))
+        } else {
+            // Hidden position returns empty array silently
+            AxumJson(json!({ "code": "000000", "data": [] }))
+        }
+    }
+
+    async fn mock_order_history(AxumState(st): AxumState<MockBapi>) -> AxumJson<Value> {
+        if st.aoying_order_blocked.load(Ordering::SeqCst) {
+            return AxumJson(json!({ "code": "11012005", "message": "The system is currently busy", "data": null }));
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        AxumJson(json!({
+            "code": "000000",
+            "data": {
+                "total": 2,
+                "list": [
+                    {
+                        "symbol": "BTCUSDT", "side": "BUY", "positionSide": "SHORT",
+                        "executedQty": "1.0", "avgPrice": "93000", "totalPnl": "500",
+                        "orderTime": now_ms - 600_000, "orderUpdateTime": now_ms - 600_000
+                    },
+                    {
+                        "symbol": "BTCUSDT", "side": "SELL", "positionSide": "SHORT",
+                        "executedQty": "2.0", "avgPrice": "95000", "totalPnl": "0",
+                        "orderTime": now_ms - 60_000, "orderUpdateTime": now_ms - 60_000
+                    }
+                ]
+            }
+        }))
+    }
+
+    async fn mock_position_history(AxumState(st): AxumState<MockBapi>) -> AxumJson<Value> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let closed_ts = if st.aoying_closed.load(Ordering::SeqCst) {
+            now_ms - 10_000
+        } else {
+            now_ms - 500_000
+        };
+        AxumJson(json!({
+            "code": "000000",
+            "data": {
+                "total": 1,
+                "list": [
+                    { "symbol": "BTCUSDT", "side": "Short", "closed": closed_ts, "status": "All Closed", "leverage": 5 }
+                ]
+            }
+        }))
+    }
+
+    let mock_st = MockBapi::default();
+    let bapi_app = Router::new()
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail", get(mock_detail))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions", get(mock_positions))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history", post(mock_order_history))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history", post(mock_position_history))
+        .with_state(mock_st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, bapi_app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("bn_lead.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // Point source.binance_lead base_url at mock server
+    let cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": {
+                            "base_url": format!("http://{addr}"),
+                            "mode": "auto",
+                            "fail_closed_on_drift": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+    // 1. Public positionShow=true trader added by full URL
+    let add_pub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange": "binance_lead",
+                        "unique_code": "https://www.binance.com/zh-CN/copy-trading/lead-details/5365500429297838337"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_pub.status(), StatusCode::CREATED);
+    let pub_json: Value =
+        serde_json::from_slice(&add_pub.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pub_json["data"]["nick_name"], "明犀资本");
+    let pub_id = pub_json["data"]["id"].as_i64().unwrap();
+
+    let pub_out = state.sync_service.sync_trader_positions_detailed(pub_id).await;
+    assert_eq!(pub_out.open_positions_count, 1);
+
+    // 2. Hidden positionShow=false trader (AoYing-style) reconstructs open BTCUSDT short
+    let add_hid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "binance_lead", "unique_code": "5075281354358777856" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_hid.status(), StatusCode::CREATED);
+    let hid_json: Value =
+        serde_json::from_slice(&add_hid.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hid_json["data"]["nick_name"], "熬鹰资本");
+    let hid_id = hid_json["data"]["id"].as_i64().unwrap();
+
+    let hid_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+    assert_eq!(hid_out.open_positions_count, 1);
+
+    let list_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let items = list_json["data"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["source_mode"], "positions");
+    assert_eq!(items[1]["source_mode"], "shadow_ledger");
+
+    // 3. Fail-Closed: when order-history returns 11012005, sync aborts without closing position
+    mock_st.aoying_order_blocked.store(true, Ordering::SeqCst);
+    let _ = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+    let still_open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM trader_positions WHERE trader_id = ?1 AND sub_pos_status = 'open' AND is_deleted = 0",
+    )
+    .bind(hid_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_open, 1);
+
+    // 4. When order-history recovers AND position-history confirms close, position closes cleanly
+    mock_st.aoying_order_blocked.store(false, Ordering::SeqCst);
+    mock_st.aoying_closed.store(true, Ordering::SeqCst);
+    let closed_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+    assert_eq!(closed_out.open_positions_count, 0);
 
     pool.close().await;
 }

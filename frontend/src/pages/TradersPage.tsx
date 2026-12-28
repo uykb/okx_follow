@@ -177,8 +177,18 @@ export function TradersPage() {
                   </div>
                   <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                     <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-surface-hover text-gray-600 dark:text-gray-300 border border-surface-border">
-                      {t.exchange}
+                      {t.exchange === "binance_lead" ? "BINANCE" : t.exchange}
                     </span>
+                    {t.source_mode === "shadow_ledger" && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#eef2ff] text-[#4f46e5] border border-[#c7d2fe] dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30">
+                        推演
+                      </span>
+                    )}
+                    {t.source_mode === "drift" && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30">
+                        漂移
+                      </span>
+                    )}
                     <span className="text-[11px] font-mono text-gray-500 dark:text-gray-400 break-all select-all">
                       {t.unique_code}
                     </span>
@@ -270,11 +280,12 @@ export function TradersPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4 text-sm">
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-3 gap-1.5">
               {(
                 [
                   { id: "okx", label: "OKX" },
                   { id: "hyperliquid", label: "Hyperliquid" },
+                  { id: "binance_lead", label: "Binance" },
                 ] as const
               ).map((ex) => (
                 <button
@@ -295,7 +306,11 @@ export function TradersPage() {
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold">
-                  {formData.exchange === "hyperliquid" ? "钱包地址" : "交易员代码 / 链接"}{" "}
+                  {formData.exchange === "hyperliquid"
+                    ? "钱包地址"
+                    : formData.exchange === "binance_lead"
+                    ? "Portfolio ID / 链接"
+                    : "交易员代码 / 链接"}{" "}
                   <span className="text-red-500">*</span>
                 </label>
                 <button
@@ -313,6 +328,8 @@ export function TradersPage() {
                 placeholder={
                   formData.exchange === "hyperliquid"
                     ? "0x..."
+                    : formData.exchange === "binance_lead"
+                    ? "portfolioId 或带单详情链接"
                     : "uniqueCode / authorId / 分享链接"
                 }
                 value={formData.unique_code}
@@ -372,7 +389,11 @@ export function TradersPage() {
                 <span className="font-mono font-semibold text-gray-900 dark:text-white">
                   {pendingDeleteTrader.nick_name || pendingDeleteTrader.unique_code}
                 </span>{" "}
-                吗？移除后将立即停止对其 OKX 仓位的轮询监控。
+                吗？移除后将立即停止对其{" "}
+                {pendingDeleteTrader.exchange === "binance_lead"
+                  ? "BINANCE"
+                  : pendingDeleteTrader.exchange.toUpperCase()}{" "}
+                仓位的轮询监控。
               </p>
             </div>
 

@@ -90,14 +90,18 @@ async fn create_trader(
         ));
     }
 
-    let exchange_norm = payload.exchange.trim().to_ascii_lowercase();
+    let mut exchange_norm = payload.exchange.trim().to_ascii_lowercase();
+    if exchange_norm == "binance" {
+        exchange_norm = "binance_lead".to_string();
+    }
     let profile = match exchange_norm.as_str() {
         "okx" => state.okx.verify_trader(&payload.unique_code).await,
         "hyperliquid" => state.hyperliquid.verify_address(&payload.unique_code).await,
+        "binance_lead" => state.binance_lead.verify_portfolio(&payload.unique_code).await,
         other => {
             return Err(AppError::bad_request(
                 42200,
-                format!("Unsupported exchange '{other}' (expected 'okx' or 'hyperliquid')"),
+                format!("Unsupported exchange '{other}' (expected 'okx', 'hyperliquid', or 'binance_lead')"),
             ));
         }
     };
@@ -250,14 +254,21 @@ async fn list_traders(
     }
 
     let runtimes = state.scheduler.get_all_runtimes().await;
+    let bn_modes = state.binance_lead.get_ledger_modes().await;
     let items = traders
         .into_iter()
         .map(|t| {
             let rt = runtimes.get(&t.id);
+            let source_mode = if t.exchange == "binance_lead" {
+                bn_modes.get(&t.unique_code).cloned()
+            } else {
+                None
+            };
             TraderListItemDTO {
                 active_position_count: *pos_counts.get(&t.id).unwrap_or(&0),
                 poll_tier: rt.map(|r| r.tier.clone()),
                 effective_poll_interval: rt.map(|r| r.effective_interval_sec),
+                source_mode,
                 id: t.id,
                 slot_no: t.slot_no,
                 exchange: t.exchange,
@@ -367,16 +378,16 @@ async fn delete_trader(
     headers: HeaderMap,
     Path(trader_id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let existing: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+    let existing: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, exchange, unique_code FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
     )
     .bind(trader_id)
     .fetch_optional(&state.pool)
     .await?;
 
-    if existing.is_none() {
+    let Some((_, del_exchange, del_code)) = existing else {
         return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
-    }
+    };
 
     let now_str = Utc::now().to_rfc3339();
     let mut tx = state.pool.begin().await?;
@@ -402,6 +413,9 @@ async fn delete_trader(
 
     tx.commit().await?;
     state.scheduler.remove_trader_job(trader_id).await;
+    if del_exchange == "binance_lead" {
+        state.binance_lead.clear_ledger(&del_code).await;
+    }
 
     let ip = extract_client_ip(&headers);
     record_audit_log(

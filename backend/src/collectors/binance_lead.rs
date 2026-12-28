@@ -1,0 +1,971 @@
+use std::{
+    collections::{HashMap, HashSet},
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+
+use crate::{
+    error::AppError,
+    models::{StandardPositionDTO, TraderProfileDTO},
+    plugins::PluginRegistry,
+};
+
+pub const DEFAULT_BINANCE_LEAD_BASE_URL: &str = "https://www.binance.com";
+pub const PLUGIN_BINANCE_LEAD: &str = "source.binance_lead";
+const MAX_SEEN_FINGERPRINTS: usize = 500;
+const COLD_START_LOOKBACK_MS: i64 = 7 * 24 * 3600 * 1000;
+const INCREMENTAL_OVERLAP_MS: i64 = 60 * 1000;
+
+fn parse_dec(v: Option<&Value>) -> Decimal {
+    v.and_then(|x| {
+        x.as_str()
+            .and_then(|s| Decimal::from_str(s.trim()).ok())
+            .or_else(|| x.as_f64().and_then(Decimal::from_f64_retain))
+            .or_else(|| x.as_i64().map(Decimal::from))
+    })
+    .unwrap_or(Decimal::ZERO)
+}
+
+fn parse_i64(v: Option<&Value>) -> i64 {
+    v.and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_u64().map(|u| u as i64))
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    })
+    .unwrap_or(0)
+}
+
+pub fn extract_portfolio_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 10 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(trimmed.to_string());
+    }
+    for marker in ["/lead-details/", "portfolioId="] {
+        if let Some(idx) = trimmed.find(marker) {
+            let tail = &trimmed[idx + marker.len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 10 {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_lead_positions(data: &Value, ref_time_ms: i64) -> Vec<StandardPositionDTO> {
+    let Some(items) = data.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let symbol = item
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_default();
+        if symbol.is_empty() {
+            continue;
+        }
+        let amount = parse_dec(item.get("positionAmount"));
+        if amount == Decimal::ZERO {
+            continue;
+        }
+        let abs_qty = amount.abs();
+        let raw_side = item
+            .get("positionSide")
+            .and_then(|v| v.as_str())
+            .unwrap_or("BOTH")
+            .trim()
+            .to_uppercase();
+        let pos_side = match raw_side.as_str() {
+            "LONG" => "long",
+            "SHORT" => "short",
+            _ => {
+                if amount > Decimal::ZERO {
+                    "long"
+                } else {
+                    "short"
+                }
+            }
+        };
+        let entry_px = parse_dec(item.get("entryPrice"));
+        let leverage = parse_dec(item.get("leverage"));
+        let lev = if leverage > Decimal::ZERO {
+            leverage
+        } else {
+            Decimal::ONE
+        };
+        let isolated = item
+            .get("isolated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let margin_mode = if isolated { "isolated" } else { "cross" };
+        let open_time = {
+            let u = parse_i64(item.get("updateTime"));
+            if u > 0 { u } else { ref_time_ms }
+        };
+
+        out.push(StandardPositionDTO {
+            sub_pos_id: format!("bn_{symbol}_{pos_side}"),
+            inst_id: symbol.clone(),
+            pos_side: pos_side.to_string(),
+            open_avg_px: entry_px,
+            open_time,
+            sub_pos_status: "open".to_string(),
+            margin_mode: margin_mode.to_string(),
+            leverage: lev,
+            mark_px: None,
+            unrealized_pnl: None,
+            pos_size: Some(abs_qty),
+            // Exclude volatile markPrice/unrealizedProfit so SQLite isn't churned every tick
+            raw_data: json!({
+                "pos": abs_qty.normalize().to_string(),
+                "uTime": open_time.to_string(),
+                "source": "binance_lead",
+                "mode": "positions",
+                "symbol": symbol,
+                "positionSide": raw_side,
+                "entryPrice": entry_px.normalize().to_string(),
+                "leverage": lev.normalize().to_string(),
+            }),
+        });
+    }
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ShadowPosition {
+    pub symbol: String,
+    pub pos_side: String,
+    pub qty: Decimal,
+    pub avg_price: Decimal,
+    pub open_time: i64,
+    pub last_update_time: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ShadowLedgerState {
+    pub position_show: bool,
+    pub initialized: bool,
+    pub last_order_time: i64,
+    pub seen_fingerprints: Vec<String>,
+    pub positions: HashMap<String, ShadowPosition>,
+    pub drift_flag: bool,
+    pub drift_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LeadOrderItem {
+    pub symbol: String,
+    pub side: String,
+    pub position_side: String,
+    pub executed_qty: Decimal,
+    pub avg_price: Decimal,
+    pub total_pnl: Decimal,
+    pub order_time: i64,
+    pub order_update_time: i64,
+}
+
+impl LeadOrderItem {
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.symbol,
+            self.side,
+            self.position_side,
+            self.order_time,
+            self.executed_qty.normalize(),
+            self.avg_price.normalize()
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LeadClosedPositionItem {
+    pub symbol: String,
+    pub pos_side: String,
+    pub closed_ms: i64,
+    pub leverage: Decimal,
+}
+
+pub fn parse_order_history(data: &Value) -> Vec<LeadOrderItem> {
+    let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let symbol = item
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_default();
+        if symbol.is_empty() {
+            continue;
+        }
+        let executed_qty = parse_dec(item.get("executedQty"));
+        if executed_qty <= Decimal::ZERO {
+            continue;
+        }
+        let side = item
+            .get("side")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_uppercase();
+        if side != "BUY" && side != "SELL" {
+            continue;
+        }
+        let position_side = item
+            .get("positionSide")
+            .and_then(|v| v.as_str())
+            .unwrap_or("BOTH")
+            .trim()
+            .to_uppercase();
+        let order_time = parse_i64(item.get("orderTime"));
+        let order_update_time = parse_i64(item.get("orderUpdateTime")).max(order_time);
+        out.push(LeadOrderItem {
+            symbol,
+            side,
+            position_side,
+            executed_qty,
+            avg_price: parse_dec(item.get("avgPrice")),
+            total_pnl: parse_dec(item.get("totalPnl")),
+            order_time,
+            order_update_time,
+        });
+    }
+    out
+}
+
+pub fn parse_position_history(data: &Value) -> Vec<LeadClosedPositionItem> {
+    let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let symbol = item
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_uppercase())
+            .unwrap_or_default();
+        if symbol.is_empty() {
+            continue;
+        }
+        let closed_ms = parse_i64(item.get("closed"));
+        if closed_ms <= 0 {
+            continue;
+        }
+        let raw_side = item
+            .get("side")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let pos_side = if raw_side.contains("short") {
+            "short"
+        } else if raw_side.contains("long") {
+            "long"
+        } else {
+            continue;
+        };
+        let lev = parse_dec(item.get("leverage"));
+        out.push(LeadClosedPositionItem {
+            symbol,
+            pos_side: pos_side.to_string(),
+            closed_ms,
+            leverage: if lev > Decimal::ZERO { lev } else { Decimal::ONE },
+        });
+    }
+    out
+}
+
+fn classify_order_leg(order: &LeadOrderItem) -> (&'static str, bool) {
+    match (order.side.as_str(), order.position_side.as_str()) {
+        ("BUY", "LONG") => ("long", true),
+        ("SELL", "LONG") => ("long", false),
+        ("SELL", "SHORT") => ("short", true),
+        ("BUY", "SHORT") => ("short", false),
+        ("BUY", _) => {
+            if order.total_pnl != Decimal::ZERO {
+                ("short", false)
+            } else {
+                ("long", true)
+            }
+        }
+        _ => {
+            if order.total_pnl != Decimal::ZERO {
+                ("long", false)
+            } else {
+                ("short", true)
+            }
+        }
+    }
+}
+
+pub fn apply_shadow_reconciliation(
+    state: &mut ShadowLedgerState,
+    orders: &[LeadOrderItem],
+    closed: &[LeadClosedPositionItem],
+) {
+    let was_initialized = state.initialized;
+    let mut latest_closed: HashMap<String, i64> = HashMap::new();
+    for c in closed {
+        let key = format!("{}_{}", c.symbol, c.pos_side);
+        let entry = latest_closed.entry(key).or_insert(0);
+        if c.closed_ms > *entry {
+            *entry = c.closed_ms;
+        }
+    }
+
+    let mut seen: HashSet<String> = state.seen_fingerprints.iter().cloned().collect();
+    let mut sorted = orders.to_vec();
+    sorted.sort_by_key(|o| (o.order_time, o.order_update_time));
+
+    let over_close_tolerance = Decimal::from_str("1.02").unwrap_or(Decimal::ONE);
+    let dust_ratio = Decimal::from_str("0.0001").unwrap_or(Decimal::ZERO);
+
+    for order in &sorted {
+        let fp = order.fingerprint();
+        if seen.contains(&fp) {
+            continue;
+        }
+        let (pos_side, is_increase) = classify_order_leg(order);
+        let key = format!("{}_{pos_side}", order.symbol);
+
+        if order.order_time > state.last_order_time {
+            state.last_order_time = order.order_time;
+        }
+
+        // Skip history that precedes a confirmed closed position for this key
+        if !was_initialized {
+            if let Some(&closed_ms) = latest_closed.get(&key) {
+                if order.order_time <= closed_ms + 2_000 {
+                    seen.insert(fp.clone());
+                    state.seen_fingerprints.push(fp);
+                    continue;
+                }
+            }
+        }
+
+        if is_increase {
+            if let Some(pos) = state.positions.get_mut(&key) {
+                let total_qty = pos.qty + order.executed_qty;
+                let new_avg = if total_qty > Decimal::ZERO && order.avg_price > Decimal::ZERO {
+                    ((pos.avg_price * pos.qty) + (order.avg_price * order.executed_qty)) / total_qty
+                } else {
+                    pos.avg_price
+                };
+                pos.qty = total_qty;
+                pos.avg_price = new_avg;
+                if order.order_time > pos.last_update_time {
+                    pos.last_update_time = order.order_time;
+                }
+            } else {
+                state.positions.insert(
+                    key,
+                    ShadowPosition {
+                        symbol: order.symbol.clone(),
+                        pos_side: pos_side.to_string(),
+                        qty: order.executed_qty,
+                        avg_price: order.avg_price,
+                        open_time: order.order_time,
+                        last_update_time: order.order_time,
+                    },
+                );
+            }
+        } else if let Some(existing) = state.positions.get(&key).cloned() {
+            let max_allowed = existing.qty * over_close_tolerance;
+            if order.executed_qty > max_allowed {
+                state.positions.remove(&key);
+                if was_initialized {
+                    state.drift_flag = true;
+                    state.drift_reason = Some(format!(
+                        "Over-reduce on {} {pos_side}: closed {} > tracked {}",
+                        order.symbol,
+                        order.executed_qty.normalize(),
+                        existing.qty.normalize()
+                    ));
+                }
+            } else {
+                let rem = existing.qty - order.executed_qty;
+                if rem <= existing.qty * dust_ratio || rem <= Decimal::ZERO {
+                    state.positions.remove(&key);
+                } else if let Some(pos) = state.positions.get_mut(&key) {
+                    pos.qty = rem;
+                    if order.order_time > pos.last_update_time {
+                        pos.last_update_time = order.order_time;
+                    }
+                }
+            }
+        } else if was_initialized {
+            // Incremental mode saw a reduce/close for an untracked position -> missed open -> drift!
+            state.drift_flag = true;
+            state.drift_reason = Some(format!(
+                "Untracked reduce/close on {} {pos_side} qty={}",
+                order.symbol,
+                order.executed_qty.normalize()
+            ));
+        }
+
+        seen.insert(fp.clone());
+        state.seen_fingerprints.push(fp);
+    }
+
+    // Reconcile confirmed closed positions from position-history
+    for (key, closed_ms) in latest_closed {
+        let should_remove = state
+            .positions
+            .get(&key)
+            .map(|p| p.last_update_time <= closed_ms + 2_000)
+            .unwrap_or(false);
+        if should_remove {
+            state.positions.remove(&key);
+        }
+    }
+
+    if state.seen_fingerprints.len() > MAX_SEEN_FINGERPRINTS {
+        let drop_cnt = state.seen_fingerprints.len() - MAX_SEEN_FINGERPRINTS;
+        state.seen_fingerprints.drain(0..drop_cnt);
+    }
+    state.initialized = true;
+}
+
+pub fn shadow_positions_to_dtos(state: &ShadowLedgerState) -> Vec<StandardPositionDTO> {
+    let mut keys: Vec<&String> = state.positions.keys().collect();
+    keys.sort();
+    keys.into_iter()
+        .filter_map(|k| state.positions.get(k))
+        .filter(|p| p.qty > Decimal::ZERO)
+        .map(|p| StandardPositionDTO {
+            sub_pos_id: format!("bn_{}_{}", p.symbol, p.pos_side),
+            inst_id: p.symbol.clone(),
+            pos_side: p.pos_side.clone(),
+            open_avg_px: p.avg_price,
+            open_time: p.open_time,
+            sub_pos_status: "open".to_string(),
+            margin_mode: "cross".to_string(),
+            leverage: Decimal::ONE,
+            mark_px: None,
+            unrealized_pnl: None,
+            pos_size: Some(p.qty),
+            raw_data: json!({
+                "pos": p.qty.normalize().to_string(),
+                "uTime": p.last_update_time.to_string(),
+                "source": "binance_lead",
+                "mode": "shadow_ledger",
+                "symbol": p.symbol,
+                "positionSide": p.pos_side.to_uppercase(),
+                "entryPrice": p.avg_price.normalize().to_string(),
+            }),
+        })
+        .collect()
+}
+
+pub struct BinanceLeadAdapter {
+    pool: SqlitePool,
+    http: reqwest::Client,
+    plugins: Arc<PluginRegistry>,
+    override_base_url: Option<String>,
+}
+
+impl BinanceLeadAdapter {
+    pub fn new(pool: SqlitePool, plugins: Arc<PluginRegistry>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            pool,
+            http,
+            plugins,
+            override_base_url: None,
+        }
+    }
+
+    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
+        self.override_base_url = Some(url.into());
+        self
+    }
+
+    fn base_url(&self) -> String {
+        if let Some(ref u) = self.override_base_url {
+            return u.trim_end_matches('/').to_string();
+        }
+        let cfg = self.plugins.get_config(PLUGIN_BINANCE_LEAD);
+        cfg.get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .unwrap_or(DEFAULT_BINANCE_LEAD_BASE_URL)
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    async fn get_bapi_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, AppError> {
+        let url = format!("{}{path}", self.base_url());
+        let resp = self
+            .http
+            .get(&url)
+            .query(query)
+            .header("clienttype", "web")
+            .header("lang", "en")
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| AppError::upstream(502, format!("Binance lead GET failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::upstream(
+                status.as_u16() as i32,
+                format!("Binance lead HTTP {status}"),
+            ));
+        }
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::upstream(502, format!("Binance lead JSON error: {e}")))?;
+        let code = payload.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        if code != "000000" {
+            let msg = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Binance bapi error");
+            return Err(AppError::upstream(502, format!("Binance bapi {code}: {msg}")));
+        }
+        Ok(payload.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn post_bapi_json(&self, path: &str, body: Value) -> Result<Value, AppError> {
+        let url = format!("{}{path}", self.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .header("clienttype", "web")
+            .header("lang", "en")
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::upstream(502, format!("Binance lead POST failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(AppError::upstream(
+                status.as_u16() as i32,
+                format!("Binance lead HTTP {status}"),
+            ));
+        }
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::upstream(502, format!("Binance lead JSON error: {e}")))?;
+        let code = payload.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        if code != "000000" {
+            let msg = payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Binance bapi error");
+            return Err(AppError::upstream(502, format!("Binance bapi {code}: {msg}")));
+        }
+        Ok(payload.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn verify_portfolio(&self, raw_input: &str) -> TraderProfileDTO {
+        let Some(portfolio_id) = extract_portfolio_id(raw_input) else {
+            return TraderProfileDTO {
+                unique_code: raw_input.trim().to_string(),
+                nick_name: String::new(),
+                is_valid: false,
+                avatar_url: None,
+            };
+        };
+        let tail = &portfolio_id[portfolio_id.len().saturating_sub(4)..];
+        match self
+            .get_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail",
+                &[("portfolioId", &portfolio_id)],
+            )
+            .await
+        {
+            Ok(data) if data.is_object() => {
+                let nick = data
+                    .get("nickname")
+                    .or_else(|| data.get("nickName"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("BN_{tail}"));
+                let avatar = data
+                    .get("avatarUrl")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                TraderProfileDTO {
+                    unique_code: portfolio_id,
+                    nick_name: nick,
+                    is_valid: true,
+                    avatar_url: avatar,
+                }
+            }
+            _ => TraderProfileDTO {
+                unique_code: portfolio_id,
+                nick_name: String::new(),
+                is_valid: false,
+                avatar_url: None,
+            },
+        }
+    }
+
+    async fn load_ledger(&self, portfolio_id: &str) -> ShadowLedgerState {
+        let row = sqlx::query(
+            "SELECT position_show, initialized, last_order_time, seen_fingerprints_json, positions_json, drift_flag, drift_reason FROM binance_shadow_ledger WHERE portfolio_id = ?1 LIMIT 1",
+        )
+        .bind(portfolio_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let Some(r) = row else {
+            return ShadowLedgerState::default();
+        };
+        let seen_raw: String = r.try_get("seen_fingerprints_json").unwrap_or_default();
+        let pos_raw: String = r.try_get("positions_json").unwrap_or_default();
+        ShadowLedgerState {
+            position_show: r.try_get("position_show").unwrap_or(false),
+            initialized: r.try_get("initialized").unwrap_or(false),
+            last_order_time: r.try_get("last_order_time").unwrap_or(0),
+            seen_fingerprints: serde_json::from_str(&seen_raw).unwrap_or_default(),
+            positions: serde_json::from_str(&pos_raw).unwrap_or_default(),
+            drift_flag: r.try_get("drift_flag").unwrap_or(false),
+            drift_reason: r.try_get("drift_reason").ok().flatten(),
+        }
+    }
+
+    async fn save_ledger(&self, portfolio_id: &str, state: &ShadowLedgerState) {
+        let seen_json = serde_json::to_string(&state.seen_fingerprints).unwrap_or_else(|_| "[]".to_string());
+        let pos_json = serde_json::to_string(&state.positions).unwrap_or_else(|_| "{}".to_string());
+        let now_str = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO binance_shadow_ledger (
+                portfolio_id, position_show, initialized, last_order_time,
+                seen_fingerprints_json, positions_json, drift_flag, drift_reason, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(portfolio_id) DO UPDATE SET
+                position_show = excluded.position_show,
+                initialized = excluded.initialized,
+                last_order_time = excluded.last_order_time,
+                seen_fingerprints_json = excluded.seen_fingerprints_json,
+                positions_json = excluded.positions_json,
+                drift_flag = excluded.drift_flag,
+                drift_reason = excluded.drift_reason,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(portfolio_id)
+        .bind(state.position_show)
+        .bind(state.initialized)
+        .bind(state.last_order_time)
+        .bind(&seen_json)
+        .bind(&pos_json)
+        .bind(state.drift_flag)
+        .bind(&state.drift_reason)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await;
+    }
+
+    pub async fn clear_ledger(&self, portfolio_id: &str) {
+        let _ = sqlx::query("DELETE FROM binance_shadow_ledger WHERE portfolio_id = ?1")
+            .bind(portfolio_id)
+            .execute(&self.pool)
+            .await;
+    }
+
+    pub async fn get_ledger_modes(&self) -> HashMap<String, String> {
+        let rows = sqlx::query(
+            "SELECT portfolio_id, position_show, drift_flag FROM binance_shadow_ledger",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut map = HashMap::new();
+        for r in rows {
+            let pid: String = r.try_get("portfolio_id").unwrap_or_default();
+            let pos_show: bool = r.try_get("position_show").unwrap_or(true);
+            let drift: bool = r.try_get("drift_flag").unwrap_or(false);
+            let mode = if drift {
+                "drift"
+            } else if !pos_show {
+                "shadow_ledger"
+            } else {
+                "positions"
+            };
+            map.insert(pid, mode.to_string());
+        }
+        map
+    }
+
+    pub async fn get_current_positions(
+        &self,
+        raw_portfolio_id: &str,
+    ) -> Result<Vec<StandardPositionDTO>, AppError> {
+        let portfolio_id = extract_portfolio_id(raw_portfolio_id)
+            .ok_or_else(|| AppError::bad_request(42200, "Invalid Binance portfolioId"))?;
+
+        let detail = self
+            .get_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail",
+                &[("portfolioId", &portfolio_id)],
+            )
+            .await?;
+        let position_show = detail
+            .get("positionShow")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let last_trade_ms = parse_i64(detail.get("lastTradeTime"));
+
+        let cfg = self.plugins.get_config(PLUGIN_BINANCE_LEAD);
+        let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
+        let fail_closed = cfg
+            .get("fail_closed_on_drift")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let use_shadow = match mode {
+            "shadow_ledger" => true,
+            "positions" => {
+                if !position_show {
+                    return Err(AppError::upstream(
+                        503,
+                        "Binance portfolio hides live positions (positionShow=false)",
+                    ));
+                }
+                false
+            }
+            _ => !position_show,
+        };
+
+        if !use_shadow {
+            let pos_data = self
+                .get_bapi_json(
+                    "/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions",
+                    &[("portfolioId", &portfolio_id)],
+                )
+                .await?;
+            let ref_ms = if last_trade_ms > 0 {
+                last_trade_ms
+            } else {
+                Utc::now().timestamp_millis()
+            };
+            let ledger_row = ShadowLedgerState {
+                position_show: true,
+                initialized: true,
+                last_order_time: last_trade_ms,
+                seen_fingerprints: Vec::new(),
+                positions: HashMap::new(),
+                drift_flag: false,
+                drift_reason: None,
+            };
+            self.save_ledger(&portfolio_id, &ledger_row).await;
+            return Ok(parse_lead_positions(&pos_data, ref_ms));
+        }
+
+        // Hidden-position path: reconstruct from order-history + position-history
+        let mut ledger = self.load_ledger(&portfolio_id).await;
+        ledger.position_show = false;
+        let now_ms = Utc::now().timestamp_millis();
+        let start_ms = if ledger.initialized && ledger.last_order_time > 0 {
+            ledger.last_order_time.saturating_sub(INCREMENTAL_OVERLAP_MS)
+        } else {
+            now_ms.saturating_sub(COLD_START_LOOKBACK_MS)
+        };
+
+        let order_data = self
+            .post_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
+                json!({
+                    "portfolioId": portfolio_id,
+                    "startTime": start_ms,
+                    "endTime": now_ms,
+                    "pageSize": 50
+                }),
+            )
+            .await?;
+        let pos_hist_data = self
+            .post_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                json!({
+                    "portfolioId": portfolio_id,
+                    "pageNumber": 1,
+                    "pageSize": 20
+                }),
+            )
+            .await?;
+
+        let orders = parse_order_history(&order_data);
+        let closed = parse_position_history(&pos_hist_data);
+        apply_shadow_reconciliation(&mut ledger, &orders, &closed);
+        self.save_ledger(&portfolio_id, &ledger).await;
+
+        if ledger.drift_flag && fail_closed {
+            return Err(AppError::upstream(
+                503,
+                format!(
+                    "Binance shadow ledger drift: {}",
+                    ledger.drift_reason.as_deref().unwrap_or("unknown")
+                ),
+            ));
+        }
+
+        Ok(shadow_positions_to_dtos(&ledger))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_portfolio_id_variants() {
+        assert_eq!(
+            extract_portfolio_id("5075281354358777856"),
+            Some("5075281354358777856".to_string())
+        );
+        assert_eq!(
+            extract_portfolio_id("https://www.binance.com/zh-CN/copy-trading/lead-details/5365500429297838337?timeRange=30D"),
+            Some("5365500429297838337".to_string())
+        );
+        assert_eq!(
+            extract_portfolio_id("https://www.binance.com/en/copy-trading/lead-details/5075281354358777856"),
+            Some("5075281354358777856".to_string())
+        );
+        assert_eq!(
+            extract_portfolio_id("https://example.com/?portfolioId=5075281354358777856&x=1"),
+            Some("5075281354358777856".to_string())
+        );
+        assert_eq!(extract_portfolio_id("invalid-input"), None);
+    }
+
+    #[test]
+    fn test_parse_lead_positions_filters_zero_and_normalizes() {
+        let data = json!([
+            {
+                "symbol": "BTCUSDT",
+                "positionAmount": "0.0",
+                "positionSide": "LONG",
+                "entryPrice": "90000",
+                "leverage": 10
+            },
+            {
+                "symbol": "1000PEPEUSDT",
+                "positionAmount": "-5000",
+                "positionSide": "SHORT",
+                "entryPrice": "0.0185",
+                "leverage": 5,
+                "isolated": true
+            }
+        ]);
+        let parsed = parse_lead_positions(&data, 1735300000000);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].sub_pos_id, "bn_1000PEPEUSDT_short");
+        assert_eq!(parsed[0].inst_id, "1000PEPEUSDT");
+        assert_eq!(parsed[0].pos_side, "short");
+        assert_eq!(parsed[0].margin_mode, "isolated");
+        assert_eq!(parsed[0].raw_data["pos"], "5000");
+    }
+
+    #[test]
+    fn test_shadow_ledger_cold_start_reconcile_and_drift() {
+        let mut st = ShadowLedgerState::default();
+        let closed = vec![LeadClosedPositionItem {
+            symbol: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            closed_ms: 10_000,
+            leverage: Decimal::from(5),
+        }];
+        let orders = vec![
+            // Historical close before closed_ms -> ignored on cold start
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from(1),
+                avg_price: Decimal::from(91000),
+                total_pnl: Decimal::from(100),
+                order_time: 9_000,
+                order_update_time: 9_000,
+            },
+            // New short open after last closed_ms
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from(2),
+                avg_price: Decimal::from(95000),
+                total_pnl: Decimal::ZERO,
+                order_time: 20_000,
+                order_update_time: 20_000,
+            },
+            // Weighted-average add
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "SELL".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from(2),
+                avg_price: Decimal::from(97000),
+                total_pnl: Decimal::ZERO,
+                order_time: 30_000,
+                order_update_time: 30_000,
+            },
+        ];
+
+        apply_shadow_reconciliation(&mut st, &orders, &closed);
+        assert!(st.initialized);
+        assert!(!st.drift_flag);
+        let pos = st.positions.get("BTCUSDT_short").unwrap();
+        assert_eq!(pos.qty, Decimal::from(4));
+        assert_eq!(pos.avg_price, Decimal::from(96000));
+
+        // Partial reduce
+        let reduce = vec![LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from(1),
+            avg_price: Decimal::from(94000),
+            total_pnl: Decimal::from(2000),
+            order_time: 40_000,
+            order_update_time: 40_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &reduce, &closed);
+        assert!(!st.drift_flag);
+        assert_eq!(st.positions.get("BTCUSDT_short").unwrap().qty, Decimal::from(3));
+
+        // Over-reduce sets drift_flag in incremental mode
+        let bad_reduce = vec![LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from(5),
+            avg_price: Decimal::from(94000),
+            total_pnl: Decimal::from(1000),
+            order_time: 50_000,
+            order_update_time: 50_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &bad_reduce, &closed);
+        assert!(st.drift_flag);
+        assert!(!st.positions.contains_key("BTCUSDT_short"));
+    }
+}

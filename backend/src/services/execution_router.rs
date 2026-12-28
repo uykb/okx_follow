@@ -450,6 +450,7 @@ impl ExecutionRouter {
             let mapped = match source_exchange.trim().to_ascii_lowercase().as_str() {
                 "okx" => Some(VENUE_OKX_SWAP),
                 "hyperliquid" => Some(VENUE_HYPERLIQUID),
+                "binance" | "binance_lead" => Some(VENUE_BINANCE_FUTURES),
                 _ => None,
             };
             if let Some(v) = mapped {

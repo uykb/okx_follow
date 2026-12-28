@@ -114,6 +114,28 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
       type: "string",
     },
   ],
+  "source.binance_lead": [
+    {
+      key: "mode",
+      label: "采集模式",
+      type: "select",
+      options: [
+        { value: "auto", label: "自动" },
+        { value: "positions", label: "公开持仓" },
+        { value: "shadow_ledger", label: "订单推演" },
+      ],
+    },
+    {
+      key: "base_url",
+      label: "接口地址",
+      type: "string",
+    },
+    {
+      key: "fail_closed_on_drift",
+      label: "漂移熔断",
+      type: "boolean",
+    },
+  ],
   "source.webhook": [
     {
       key: "secret",

@@ -5,10 +5,16 @@ use sqlx::SqlitePool;
 use tokio::sync::Mutex;
 
 use crate::{
-    collectors::{hyperliquid::HyperliquidAdapter, okx::OKXExchangeAdapter, okx_ws::OkxWsClient},
+    collectors::{
+        binance_lead::BinanceLeadAdapter,
+        hyperliquid::HyperliquidAdapter,
+        okx::OKXExchangeAdapter,
+        okx_ws::OkxWsClient,
+    },
     config_store::{BootMode, ConfigStore},
     db::{row_to_event, row_to_position, row_to_trader},
-    models::{PositionEvent, TraderPosition},
+    error::AppError,
+    models::{PositionEvent, StandardPositionDTO, TraderPosition},
     plugins::PluginRegistry,
     services::{
         copytrade::CopyTradeService,
@@ -31,6 +37,7 @@ pub struct SyncService {
     okx: Arc<OKXExchangeAdapter>,
     okx_ws: Arc<OkxWsClient>,
     hyperliquid: Option<Arc<HyperliquidAdapter>>,
+    binance_lead: Option<Arc<BinanceLeadAdapter>>,
     plugins: Option<Arc<PluginRegistry>>,
     copytrade: Arc<CopyTradeService>,
     notifier: Arc<dyn NotifierBackend>,
@@ -55,6 +62,7 @@ impl SyncService {
             okx,
             okx_ws,
             hyperliquid: None,
+            binance_lead: None,
             plugins: None,
             copytrade,
             notifier,
@@ -80,6 +88,7 @@ impl SyncService {
             okx,
             okx_ws,
             hyperliquid: None,
+            binance_lead: None,
             plugins: None,
             copytrade,
             notifier,
@@ -98,6 +107,50 @@ impl SyncService {
         self.hyperliquid = Some(hyperliquid);
         self.plugins = Some(plugins);
         self
+    }
+
+    pub fn with_binance_lead(mut self, binance_lead: Arc<BinanceLeadAdapter>) -> Self {
+        self.binance_lead = Some(binance_lead);
+        self
+    }
+
+    async fn fetch_positions_for_exchange(
+        &self,
+        exchange_lc: &str,
+        unique_code: &str,
+    ) -> Result<Option<Vec<StandardPositionDTO>>, AppError> {
+        match exchange_lc {
+            "webhook" => Ok(None),
+            "hyperliquid" => {
+                if self
+                    .plugins
+                    .as_ref()
+                    .map(|p| !p.is_enabled("source.hyperliquid"))
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                let Some(ref hl) = self.hyperliquid else {
+                    return Ok(None);
+                };
+                hl.get_current_positions(unique_code).await.map(Some)
+            }
+            "binance" | "binance_lead" => {
+                if self
+                    .plugins
+                    .as_ref()
+                    .map(|p| !p.is_enabled("source.binance_lead"))
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                let Some(ref bn) = self.binance_lead else {
+                    return Ok(None);
+                };
+                bn.get_current_positions(unique_code).await.map(Some)
+            }
+            _ => self.okx.get_current_positions(unique_code).await.map(Some),
+        }
     }
 
     async fn get_trader_lock(&self, trader_id: i64) -> Arc<Mutex<()>> {
@@ -207,57 +260,31 @@ impl SyncService {
 
         // 1. Dispatch position fetch by signal source exchange outside DB transaction
         let exchange_lc = trader.exchange.trim().to_ascii_lowercase();
-        if exchange_lc == "webhook" {
-            return SyncTickOutcome::default();
-        }
-        let mut current_positions = if exchange_lc == "hyperliquid" {
-            if self
-                .plugins
-                .as_ref()
-                .map(|p| !p.is_enabled("source.hyperliquid"))
-                .unwrap_or(false)
-            {
-                return SyncTickOutcome::default();
-            }
-            let Some(ref hl) = self.hyperliquid else {
-                return SyncTickOutcome::default();
-            };
-            match hl.get_current_positions(&trader.unique_code).await {
-                Ok(list) => list,
-                Err(err) => {
-                    let err_str = err.to_string();
-                    tracing::error!(
-                        trader_id,
-                        address = %trader.unique_code,
-                        error = %err_str,
-                        "Failed to fetch Hyperliquid positions"
-                    );
-                    self.record_poll_error(trader_id, &trader_name, &err_str).await;
-                    return SyncTickOutcome::default();
-                }
-            }
-        } else {
-            match self.okx.get_current_positions(&trader.unique_code).await {
-                Ok(list) => list,
-                Err(err) => {
-                    let err_str = err.to_string();
-                    if err_str.contains("OKX_API_KEY is not configured") {
-                        tracing::debug!(
-                            trader_id,
-                            unique_code = %trader.unique_code,
-                            "Skipping OKX Orbit poll error alert: OKX API credentials not configured yet"
-                        );
-                        return SyncTickOutcome::default();
-                    }
-                    tracing::error!(
+        let mut current_positions = match self
+            .fetch_positions_for_exchange(&exchange_lc, &trader.unique_code)
+            .await
+        {
+            Ok(Some(list)) => list,
+            Ok(None) => return SyncTickOutcome::default(),
+            Err(err) => {
+                let err_str = err.to_string();
+                if exchange_lc == "okx" && err_str.contains("OKX_API_KEY is not configured") {
+                    tracing::debug!(
                         trader_id,
                         unique_code = %trader.unique_code,
-                        error = %err_str,
-                        "Failed to fetch OKX positions"
+                        "Skipping OKX Orbit poll error alert: OKX API credentials not configured yet"
                     );
-                    self.record_poll_error(trader_id, &trader_name, &err_str).await;
                     return SyncTickOutcome::default();
                 }
+                tracing::error!(
+                    trader_id,
+                    exchange = %exchange_lc,
+                    unique_code = %trader.unique_code,
+                    error = %err_str,
+                    "Failed to fetch trader positions"
+                );
+                self.record_poll_error(trader_id, &trader_name, &err_str).await;
+                return SyncTickOutcome::default();
             }
         };
 
@@ -273,24 +300,30 @@ impl SyncService {
 
             if prev_open_count >= 2 {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                match self.okx.get_current_positions(&trader.unique_code).await {
-                    Ok(rechecked) => {
+                match self
+                    .fetch_positions_for_exchange(&exchange_lc, &trader.unique_code)
+                    .await
+                {
+                    Ok(Some(rechecked)) => {
                         if !rechecked.is_empty() {
                             tracing::warn!(
                                 trader_id,
+                                exchange = %exchange_lc,
                                 prev_open_count,
                                 recovered_count = rechecked.len(),
-                                "Transient empty position list from OKX recovered on recheck"
+                                "Transient empty position list recovered on recheck"
                             );
                             current_positions = rechecked;
                         }
                     }
+                    Ok(None) => return SyncTickOutcome::default(),
                     Err(err) => {
                         let err_str = err.to_string();
                         tracing::warn!(
                             trader_id,
+                            exchange = %exchange_lc,
                             error = %err_str,
-                            "Recheck after empty OKX position list failed; aborting sync to prevent false CLOSE"
+                            "Recheck after empty position list failed; aborting sync to prevent false CLOSE"
                         );
                         self.record_poll_error(trader_id, &trader_name, &err_str).await;
                         return SyncTickOutcome::default();
@@ -306,7 +339,7 @@ impl SyncService {
             .map(|p| p.inst_id.clone())
             .collect();
         let open_positions_count = current_positions.len();
-        if !active_insts.is_empty() {
+        if !active_insts.is_empty() && exchange_lc == "okx" {
             self.okx_ws.ensure_subscribed(&active_insts).await;
         }
         let mut ws_price_cache: HashMap<String, rust_decimal::Decimal> = HashMap::new();
