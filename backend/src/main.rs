@@ -307,6 +307,7 @@ async fn main() {
     }
 
     let state = AppState::build_with_config(pool.clone(), config_store.clone());
+    state.plugins.load_from_db().await;
     state.notifier.load_persisted_state().await;
     state.r2_backup.mark_restored_on_boot(restored_on_boot).await;
     state.r2_backup.set_remote_etag(restored_etag).await;
@@ -333,6 +334,11 @@ async fn main() {
     state
         .okx_ws
         .spawn_background(pool.clone(), state.notifier.clone(), bg_cancel.clone());
+    state.user_stream.spawn_background(
+        state.binance.clone(),
+        state.config.clone(),
+        bg_cancel.clone(),
+    );
     state.pending_service.spawn_background(bg_cancel.clone());
     state.outbox.spawn_background(bg_cancel.clone());
     state.martin.spawn_background(bg_cancel.clone());

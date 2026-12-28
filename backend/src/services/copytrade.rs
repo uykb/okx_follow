@@ -27,7 +27,6 @@ use crate::{
     services::{
         detector::ChangeDetector,
         locks::SymbolLockRegistry,
-        martin::MARTIN_SYMBOL,
         metrics::MetricsRegistry,
         notifier::NotifierBackend,
         outbox::OutboxWorker,
@@ -448,34 +447,6 @@ impl CopyTradeService {
         let lock = self.get_symbol_lock(&binance_symbol).await;
         let _guard = lock.lock().await;
 
-        if binance_symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
-            tracing::info!(
-                binance_symbol = %binance_symbol,
-                event_type = %event.event_type,
-                "Skip copy trade: HYPEUSDT is reserved for MartinStrategy"
-            );
-            if matches!(event.event_type.as_str(), "OPEN" | "ADD") {
-                self.metrics.inc_order_skipped();
-                self.insert_order_log(
-                    event.trader_id,
-                    &event.sub_pos_id,
-                    &event.event_type,
-                    &binance_symbol,
-                    None,
-                    None,
-                    "NONE",
-                    Decimal::ZERO,
-                    None,
-                    None,
-                    "SKIPPED",
-                    Some("Symbol HYPEUSDT is reserved for MartinStrategy."),
-                    &json!({ "reserved_for_martin": true }),
-                )
-                .await;
-            }
-            return;
-        }
-
         let exchange_info = self.binance.get_exchange_info().await;
         if !exchange_info.contains_key(&binance_symbol) {
             tracing::info!(
@@ -519,6 +490,23 @@ impl CopyTradeService {
                     .await;
             }
             "CLOSE" | "REDUCE" => {
+                if self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
+                    let open_cnt: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0",
+                    )
+                    .bind(&binance_symbol)
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap_or(0);
+                    if open_cnt == 0 {
+                        tracing::info!(
+                            binance_symbol = %binance_symbol,
+                            event_type = %event.event_type,
+                            "Skip CLOSE/REDUCE for strategy-reserved symbol with no open copy position"
+                        );
+                        return;
+                    }
+                }
                 self.handle_close_or_reduce(event, &binance_symbol, trader_name)
                     .await;
             }
@@ -679,18 +667,7 @@ impl CopyTradeService {
             .iter()
             .find(|p| p.sub_pos_id == event.sub_pos_id);
 
-        // 3. Only set margin type & leverage on fresh open (avoid redundant churn on ADD)
-        let actual_leverage = if symbol_open_positions.is_empty() {
-            self.binance
-                .set_margin_type(binance_symbol, &cfg.binance_margin_type)
-                .await;
-            let target_lev = self.determine_leverage(binance_symbol).await;
-            self.binance.set_leverage(binance_symbol, target_lev).await
-        } else {
-            symbol_open_positions[0].leverage
-        };
-
-        // 4. Compute dynamic order size & favorable/unfavorable split
+        // 3. Compute dynamic order size & favorable/unfavorable split
         let (target_notional, add_ratio) = if event.event_type == "ADD" {
             self.calculate_add_target_notional(
                 event,
@@ -751,11 +728,20 @@ impl CopyTradeService {
                 (total_qty, None, None)
             };
 
+        let risk_ctx = crate::plugins::RiskCheckContext {
+            trader_id: event.trader_id,
+            binance_symbol: binance_symbol.to_string(),
+            pos_side: event.pos_side.clone(),
+            order_side: order_side.to_string(),
+            order_notional_usd: total_qty * sizing_price,
+            reduce_only: false,
+            event_type: event.event_type.clone(),
+        };
         if let RiskVerdict::Reject {
             code,
             reason,
             tripped_circuit,
-        } = self.risk.evaluate_pre_trade(false).await
+        } = self.risk.evaluate_pre_trade_ctx(&risk_ctx).await
         {
             let full_reason = format!("[{code}] {reason}");
             tracing::warn!(symbol = %binance_symbol, code = %code, reason = %reason, "Pre-trade risk rejected order");
@@ -793,9 +779,38 @@ impl CopyTradeService {
                  ━━━━━━━━━━━━━━━━━━━━",
                 event.event_type
             );
-            self.notifier.send_html_message(&msg).await;
+            if matches!(
+                code.as_str(),
+                "MARTIN_OPPOSITE_CONFLICT"
+                    | "DAILY_LOSS_LIMIT"
+                    | "SYMBOL_EXPOSURE_LIMIT"
+                    | "TOTAL_EXPOSURE_LIMIT"
+            ) || tripped_circuit
+            {
+                let severity = if tripped_circuit || code == "DAILY_LOSS_LIMIT" {
+                    "critical"
+                } else {
+                    "warning"
+                };
+                self.notifier
+                    .send_structured_alert("risk", severity, &format!("风控拦截 · {code}"), &reason)
+                    .await;
+            } else {
+                self.notifier.send_html_message(&msg).await;
+            }
             return;
         }
+
+        // 4. Only set margin type & leverage after risk guards pass (never churn or touch reserved symbols)
+        let actual_leverage = if symbol_open_positions.is_empty() {
+            self.binance
+                .set_margin_type(binance_symbol, &cfg.binance_margin_type)
+                .await;
+            let target_lev = self.determine_leverage(binance_symbol).await;
+            self.binance.set_leverage(binance_symbol, target_lev).await
+        } else {
+            symbol_open_positions[0].leverage
+        };
 
         let mkt_cid = make_client_order_id(
             if event.event_type == "ADD" { "a" } else { "o" },
@@ -1978,7 +1993,7 @@ impl CopyTradeService {
         let needed_strikes = required_strikes.max(1);
 
         for ((trader_id, binance_symbol), group) in grouped {
-            if binance_symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+            if self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
                 continue;
             }
             let key = (trader_id, binance_symbol.clone());
@@ -2339,7 +2354,7 @@ impl CopyTradeService {
                 if &sym != f {
                     continue;
                 }
-            } else if sym.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+            } else if self.risk.is_strategy_reserved_symbol(&sym).await {
                 continue;
             }
 

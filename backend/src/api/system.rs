@@ -466,6 +466,8 @@ async fn get_diagnostics(
         "uptime_sec": uptime_sec,
         "r2_backup": r2_backup,
         "okx_ws": okx_ws,
+        "user_stream_connected": state.user_stream.is_connected(),
+        "enabled_plugins_count": state.plugins.enabled_plugins_count(),
         "app_release": app_release,
         "db_counts": {
             "app_notifications": app_notifications,

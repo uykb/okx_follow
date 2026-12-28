@@ -5,6 +5,7 @@ pub mod config_store;
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod plugins;
 pub mod scheduler;
 pub mod services;
 
@@ -19,11 +20,13 @@ use crate::{
     api::{auth::LoginRateLimiter, copytrade::LiveBinanceSnapshot},
     collectors::{
         binance::{BinanceApi, BinanceFuturesClient},
+        binance_ws::BinanceUserStreamHub,
         okx::OKXExchangeAdapter,
         okx_ws::OkxWsClient,
     },
     config::Settings,
     config_store::ConfigStore,
+    plugins::PluginRegistry,
     scheduler::Scheduler,
     services::{
         copytrade::CopyTradeService,
@@ -50,6 +53,8 @@ pub struct AppState {
     pub binance_client: Arc<BinanceFuturesClient>,
     pub notifier: Arc<AppNotifier>,
     pub symbol_locks: Arc<SymbolLockRegistry>,
+    pub plugins: Arc<PluginRegistry>,
+    pub user_stream: Arc<BinanceUserStreamHub>,
     pub risk: Arc<RiskEngine>,
     pub outbox: Arc<OutboxWorker>,
     pub rules: Arc<CopyRuleEngine>,
@@ -87,7 +92,9 @@ impl AppState {
         let binance: Arc<dyn BinanceApi> = binance_client.clone();
         let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
-        let risk = Arc::new(RiskEngine::new(pool.clone()));
+        let plugins = PluginRegistry::new(pool.clone());
+        let user_stream = BinanceUserStreamHub::new();
+        let risk = Arc::new(RiskEngine::with_plugins(pool.clone(), plugins.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
         let metrics = Arc::new(MetricsRegistry::new());
         let outbox = Arc::new(OutboxWorker::new(
@@ -96,14 +103,17 @@ impl AppState {
             notifier.clone(),
             symbol_locks.clone(),
         ));
-        let pending_service = Arc::new(PendingOrderService::with_config(
-            pool.clone(),
-            config.clone(),
-            binance.clone(),
-            notifier.clone(),
-            symbol_locks.clone(),
-            outbox.clone(),
-        ));
+        let pending_service = Arc::new(
+            PendingOrderService::with_config(
+                pool.clone(),
+                config.clone(),
+                binance.clone(),
+                notifier.clone(),
+                symbol_locks.clone(),
+                outbox.clone(),
+            )
+            .with_user_stream(user_stream.clone()),
+        );
         let r2_backup = Arc::new(R2BackupService::with_config(
             pool.clone(),
             config.clone(),
@@ -123,12 +133,16 @@ impl AppState {
             rules.clone(),
             metrics.clone(),
         ));
-        let martin = Arc::new(MartinStrategyService::with_config(
-            pool.clone(),
-            config.clone(),
-            binance.clone(),
-            notifier.clone(),
-        ));
+        let martin = Arc::new(
+            MartinStrategyService::with_config(
+                pool.clone(),
+                config.clone(),
+                binance.clone(),
+                notifier.clone(),
+            )
+            .with_user_stream(user_stream.clone()),
+        );
+        plugins.register_strategy_provider(martin.clone());
         let sync_service = Arc::new(SyncService::with_config(
             pool.clone(),
             config.clone(),
@@ -138,7 +152,10 @@ impl AppState {
             notifier.clone(),
             metrics.clone(),
         ));
-        let scheduler = Arc::new(Scheduler::new(sync_service.clone()));
+        let scheduler = Arc::new(Scheduler::with_plugins(
+            sync_service.clone(),
+            plugins.clone(),
+        ));
 
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
@@ -155,6 +172,8 @@ impl AppState {
             binance_client,
             notifier,
             symbol_locks,
+            plugins,
+            user_stream,
             risk,
             outbox,
             rules,

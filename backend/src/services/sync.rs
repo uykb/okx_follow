@@ -17,6 +17,13 @@ use crate::{
     },
 };
 
+#[derive(Clone, Debug, Default)]
+pub struct SyncTickOutcome {
+    pub events: Vec<PositionEvent>,
+    pub open_positions_count: usize,
+    pub max_volatility_pct: f64,
+}
+
 pub struct SyncService {
     pool: SqlitePool,
     config: Option<Arc<ConfigStore>>,
@@ -149,8 +156,12 @@ impl SyncService {
     }
 
     pub async fn sync_trader_positions(&self, trader_id: i64) -> Vec<PositionEvent> {
+        self.sync_trader_positions_detailed(trader_id).await.events
+    }
+
+    pub async fn sync_trader_positions_detailed(&self, trader_id: i64) -> SyncTickOutcome {
         if self.config.as_ref().map(|c| c.boot_mode()) == Some(BootMode::SetupRequired) {
-            return vec![];
+            return SyncTickOutcome::default();
         }
 
         let tlock = self.get_trader_lock(trader_id).await;
@@ -164,11 +175,11 @@ impl SyncService {
         .await;
 
         let Ok(Some(row)) = trader_row else {
-            return vec![];
+            return SyncTickOutcome::default();
         };
         let trader = row_to_trader(&row);
         if !trader.is_active {
-            return vec![];
+            return SyncTickOutcome::default();
         }
 
         let trader_name = if trader.nick_name.trim().is_empty() {
@@ -188,7 +199,7 @@ impl SyncService {
                         unique_code = %trader.unique_code,
                         "Skipping OKX Orbit poll error alert: OKX API credentials not configured yet"
                     );
-                    return vec![];
+                    return SyncTickOutcome::default();
                 }
                 tracing::error!(
                     trader_id,
@@ -197,7 +208,7 @@ impl SyncService {
                     "Failed to fetch OKX positions"
                 );
                 self.record_poll_error(trader_id, &trader_name, &err_str).await;
-                return vec![];
+                return SyncTickOutcome::default();
             }
         };
 
@@ -233,7 +244,7 @@ impl SyncService {
                             "Recheck after empty OKX position list failed; aborting sync to prevent false CLOSE"
                         );
                         self.record_poll_error(trader_id, &trader_name, &err_str).await;
-                        return vec![];
+                        return SyncTickOutcome::default();
                     }
                 }
             }
@@ -245,13 +256,19 @@ impl SyncService {
             .iter()
             .map(|p| p.inst_id.clone())
             .collect();
+        let open_positions_count = current_positions.len();
         if !active_insts.is_empty() {
             self.okx_ws.ensure_subscribed(&active_insts).await;
         }
         let mut ws_price_cache: HashMap<String, rust_decimal::Decimal> = HashMap::new();
+        let mut max_volatility_pct: f64 = 0.0;
         for inst in &active_insts {
             if let Some(px) = self.okx_ws.get_price(inst).await {
                 ws_price_cache.insert(inst.clone(), px);
+            }
+            let vol = self.okx_ws.get_recent_move_pct(inst).await;
+            if vol > max_volatility_pct {
+                max_volatility_pct = vol;
             }
         }
 
@@ -315,7 +332,11 @@ impl SyncService {
             || !change_events.is_empty();
 
         if !has_db_mutations && !should_update_last_polled {
-            return vec![];
+            return SyncTickOutcome {
+                events: vec![],
+                open_positions_count,
+                max_volatility_pct,
+            };
         }
 
         let mut persisted_events: Vec<PositionEvent> = Vec::new();
@@ -331,11 +352,19 @@ impl SyncService {
             .execute(&self.pool)
             .await;
             self.last_polled_write.lock().await.insert(trader_id, now_ts);
-            return vec![];
+            return SyncTickOutcome {
+                events: vec![],
+                open_positions_count,
+                max_volatility_pct,
+            };
         }
 
         let Ok(mut tx) = self.pool.begin().await else {
-            return vec![];
+            return SyncTickOutcome {
+                events: vec![],
+                open_positions_count,
+                max_volatility_pct,
+            };
         };
 
         for closed_id in &closed_sub_pos_ids {
@@ -480,7 +509,11 @@ impl SyncService {
         .await;
 
         if tx.commit().await.is_err() {
-            return vec![];
+            return SyncTickOutcome {
+                events: vec![],
+                open_positions_count,
+                max_volatility_pct,
+            };
         }
         self.last_polled_write.lock().await.insert(trader_id, now_ts);
 
@@ -531,6 +564,10 @@ impl SyncService {
             crate::db::prune_position_events(&self.pool, 20).await;
         }
 
-        persisted_events
+        SyncTickOutcome {
+            events: persisted_events,
+            open_positions_count,
+            max_volatility_pct,
+        }
     }
 }

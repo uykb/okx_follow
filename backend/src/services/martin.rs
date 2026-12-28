@@ -20,9 +20,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     collectors::{
         binance::{format_price, format_quantity, BinanceApi, SymbolRules},
-        binance_ws::{spawn_binance_user_stream_with_reload, UserOrderUpdate},
+        binance_ws::{spawn_binance_user_stream_with_reload, BinanceUserStreamHub, UserOrderUpdate},
     },
     db::{get_decimal, get_opt_datetime},
+    plugins::{ActiveStrategyPosition, StrategyPositionProvider},
     services::notifier::{format_gmt8, format_gmt8_now, NotifierBackend},
 };
 
@@ -211,6 +212,7 @@ pub struct MartinStrategyService {
     config: Option<Arc<crate::config_store::ConfigStore>>,
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
+    user_stream: Option<Arc<BinanceUserStreamHub>>,
     state_mu: RwLock<MartinRuntimeState>,
     grid_mu: Mutex<()>,
     tp_mu: Mutex<()>,
@@ -228,6 +230,7 @@ impl MartinStrategyService {
             config: None,
             binance,
             notifier,
+            user_stream: None,
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
             tp_mu: Mutex::new(()),
@@ -246,11 +249,17 @@ impl MartinStrategyService {
             config: Some(config),
             binance,
             notifier,
+            user_stream: None,
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
             tp_mu: Mutex::new(()),
             tp_dirty: AtomicBool::new(false),
         }
+    }
+
+    pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
+        self.user_stream = Some(user_stream);
+        self
     }
 
     pub fn make_martin_cid(leg: &str, cycle_id: u64) -> String {
@@ -2077,14 +2086,38 @@ impl MartinStrategyService {
             svc.sync_fills_from_exchange().await;
 
             let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
-            spawn_binance_user_stream_with_reload(
-                svc.binance.clone(),
-                svc.config.clone(),
-                MARTIN_SYMBOL.to_string(),
-                tx,
-                cancel.clone(),
-                ws_reload_rx,
-            );
+            if let Some(hub) = svc.user_stream.clone() {
+                let mut hub_rx = hub.subscribe();
+                let cancel_fan = cancel.clone();
+                let tx_fan = tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = cancel_fan.cancelled() => break,
+                            res = hub_rx.recv() => {
+                                match res {
+                                    Ok(upd) => {
+                                        if upd.symbol.eq_ignore_ascii_case(MARTIN_SYMBOL) {
+                                            let _ = tx_fan.send(upd).await;
+                                        }
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }
+                    }
+                });
+            } else {
+                spawn_binance_user_stream_with_reload(
+                    svc.binance.clone(),
+                    svc.config.clone(),
+                    MARTIN_SYMBOL.to_string(),
+                    tx,
+                    cancel.clone(),
+                    ws_reload_rx,
+                );
+            }
 
             let svc_ws = Arc::clone(&svc);
             let cancel_ws = cancel.clone();
@@ -2142,6 +2175,31 @@ impl MartinStrategyService {
                 }
             }
         });
+    }
+}
+
+impl StrategyPositionProvider for MartinStrategyService {
+    fn strategy_id(&self) -> &'static str {
+        "martin"
+    }
+
+    fn active_positions(&self) -> futures::future::BoxFuture<'_, Vec<ActiveStrategyPosition>> {
+        Box::pin(async move {
+            let g = self.state_mu.read().await;
+            let has_pos = g
+                .cached_position
+                .as_ref()
+                .map(|p| Self::parse_dec(p.get("positionAmt")).abs() > Decimal::ZERO)
+                .unwrap_or(false);
+            let active = has_pos || g.grid_placed || g.state != MartinState::IDLE;
+            vec![ActiveStrategyPosition {
+                strategy_id: "martin".to_string(),
+                symbol: MARTIN_SYMBOL.to_string(),
+                side: "long".to_string(),
+                has_active_position: active,
+                reserved: true,
+            }]
+        })
     }
 }
 

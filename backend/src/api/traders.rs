@@ -218,19 +218,25 @@ async fn list_traders(
         pos_counts.insert(tid, cnt);
     }
 
+    let runtimes = state.scheduler.get_all_runtimes().await;
     let items = traders
         .into_iter()
-        .map(|t| TraderListItemDTO {
-            active_position_count: *pos_counts.get(&t.id).unwrap_or(&0),
-            id: t.id,
-            exchange: t.exchange,
-            unique_code: t.unique_code,
-            nick_name: t.nick_name,
-            is_active: t.is_active,
-            poll_interval: t.poll_interval,
-            last_polled_at: t.last_polled_at,
-            created_at: t.created_at,
-            updated_at: t.updated_at,
+        .map(|t| {
+            let rt = runtimes.get(&t.id);
+            TraderListItemDTO {
+                active_position_count: *pos_counts.get(&t.id).unwrap_or(&0),
+                poll_tier: rt.map(|r| r.tier.clone()),
+                effective_poll_interval: rt.map(|r| r.effective_interval_sec),
+                id: t.id,
+                exchange: t.exchange,
+                unique_code: t.unique_code,
+                nick_name: t.nick_name,
+                is_active: t.is_active,
+                poll_interval: t.poll_interval,
+                last_polled_at: t.last_polled_at,
+                created_at: t.created_at,
+                updated_at: t.updated_at,
+            }
         })
         .collect();
 

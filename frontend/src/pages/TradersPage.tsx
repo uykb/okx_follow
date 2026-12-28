@@ -199,9 +199,21 @@ export function TradersPage() {
               <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border text-xs">
                 <div>
                   <span className="text-gray-400 block text-[11px]">轮询频率</span>
-                  <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
-                    {t.poll_interval} 秒/次
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono font-semibold text-gray-700 dark:text-gray-300">
+                      {t.poll_interval} 秒/次
+                    </span>
+                    {t.poll_tier === "burst" && t.effective_poll_interval != null && (
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
+                        极速 {t.effective_poll_interval}s
+                      </span>
+                    )}
+                    {t.poll_tier === "eco" && t.effective_poll_interval != null && (
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-surface-subtle text-gray-500 dark:text-gray-400 border border-surface-border">
+                        节能 {t.effective_poll_interval}s
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <span className="text-gray-400 block text-[11px]">最后心跳 (GMT+8)</span>

@@ -16,6 +16,8 @@ export interface Trader {
   created_at: string;
   updated_at: string;
   active_position_count?: number;
+  poll_tier?: "burst" | "normal" | "eco" | "fixed" | string;
+  effective_poll_interval?: number;
 }
 
 export interface TraderCreatePayload {
@@ -106,6 +108,7 @@ export interface CopyTradeStatus {
   available_balance?: string | null;
   margin_balance?: string | null;
   okx_ws?: OkxWsStatus;
+  user_stream_connected?: boolean;
 }
 
 export interface CopyTradePosition {
@@ -187,6 +190,7 @@ export interface RiskStatus {
   consecutive_failures: number;
   total_exposure_usd: string;
   today_realized_loss_usd: string;
+  active_guards?: string[];
 }
 
 export interface DeadOutboxJob {
@@ -578,4 +582,26 @@ export interface AppAlertsResponse {
   items: AppAlertItem[];
   latest_id: number;
   unread_count: number;
+}
+
+export type PluginKind =
+  | "risk_guard"
+  | "signal_source"
+  | "execution_venue"
+  | "strategy"
+  | "scheduler";
+
+export interface PluginItem {
+  id: string;
+  kind: PluginKind;
+  name: string;
+  version: string;
+  enabled: boolean;
+  configurable: boolean;
+  config: Record<string, any>;
+}
+
+export interface PluginUpdatePayload {
+  enabled?: boolean;
+  config?: Record<string, any>;
 }

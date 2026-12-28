@@ -17,6 +17,8 @@ import {
   MartinKlineBar,
   NotificationEvent,
   PageResult,
+  PluginItem,
+  PluginUpdatePayload,
   R2BackupStatus,
   RiskStatus,
   RuntimeConfigResponse,
@@ -627,5 +629,13 @@ export const api = {
       paused: boolean;
     }>("/api/v1/martin/emergency-close", {
       method: "POST",
+    }),
+
+  getPlugins: () => request<PluginItem[]>("/api/v1/plugins"),
+
+  updatePlugin: (id: string, payload: PluginUpdatePayload) =>
+    request<PluginItem>(`/api/v1/plugins/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
     }),
 };

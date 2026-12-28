@@ -450,17 +450,21 @@ export function CopyTradePage() {
                 </span>
               }
               content={
-                <div className="space-y-1.5">
-                  <div className="font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
+                <div className="space-y-1 text-[11px] font-mono text-gray-700 dark:text-gray-200">
+                  <div className="font-sans font-bold text-gray-900 dark:text-white flex items-center gap-1.5">
                     <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                    <span>风控保护状态</span>
+                    <span>风控</span>
                   </div>
-                  <p className="text-[11px] leading-relaxed text-gray-600 dark:text-gray-300">
-                    {riskBadgeTitle}
-                  </p>
-                  <p className="text-[10px] text-gray-400 dark:text-gray-500">
-                    减仓与平仓信号始终豁免拦截。
-                  </p>
+                  <div>{engineStatusTitle}</div>
+                  {riskStatus && (
+                    <>
+                      <div>敞口 {parseFloat(riskStatus.total_exposure_usd || "0").toFixed(1)}U</div>
+                      <div>日亏 {parseFloat(riskStatus.today_realized_loss_usd || "0").toFixed(2)}U</div>
+                      {riskStatus.active_guards && (
+                        <div>规则 {riskStatus.active_guards.length}</div>
+                      )}
+                    </>
+                  )}
                 </div>
               }
             />
@@ -558,6 +562,12 @@ export function CopyTradePage() {
             <Wifi className="w-3 h-3" />
             <span>WS {wsSubCount}</span>
           </span>
+          {status?.user_stream_connected && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#00c076]" />
+              <span>推送</span>
+            </span>
+          )}
           {riskStatus && (
             <>
               <span className="px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border text-gray-600 dark:text-gray-300">

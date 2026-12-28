@@ -1,0 +1,652 @@
+pub mod risk_guards;
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
+
+use chrono::Utc;
+use futures::future::BoxFuture;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Row, SqlitePool};
+
+use crate::config_store::KEY_PLUGINS_REGISTRY;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginKind {
+    RiskGuard,
+    SignalSource,
+    ExecutionVenue,
+    Strategy,
+    Scheduler,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginMeta {
+    pub id: String,
+    pub kind: PluginKind,
+    pub name: String,
+    pub version: String,
+    pub default_enabled: bool,
+    pub configurable: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginStateEntry {
+    pub enabled: bool,
+    #[serde(default = "default_empty_object")]
+    pub config: Value,
+}
+
+fn default_empty_object() -> Value {
+    json!({})
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PluginView {
+    pub id: String,
+    pub kind: PluginKind,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    pub configurable: bool,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct RiskCheckContext {
+    pub trader_id: i64,
+    pub binance_symbol: String,
+    pub pos_side: String,
+    pub order_side: String,
+    pub order_notional_usd: Decimal,
+    pub reduce_only: bool,
+    pub event_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardVerdict {
+    Approve,
+    Reject {
+        code: String,
+        reason: String,
+        trip_circuit: bool,
+    },
+}
+
+pub trait RiskGuardPlugin: Send + Sync {
+    fn meta(&self) -> PluginMeta;
+    fn default_config(&self) -> Value {
+        json!({})
+    }
+    fn validate_config(&self, _cfg: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn evaluate<'a>(
+        &'a self,
+        ctx: &'a RiskCheckContext,
+        config: &'a Value,
+    ) -> BoxFuture<'a, GuardVerdict>;
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveStrategyPosition {
+    pub strategy_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub has_active_position: bool,
+    pub reserved: bool,
+}
+
+pub trait StrategyPositionProvider: Send + Sync {
+    fn strategy_id(&self) -> &'static str;
+    fn active_positions(&self) -> BoxFuture<'_, Vec<ActiveStrategyPosition>>;
+}
+
+pub type ConfigValidator = fn(&Value) -> Result<(), String>;
+
+pub struct DescriptorPlugin {
+    pub meta: PluginMeta,
+    pub default_config: Value,
+    pub validator: Option<ConfigValidator>,
+}
+
+pub struct PluginRegistry {
+    pool: SqlitePool,
+    states: RwLock<HashMap<String, PluginStateEntry>>,
+    metas: RwLock<HashMap<String, PluginMeta>>,
+    defaults: RwLock<HashMap<String, Value>>,
+    validators: RwLock<HashMap<String, ConfigValidator>>,
+    risk_guards: RwLock<Vec<Arc<dyn RiskGuardPlugin>>>,
+    strategy_providers: RwLock<Vec<Arc<dyn StrategyPositionProvider>>>,
+}
+
+fn validate_adaptive_polling_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(v) = obj.get("burst_interval_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "burst_interval_sec must be an integer".to_string())?;
+        if !(1..=10).contains(&n) {
+            return Err("burst_interval_sec must be in 1..=10".to_string());
+        }
+    }
+    if let Some(v) = obj.get("burst_hold_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "burst_hold_sec must be an integer".to_string())?;
+        if !(10..=600).contains(&n) {
+            return Err("burst_hold_sec must be in 10..=600".to_string());
+        }
+    }
+    if let Some(v) = obj.get("eco_idle_after_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "eco_idle_after_sec must be an integer".to_string())?;
+        if !(30..=7200).contains(&n) {
+            return Err("eco_idle_after_sec must be in 30..=7200".to_string());
+        }
+    }
+    if let Some(v) = obj.get("eco_multiplier") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "eco_multiplier must be an integer".to_string())?;
+        if !(1..=10).contains(&n) {
+            return Err("eco_multiplier must be in 1..=10".to_string());
+        }
+    }
+    if let Some(v) = obj.get("eco_max_interval_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "eco_max_interval_sec must be an integer".to_string())?;
+        if !(5..=120).contains(&n) {
+            return Err("eco_max_interval_sec must be in 5..=120".to_string());
+        }
+    }
+    if let Some(v) = obj.get("volatility_trigger_pct") {
+        let f = v
+            .as_f64()
+            .ok_or_else(|| "volatility_trigger_pct must be a number".to_string())?;
+        if !f.is_finite() || !(0.1..=50.0).contains(&f) {
+            return Err("volatility_trigger_pct must be in 0.1..=50.0".to_string());
+        }
+    }
+    Ok(())
+}
+
+impl PluginRegistry {
+    pub fn new(pool: SqlitePool) -> Arc<Self> {
+        let reg = Arc::new(Self {
+            pool: pool.clone(),
+            states: RwLock::new(HashMap::new()),
+            metas: RwLock::new(HashMap::new()),
+            defaults: RwLock::new(HashMap::new()),
+            validators: RwLock::new(HashMap::new()),
+            risk_guards: RwLock::new(Vec::new()),
+            strategy_providers: RwLock::new(Vec::new()),
+        });
+
+        // Register built-in 3D risk guards
+        reg.register_risk_guard(Arc::new(risk_guards::MartinConflictGuard::new(
+            pool.clone(),
+            Arc::downgrade(&reg),
+        )));
+        reg.register_risk_guard(Arc::new(risk_guards::ExposureGuard::new(pool.clone())));
+        reg.register_risk_guard(Arc::new(risk_guards::DailyLossGuard::new(pool)));
+
+        // Register built-in modular descriptors for future Phase 2-4 extension
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "scheduler.adaptive_polling".to_string(),
+                kind: PluginKind::Scheduler,
+                name: "弹性轮询".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "burst_interval_sec": 1,
+                "burst_hold_sec": 60,
+                "eco_idle_after_sec": 300,
+                "eco_multiplier": 3,
+                "eco_max_interval_sec": 30,
+                "volatility_trigger_pct": 1.5,
+            }),
+            validator: Some(validate_adaptive_polling_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "source.okx".to_string(),
+                kind: PluginKind::SignalSource,
+                name: "OKX 信号源".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: false,
+            },
+            default_config: json!({}),
+            validator: None,
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "venue.binance_futures".to_string(),
+                kind: PluginKind::ExecutionVenue,
+                name: "币安合约".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: false,
+            },
+            default_config: json!({}),
+            validator: None,
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "strategy.copytrade".to_string(),
+                kind: PluginKind::Strategy,
+                name: "自动跟单".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: false,
+            },
+            default_config: json!({}),
+            validator: None,
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "strategy.martin".to_string(),
+                kind: PluginKind::Strategy,
+                name: "马丁网格".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: false,
+            },
+            default_config: json!({}),
+            validator: None,
+        });
+
+        reg
+    }
+
+    pub fn register_descriptor(&self, plugin: DescriptorPlugin) {
+        let id = plugin.meta.id.clone();
+        let default_enabled = plugin.meta.default_enabled;
+        let default_cfg = plugin.default_config;
+        self.metas
+            .write()
+            .unwrap()
+            .insert(id.clone(), plugin.meta);
+        self.defaults
+            .write()
+            .unwrap()
+            .insert(id.clone(), default_cfg.clone());
+        if let Some(v) = plugin.validator {
+            self.validators.write().unwrap().insert(id.clone(), v);
+        }
+        self.states
+            .write()
+            .unwrap()
+            .entry(id)
+            .or_insert_with(|| PluginStateEntry {
+                enabled: default_enabled,
+                config: default_cfg,
+            });
+    }
+
+    pub fn register_risk_guard(&self, guard: Arc<dyn RiskGuardPlugin>) {
+        let meta = guard.meta();
+        let id = meta.id.clone();
+        let default_enabled = meta.default_enabled;
+        let default_cfg = guard.default_config();
+        self.metas.write().unwrap().insert(id.clone(), meta);
+        self.defaults
+            .write()
+            .unwrap()
+            .insert(id.clone(), default_cfg.clone());
+        self.states
+            .write()
+            .unwrap()
+            .entry(id.clone())
+            .or_insert_with(|| PluginStateEntry {
+                enabled: default_enabled,
+                config: default_cfg,
+            });
+        let mut guards = self.risk_guards.write().unwrap();
+        guards.retain(|g| g.meta().id != id);
+        guards.push(guard);
+    }
+
+    pub fn register_strategy_provider(&self, provider: Arc<dyn StrategyPositionProvider>) {
+        let sid = provider.strategy_id();
+        let mut providers = self.strategy_providers.write().unwrap();
+        providers.retain(|p| p.strategy_id() != sid);
+        providers.push(provider);
+    }
+
+    /// Read-only load from SQLite `runtime_configs` (never writes on boot to preserve R2 fingerprint).
+    pub async fn load_from_db(&self) {
+        let row = sqlx::query(
+            "SELECT value_json FROM runtime_configs WHERE key = ?1 LIMIT 1",
+        )
+        .bind(KEY_PLUGINS_REGISTRY)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let Some(r) = row else {
+            return;
+        };
+        let raw: String = r.try_get("value_json").unwrap_or_default();
+        let Ok(persisted) = serde_json::from_str::<HashMap<String, PluginStateEntry>>(&raw) else {
+            tracing::warn!("Failed parsing plugins.registry JSON; keeping defaults");
+            return;
+        };
+
+        let defaults = self.defaults.read().unwrap().clone();
+        let mut states = self.states.write().unwrap();
+        for (id, entry) in persisted {
+            let mut merged_cfg = defaults.get(&id).cloned().unwrap_or_else(|| json!({}));
+            merge_json(&mut merged_cfg, &entry.config);
+            states.insert(
+                id,
+                PluginStateEntry {
+                    enabled: entry.enabled,
+                    config: merged_cfg,
+                },
+            );
+        }
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.states
+            .read()
+            .unwrap()
+            .get(id)
+            .map(|e| e.enabled)
+            .unwrap_or_else(|| {
+                self.metas
+                    .read()
+                    .unwrap()
+                    .get(id)
+                    .map(|m| m.default_enabled)
+                    .unwrap_or(false)
+            })
+    }
+
+    pub fn get_config(&self, id: &str) -> Value {
+        self.states
+            .read()
+            .unwrap()
+            .get(id)
+            .map(|e| e.config.clone())
+            .unwrap_or_else(|| {
+                self.defaults
+                    .read()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
+            })
+    }
+
+    pub fn list_plugins(&self) -> Vec<PluginView> {
+        let metas = self.metas.read().unwrap();
+        let states = self.states.read().unwrap();
+        let defaults = self.defaults.read().unwrap();
+
+        let mut list: Vec<PluginView> = metas
+            .values()
+            .map(|m| {
+                let st = states.get(&m.id);
+                PluginView {
+                    id: m.id.clone(),
+                    kind: m.kind,
+                    name: m.name.clone(),
+                    version: m.version.clone(),
+                    enabled: st.map(|e| e.enabled).unwrap_or(m.default_enabled),
+                    configurable: m.configurable,
+                    config: st
+                        .map(|e| e.config.clone())
+                        .or_else(|| defaults.get(&m.id).cloned())
+                        .unwrap_or_else(|| json!({})),
+                }
+            })
+            .collect();
+
+        list.sort_by(|a, b| {
+            let order = |k: PluginKind| match k {
+                PluginKind::RiskGuard => 0,
+                PluginKind::Scheduler => 1,
+                PluginKind::Strategy => 2,
+                PluginKind::SignalSource => 3,
+                PluginKind::ExecutionVenue => 4,
+            };
+            order(a.kind).cmp(&order(b.kind)).then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    pub fn enabled_guard_ids(&self) -> Vec<String> {
+        let guards = self.risk_guards.read().unwrap();
+        guards
+            .iter()
+            .map(|g| g.meta().id)
+            .filter(|id| self.is_enabled(id))
+            .collect()
+    }
+
+    pub fn enabled_plugins_count(&self) -> usize {
+        self.list_plugins().into_iter().filter(|p| p.enabled).count()
+    }
+
+    pub async fn update_plugin(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+        config_patch: Option<Value>,
+        updated_by: &str,
+    ) -> Result<PluginView, String> {
+        let meta = self
+            .metas
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Plugin '{id}' not found"))?;
+
+        let current = self
+            .states
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| PluginStateEntry {
+                enabled: meta.default_enabled,
+                config: self
+                    .defaults
+                    .read()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            });
+
+        let mut next_cfg = current.config.clone();
+        if let Some(patch) = config_patch {
+            if !meta.configurable {
+                return Err(format!("Plugin '{id}' is not configurable"));
+            }
+            if !patch.is_object() {
+                return Err("config must be a JSON object".to_string());
+            }
+            merge_json(&mut next_cfg, &patch);
+            self.validate_plugin_config(id, &next_cfg)?;
+        }
+
+        let next_entry = PluginStateEntry {
+            enabled: enabled.unwrap_or(current.enabled),
+            config: next_cfg,
+        };
+
+        let snapshot_to_save = {
+            let mut states = self.states.write().unwrap();
+            states.insert(id.to_string(), next_entry.clone());
+            states.clone()
+        };
+
+        let serialized = serde_json::to_string(&snapshot_to_save)
+            .map_err(|e| format!("Failed serializing plugins registry: {e}"))?;
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
+            VALUES (?1, ?2, 0, 1, ?3, ?4)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                version = runtime_configs.version + 1,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(KEY_PLUGINS_REGISTRY)
+        .bind(&serialized)
+        .bind(updated_by)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("Failed persisting plugins registry: {e}"))?;
+
+        Ok(PluginView {
+            id: meta.id,
+            kind: meta.kind,
+            name: meta.name,
+            version: meta.version,
+            enabled: next_entry.enabled,
+            configurable: meta.configurable,
+            config: next_entry.config,
+        })
+    }
+
+    fn validate_plugin_config(&self, id: &str, cfg: &Value) -> Result<(), String> {
+        let guard_opt = self
+            .risk_guards
+            .read()
+            .unwrap()
+            .iter()
+            .find(|g| g.meta().id == id)
+            .cloned();
+        if let Some(guard) = guard_opt {
+            return guard.validate_config(cfg);
+        }
+        let validator = self.validators.read().unwrap().get(id).copied();
+        if let Some(v) = validator {
+            return v(cfg);
+        }
+        Ok(())
+    }
+
+    pub async fn evaluate_risk_guards(&self, ctx: &RiskCheckContext) -> GuardVerdict {
+        // CLOSE / REDUCE orders are ALWAYS exempt from risk guards
+        if ctx.reduce_only {
+            return GuardVerdict::Approve;
+        }
+
+        let guards: Vec<Arc<dyn RiskGuardPlugin>> = self.risk_guards.read().unwrap().clone();
+        for guard in guards {
+            let id = guard.meta().id;
+            if !self.is_enabled(&id) {
+                continue;
+            }
+            let cfg = self.get_config(&id);
+            match guard.evaluate(ctx, &cfg).await {
+                GuardVerdict::Approve => {}
+                reject => return reject,
+            }
+        }
+        GuardVerdict::Approve
+    }
+
+    pub async fn strategy_positions(&self) -> Vec<ActiveStrategyPosition> {
+        let providers: Vec<Arc<dyn StrategyPositionProvider>> =
+            self.strategy_providers.read().unwrap().clone();
+        if providers.is_empty() {
+            return fallback_martin_positions(&self.pool).await;
+        }
+        let mut out = Vec::new();
+        for p in providers {
+            out.extend(p.active_positions().await);
+        }
+        out
+    }
+
+    pub async fn is_strategy_reserved_symbol(&self, symbol: &str) -> bool {
+        let sym_up = symbol.trim().to_uppercase();
+        if sym_up.is_empty() {
+            return false;
+        }
+        let positions = self.strategy_positions().await;
+        if positions
+            .iter()
+            .any(|p| p.reserved && p.symbol.eq_ignore_ascii_case(&sym_up))
+        {
+            return true;
+        }
+        if self.is_enabled("risk.martin_conflict") {
+            let cfg = self.get_config("risk.martin_conflict");
+            if let Some(arr) = cfg.get("reserved_symbols").and_then(|v| v.as_array()) {
+                if arr.iter().any(|item| {
+                    item.as_str()
+                        .map(|s| s.trim().eq_ignore_ascii_case(&sym_up))
+                        .unwrap_or(false)
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+async fn fallback_martin_positions(pool: &SqlitePool) -> Vec<ActiveStrategyPosition> {
+    let row = sqlx::query("SELECT state, grid_placed FROM martin_state WHERE id = 1 LIMIT 1")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    let has_active = row
+        .map(|r| {
+            let st: String = r.try_get("state").unwrap_or_default();
+            let grid_placed: bool = r.try_get("grid_placed").unwrap_or(false);
+            grid_placed || !st.trim().is_empty() && !st.eq_ignore_ascii_case("IDLE")
+        })
+        .unwrap_or(false);
+
+    vec![ActiveStrategyPosition {
+        strategy_id: "martin".to_string(),
+        symbol: crate::services::martin::MARTIN_SYMBOL.to_string(),
+        side: "long".to_string(),
+        has_active_position: has_active,
+        reserved: true,
+    }]
+}
+
+fn merge_json(base: &mut Value, patch: &Value) {
+    match (base, patch) {
+        (Value::Object(base_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                merge_json(base_map.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (base_slot, patch_val) => {
+            *base_slot = patch_val.clone();
+        }
+    }
+}

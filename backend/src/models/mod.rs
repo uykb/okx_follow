@@ -55,6 +55,10 @@ pub struct TraderListItemDTO {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub active_position_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_poll_interval: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

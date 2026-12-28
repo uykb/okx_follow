@@ -8,7 +8,10 @@ use tokio::time::{interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    collectors::binance::{calculate_order_quantity, format_quantity, BinanceApi},
+    collectors::{
+        binance::{calculate_order_quantity, format_quantity, BinanceApi},
+        binance_ws::{BinanceUserStreamHub, UserOrderUpdate},
+    },
     config::Settings,
     config_store::ConfigStore,
     db::{row_to_copy_position, row_to_pending_order},
@@ -23,6 +26,7 @@ pub struct PendingOrderService {
     notifier: Arc<dyn NotifierBackend>,
     symbol_locks: Arc<SymbolLockRegistry>,
     outbox: Arc<OutboxWorker>,
+    user_stream: Option<Arc<BinanceUserStreamHub>>,
 }
 
 impl PendingOrderService {
@@ -59,14 +63,91 @@ impl PendingOrderService {
             notifier,
             symbol_locks,
             outbox,
+            user_stream: None,
         }
+    }
+
+    pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
+        self.user_stream = Some(user_stream);
+        self
     }
 
     pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
         let svc = Arc::clone(self);
         let mut poll_sec = self.config.snapshot().copy_limit_poll_interval_sec.clamp(2, 60);
         let mut reload_rx = self.config.subscribe();
+        let user_stream_opt = self.user_stream.clone();
+
         tokio::spawn(async move {
+            if let Some(hub) = user_stream_opt {
+                let mut ws_rx = hub.subscribe();
+                let mut reconnect_rx = hub.subscribe_reconnect();
+                let mut expiry_ticker = interval(Duration::from_secs(3));
+                expiry_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut fallback_poll_ticker = interval(Duration::from_secs(poll_sec));
+                fallback_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                let mut safety_ticker = interval(Duration::from_secs(60));
+                safety_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                safety_ticker.tick().await; // consume immediate tick
+
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            tracing::info!("PendingOrderService (UserStream) stopped");
+                            break;
+                        }
+                        res = reload_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let next_sec = svc.config.snapshot().copy_limit_poll_interval_sec.clamp(2, 60);
+                            if next_sec != poll_sec {
+                                poll_sec = next_sec;
+                                fallback_poll_ticker = interval(Duration::from_secs(poll_sec));
+                                fallback_poll_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                                tracing::info!(poll_sec, "PendingOrderService fallback poll interval updated live");
+                            }
+                        }
+                        ws_res = ws_rx.recv() => {
+                            match ws_res {
+                                Ok(upd) => {
+                                    let _ = svc.handle_user_order_update(&upd).await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::warn!(skipped, "PendingOrderService user stream lagged; running REST catch-up");
+                                    let _ = svc.poll_once().await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    break;
+                                }
+                            }
+                        }
+                        rec = reconnect_rx.changed() => {
+                            if rec.is_ok() {
+                                tracing::info!("Binance User Stream reconnected; reconciling pending orders");
+                                let _ = svc.poll_once().await;
+                            }
+                        }
+                        _ = expiry_ticker.tick() => {
+                            if hub.is_connected() {
+                                let _ = svc.expire_due_orders().await;
+                            }
+                        }
+                        _ = fallback_poll_ticker.tick() => {
+                            if !hub.is_connected() {
+                                let _ = svc.poll_once().await;
+                            }
+                        }
+                        _ = safety_ticker.tick() => {
+                            if hub.is_connected() {
+                                let _ = svc.poll_once().await;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
             let mut ticker = interval(Duration::from_secs(poll_sec));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
@@ -302,12 +383,136 @@ impl PendingOrderService {
         processed
     }
 
+    /// Only reconcile locally-expired pending orders (zero REST calls when none are due).
+    pub async fn expire_due_orders(&self) -> usize {
+        let now_str = Utc::now().to_rfc3339();
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_pending_orders
+            WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0 AND expire_at <= ?1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(&now_str)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let pendings: Vec<CopyTradePendingOrder> = rows.iter().map(row_to_pending_order).collect();
+        let count = pendings.len();
+        for pending in pendings {
+            self.reconcile_one(&pending).await;
+        }
+        count
+    }
+
+    /// Real-time ORDER_TRADE_UPDATE handler driven by the shared Binance User Data Stream hub.
+    pub async fn handle_user_order_update(&self, upd: &UserOrderUpdate) -> bool {
+        if upd.client_order_id.starts_with("martin_") {
+            return false;
+        }
+        let oid_str = if upd.order_id > 0 {
+            Some(upd.order_id.to_string())
+        } else {
+            None
+        };
+        let cid_opt = (!upd.client_order_id.trim().is_empty()).then_some(upd.client_order_id.trim());
+        if oid_str.is_none() && cid_opt.is_none() {
+            return false;
+        }
+
+        let candidate_row = match (oid_str.as_deref(), cid_opt) {
+            (Some(oid), Some(cid)) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM copy_trade_pending_orders
+                    WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND (binance_order_id = ?1 OR client_order_id = ?2)
+                    LIMIT 1
+                    "#,
+                )
+                .bind(oid)
+                .bind(cid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+            }
+            (Some(oid), None) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM copy_trade_pending_orders
+                    WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND binance_order_id = ?1
+                    LIMIT 1
+                    "#,
+                )
+                .bind(oid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+            }
+            (None, Some(cid)) => {
+                sqlx::query(
+                    r#"
+                    SELECT * FROM copy_trade_pending_orders
+                    WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND client_order_id = ?1
+                    LIMIT 1
+                    "#,
+                )
+                .bind(cid)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten()
+            }
+            (None, None) => None,
+        };
+
+        let Some(row) = candidate_row else {
+            return false;
+        };
+        let candidate = row_to_pending_order(&row);
+        let lock = self.symbol_locks.get(&candidate.binance_symbol).await;
+        let _guard = lock.lock().await;
+
+        // Re-read inside the symbol lock to prevent duplicate delta accounting with REST reconciliation.
+        let fresh_row = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_pending_orders
+            WHERE id = ?1 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+            LIMIT 1
+            "#,
+        )
+        .bind(candidate.id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let Some(fresh_row) = fresh_row else {
+            return true;
+        };
+        let pending = row_to_pending_order(&fresh_row);
+        let effective_px = if upd.avg_price > Decimal::ZERO {
+            upd.avg_price
+        } else {
+            pending.limit_price
+        };
+        let order_status = upd.status.trim().to_uppercase();
+        let cum_filled = upd.executed_qty.max(Decimal::ZERO);
+
+        self.reconcile_with_order_snapshot(&pending, &order_status, cum_filled, effective_px)
+            .await;
+        true
+    }
+
     async fn reconcile_one(&self, pending: &CopyTradePendingOrder) {
         let lock = self.symbol_locks.get(&pending.binance_symbol).await;
         let _guard = lock.lock().await;
 
         let now = Utc::now();
-        let now_str = now.to_rfc3339();
 
         let query_res = self
             .binance
@@ -351,6 +556,19 @@ impl PendingOrderService {
             pending.limit_price
         };
 
+        self.reconcile_with_order_snapshot(pending, &order_status, cum_filled, effective_px)
+            .await;
+    }
+
+    async fn reconcile_with_order_snapshot(
+        &self,
+        pending: &CopyTradePendingOrder,
+        order_status: &str,
+        cum_filled: Decimal,
+        effective_px: Decimal,
+    ) {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
         let delta_filled = (cum_filled - pending.filled_limit_qty).max(Decimal::ZERO);
         let remaining_after = (pending.pending_qty - cum_filled).max(Decimal::ZERO);
 
@@ -425,7 +643,7 @@ impl PendingOrderService {
         }
 
         if matches!(
-            order_status.as_str(),
+            order_status,
             "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED"
         ) {
             let final_status = if order_status == "CANCELED" || order_status == "CANCELLED" {

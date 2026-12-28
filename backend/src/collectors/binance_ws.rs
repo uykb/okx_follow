@@ -1,14 +1,22 @@
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
+use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio::time::{interval, sleep, timeout};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::collectors::binance::BinanceApi;
+use crate::{collectors::binance::BinanceApi, config_store::BootMode};
 
 #[derive(Clone, Debug)]
 pub struct UserOrderUpdate {
@@ -32,7 +40,7 @@ fn parse_dec(v: Option<&Value>) -> Decimal {
     .unwrap_or(Decimal::ZERO)
 }
 
-pub fn parse_user_order_update(val: &Value, target_symbol: &str) -> Option<UserOrderUpdate> {
+pub fn parse_any_user_order_update(val: &Value) -> Option<UserOrderUpdate> {
     let payload = val.get("data").filter(|d| d.is_object()).unwrap_or(val);
     let event = payload.get("e").and_then(|v| v.as_str())?;
     if event != "ORDER_TRADE_UPDATE" {
@@ -40,7 +48,7 @@ pub fn parse_user_order_update(val: &Value, target_symbol: &str) -> Option<UserO
     }
     let o = payload.get("o")?;
     let symbol = o.get("s").and_then(|v| v.as_str())?.trim().to_uppercase();
-    if symbol != target_symbol {
+    if symbol.is_empty() {
         return None;
     }
     let order_id = o.get("i").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -79,6 +87,210 @@ pub fn parse_user_order_update(val: &Value, target_symbol: &str) -> Option<UserO
         last_filled_qty,
         executed_qty,
     })
+}
+
+pub fn parse_user_order_update(val: &Value, target_symbol: &str) -> Option<UserOrderUpdate> {
+    let upd = parse_any_user_order_update(val)?;
+    if upd.symbol != target_symbol {
+        return None;
+    }
+    Some(upd)
+}
+
+/// Shared Binance Futures User Data Stream hub fanning out ORDER_TRADE_UPDATE to all subscribers
+/// (CopyTrade PendingOrderService, MartinStrategyService, and future strategy plugins).
+pub struct BinanceUserStreamHub {
+    tx: broadcast::Sender<UserOrderUpdate>,
+    connected: AtomicBool,
+    reconnect_tx: watch::Sender<u64>,
+    last_event_at: RwLock<Option<DateTime<Utc>>>,
+}
+
+impl BinanceUserStreamHub {
+    pub fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(256);
+        let (reconnect_tx, _) = watch::channel(0u64);
+        Arc::new(Self {
+            tx,
+            connected: AtomicBool::new(false),
+            reconnect_tx,
+            last_event_at: RwLock::new(None),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<UserOrderUpdate> {
+        self.tx.subscribe()
+    }
+
+    pub fn subscribe_reconnect(&self) -> watch::Receiver<u64> {
+        self.reconnect_tx.subscribe()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub async fn last_event_age_sec(&self) -> Option<i64> {
+        self.last_event_at
+            .read()
+            .await
+            .map(|dt| (Utc::now() - dt).num_seconds().max(0))
+    }
+
+    pub async fn publish(&self, upd: UserOrderUpdate) {
+        *self.last_event_at.write().await = Some(Utc::now());
+        let _ = self.tx.send(upd);
+    }
+
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        binance: Arc<dyn BinanceApi>,
+        config: Arc<crate::config_store::ConfigStore>,
+        cancel: CancellationToken,
+    ) {
+        let hub = Arc::clone(self);
+        let mut reload_rx = config.subscribe();
+        tokio::spawn(async move {
+            let mut backoff_sec = 2u64;
+            let snapshot_binance = |store: &Arc<crate::config_store::ConfigStore>| {
+                let s = store.snapshot();
+                (
+                    s.binance_api_key.clone(),
+                    s.binance_secret_key.clone(),
+                    s.binance_futures_base_url.clone(),
+                )
+            };
+            let mut last_binance_fp = snapshot_binance(&config);
+
+            loop {
+                if cancel.is_cancelled() {
+                    hub.connected.store(false, Ordering::Relaxed);
+                    break;
+                }
+                if config.boot_mode() == BootMode::SetupRequired || !binance.has_credentials() {
+                    hub.connected.store(false, Ordering::Relaxed);
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = reload_rx.changed() => {
+                            last_binance_fp = snapshot_binance(&config);
+                            continue;
+                        }
+                        _ = sleep(Duration::from_secs(30)) => continue,
+                    }
+                }
+
+                let listen_key = match binance.create_listen_key().await {
+                    Ok(k) => k,
+                    Err(err) => {
+                        hub.connected.store(false, Ordering::Relaxed);
+                        tracing::warn!(error = %err, backoff_sec, "Failed creating shared Binance user listenKey");
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = reload_rx.changed() => {
+                                last_binance_fp = snapshot_binance(&config);
+                                continue;
+                            }
+                            _ = sleep(Duration::from_secs(backoff_sec)) => {}
+                        }
+                        backoff_sec = (backoff_sec * 2).min(30);
+                        continue;
+                    }
+                };
+
+                let ws_url = format!("{}/ws/{}", binance.ws_stream_base_url(), listen_key);
+                tracing::info!("Connecting shared Binance User Data Stream hub");
+
+                match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
+                    Ok(Ok((ws_stream, _))) => {
+                        backoff_sec = 2;
+                        hub.connected.store(true, Ordering::Relaxed);
+                        let seq = hub.reconnect_tx.borrow().wrapping_add(1);
+                        let _ = hub.reconnect_tx.send(seq);
+                        tracing::info!(seq, "Shared Binance User Data Stream hub connected");
+
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut keepalive_tick = interval(Duration::from_secs(15 * 60));
+                        keepalive_tick.tick().await;
+
+                        loop {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    hub.connected.store(false, Ordering::Relaxed);
+                                    let _ = write.send(Message::Close(None)).await;
+                                    return;
+                                }
+                                res = reload_rx.changed() => {
+                                    if res.is_ok() {
+                                        let next_fp = snapshot_binance(&config);
+                                        if next_fp != last_binance_fp {
+                                            last_binance_fp = next_fp;
+                                            tracing::info!("Binance config changed; reconnecting shared User Data Stream hub");
+                                            let _ = write.send(Message::Close(None)).await;
+                                            backoff_sec = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ = keepalive_tick.tick() => {
+                                    if let Err(err) = binance.keepalive_listen_key(&listen_key).await {
+                                        tracing::warn!(error = %err, "Shared Binance listenKey keepalive failed, reconnecting");
+                                        break;
+                                    }
+                                }
+                                msg_opt = read.next() => {
+                                    match msg_opt {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                                                if let Some(upd) = parse_any_user_order_update(&val) {
+                                                    tracing::info!(
+                                                        symbol = %upd.symbol,
+                                                        order_id = upd.order_id,
+                                                        side = %upd.side,
+                                                        status = %upd.status,
+                                                        "Shared Binance user order update received"
+                                                    );
+                                                    hub.publish(upd).await;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if write.send(Message::Pong(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | None => {
+                                            tracing::warn!("Shared Binance User Data Stream closed, reconnecting");
+                                            break;
+                                        }
+                                        Some(Err(err)) => {
+                                            tracing::warn!(error = %err, "Shared Binance User Data Stream error, reconnecting");
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        hub.connected.store(false, Ordering::Relaxed);
+                    }
+                    Ok(Err(err)) => {
+                        hub.connected.store(false, Ordering::Relaxed);
+                        tracing::warn!(error = %err, backoff_sec, "Shared Binance User Data Stream connect failed");
+                    }
+                    Err(_) => {
+                        hub.connected.store(false, Ordering::Relaxed);
+                        tracing::warn!(backoff_sec, "Shared Binance User Data Stream connect timeout");
+                    }
+                }
+
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = sleep(Duration::from_secs(backoff_sec)) => {}
+                }
+                backoff_sec = (backoff_sec * 2).min(30);
+            }
+        });
+    }
 }
 
 pub fn spawn_binance_user_stream_with_reload(

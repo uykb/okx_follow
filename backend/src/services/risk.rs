@@ -1,9 +1,14 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, FixedOffset, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
-use crate::db::{get_decimal, get_opt_datetime, get_opt_decimal, parse_utc_datetime};
+use crate::{
+    db::{get_decimal, get_opt_datetime, get_opt_decimal, parse_utc_datetime},
+    plugins::{GuardVerdict, PluginRegistry, RiskCheckContext},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RiskConfig {
@@ -40,11 +45,25 @@ pub enum RiskVerdict {
 
 pub struct RiskEngine {
     pool: SqlitePool,
+    plugins: Arc<PluginRegistry>,
 }
 
 impl RiskEngine {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        let plugins = PluginRegistry::new(pool.clone());
+        Self { pool, plugins }
+    }
+
+    pub fn with_plugins(pool: SqlitePool, plugins: Arc<PluginRegistry>) -> Self {
+        Self { pool, plugins }
+    }
+
+    pub fn enabled_guard_ids(&self) -> Vec<String> {
+        self.plugins.enabled_guard_ids()
+    }
+
+    pub async fn is_strategy_reserved_symbol(&self, symbol: &str) -> bool {
+        self.plugins.is_strategy_reserved_symbol(symbol).await
     }
 
     pub async fn ensure_initialized(&self) {
@@ -229,5 +248,35 @@ impl RiskEngine {
         }
 
         RiskVerdict::Approve
+    }
+
+    pub async fn evaluate_pre_trade_ctx(&self, ctx: &RiskCheckContext) -> RiskVerdict {
+        // Reduce/close orders MUST NEVER be blocked by pause switches, circuit breaker, or risk guards
+        if ctx.reduce_only {
+            return RiskVerdict::Approve;
+        }
+
+        let base = self.evaluate_pre_trade(false).await;
+        if base != RiskVerdict::Approve {
+            return base;
+        }
+
+        match self.plugins.evaluate_risk_guards(ctx).await {
+            GuardVerdict::Approve => RiskVerdict::Approve,
+            GuardVerdict::Reject {
+                code,
+                reason,
+                trip_circuit,
+            } => {
+                if trip_circuit {
+                    let _ = self.trip_circuit(&reason).await;
+                }
+                RiskVerdict::Reject {
+                    code,
+                    reason,
+                    tripped_circuit: trip_circuit,
+                }
+            }
+        }
     }
 }

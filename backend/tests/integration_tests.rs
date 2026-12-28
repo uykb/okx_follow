@@ -6195,3 +6195,533 @@ async fn test_legacy_v03_runtime_configs_deserialize_compat() {
     assert_eq!(store.snapshot().session_ttl_days, 7);
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_phase1_pending_order_user_stream_realtime_fill_and_cancel() {
+    use okx_sentinel_backend::collectors::binance_ws::BinanceUserStreamHub;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let user_stream = BinanceUserStreamHub::new();
+    let pending_svc = Arc::new(
+        PendingOrderService::new(
+            pool.clone(),
+            settings,
+            binance.clone(),
+            notifier.clone(),
+            symbol_locks,
+            outbox,
+        )
+        .with_user_stream(user_stream.clone()),
+    );
+
+    let now = Utc::now().to_rfc3339();
+    let expire = (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, pending_qty, pending_order_id, pending_status,
+            created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_WS_1', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'long', '1.0', '2000.0', 20, '2000.0',
+            'open', '1.0', '55001', 'PENDING',
+            ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_pending_orders (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, pos_side, trigger_price, limit_price,
+            total_target_qty, filled_market_qty, pending_qty, filled_limit_qty,
+            binance_order_id, client_order_id, time_in_force, status, expire_at,
+            created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_WS_1', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'BUY', 'long', '1990.0', '1980.0',
+            '2.0', '1.0', '1.0', '0',
+            '55001', 'okx_ws_limit_1', 'GTC', 'PENDING', ?1,
+            ?2, ?2, 0
+        )
+        "#,
+    )
+    .bind(&expire)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Martin order must be ignored completely
+    let martin_upd = UserOrderUpdate {
+        symbol: "HYPEUSDT".into(),
+        order_id: 55001,
+        client_order_id: "martin_base_1".into(),
+        side: "BUY".into(),
+        order_type: "LIMIT".into(),
+        status: "FILLED".into(),
+        avg_price: Decimal::from(20),
+        last_filled_qty: Decimal::from(5),
+        executed_qty: Decimal::from(5),
+    };
+    assert!(!pending_svc.handle_user_order_update(&martin_upd).await);
+
+    // 2. Partial fill via User Stream updates position qty/avg & pending status
+    let partial_upd = UserOrderUpdate {
+        symbol: "ETHUSDT".into(),
+        order_id: 55001,
+        client_order_id: "okx_ws_limit_1".into(),
+        side: "BUY".into(),
+        order_type: "LIMIT".into(),
+        status: "PARTIALLY_FILLED".into(),
+        avg_price: Decimal::from(1980),
+        last_filled_qty: Decimal::from_str("0.4").unwrap(),
+        executed_qty: Decimal::from_str("0.4").unwrap(),
+    };
+    assert!(pending_svc.handle_user_order_update(&partial_upd).await);
+
+    let (pos_qty, pos_px): (String, String) = sqlx::query_as(
+        "SELECT CAST(binance_qty AS TEXT), CAST(open_price AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'SUB_WS_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(Decimal::from_str(&pos_qty).unwrap(), Decimal::from_str("1.4").unwrap());
+    let expected_px = (Decimal::from(2000) + Decimal::from_str("0.4").unwrap() * Decimal::from(1980))
+        / Decimal::from_str("1.4").unwrap();
+    assert!((Decimal::from_str(&pos_px).unwrap() - expected_px).abs() < Decimal::from_str("0.01").unwrap());
+
+    // 3. Duplicate partial update is idempotent
+    assert!(pending_svc.handle_user_order_update(&partial_upd).await);
+    let (pos_qty_dup,): (String,) = sqlx::query_as(
+        "SELECT CAST(binance_qty AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'SUB_WS_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(Decimal::from_str(&pos_qty_dup).unwrap(), Decimal::from_str("1.4").unwrap());
+
+    // 4. Final FILLED closes out pending order and records total 2 LIMIT_FILL logs
+    let full_upd = UserOrderUpdate {
+        status: "FILLED".into(),
+        last_filled_qty: Decimal::from_str("0.6").unwrap(),
+        executed_qty: Decimal::from_str("1.0").unwrap(),
+        ..partial_upd.clone()
+    };
+    assert!(pending_svc.handle_user_order_update(&full_upd).await);
+
+    let (pend_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM copy_trade_pending_orders WHERE binance_order_id = '55001'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pend_status, "FILLED");
+    let (fill_logs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM copy_trade_orders WHERE action = 'LIMIT_FILL' AND sub_pos_id = 'SUB_WS_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fill_logs, 2);
+
+    // 5. No expired orders => expire_due_orders returns 0 without hitting Binance REST
+    assert_eq!(pending_svc.expire_due_orders().await, 0);
+
+    // 6. CANCELED update marks another pending order CANCELLED cleanly
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_pending_orders (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, pos_side, trigger_price, limit_price,
+            total_target_qty, filled_market_qty, pending_qty, filled_limit_qty,
+            binance_order_id, client_order_id, time_in_force, status, expire_at,
+            created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_WS_2', 'BTC-USDT-SWAP', 'BTCUSDT',
+            'BUY', 'long', '60000', '59500',
+            '0.02', '0.01', '0.01', '0',
+            '55002', 'okx_ws_limit_2', 'GTC', 'PENDING', ?1,
+            ?2, ?2, 0
+        )
+        "#,
+    )
+    .bind(&expire)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let cancel_upd = UserOrderUpdate {
+        symbol: "BTCUSDT".into(),
+        order_id: 55002,
+        client_order_id: "okx_ws_limit_2".into(),
+        side: "BUY".into(),
+        order_type: "LIMIT".into(),
+        status: "CANCELED".into(),
+        avg_price: Decimal::ZERO,
+        last_filled_qty: Decimal::ZERO,
+        executed_qty: Decimal::ZERO,
+    };
+    assert!(pending_svc.handle_user_order_update(&cancel_upd).await);
+    let (cancel_status,): (String,) = sqlx::query_as(
+        "SELECT status FROM copy_trade_pending_orders WHERE binance_order_id = '55002'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cancel_status, "CANCELLED");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase1_3d_risk_guards_and_plugins_api() {
+    use okx_sentinel_backend::plugins::{
+        ActiveStrategyPosition, PluginRegistry, RiskCheckContext, StrategyPositionProvider,
+    };
+
+    struct DummyMartinProvider;
+    impl StrategyPositionProvider for DummyMartinProvider {
+        fn strategy_id(&self) -> &'static str {
+            "martin"
+        }
+        fn active_positions(
+            &self,
+        ) -> futures::future::BoxFuture<'_, Vec<ActiveStrategyPosition>> {
+            Box::pin(async {
+                vec![ActiveStrategyPosition {
+                    strategy_id: "martin".into(),
+                    symbol: "HYPEUSDT".into(),
+                    side: "long".into(),
+                    has_active_position: true,
+                    reserved: true,
+                }]
+            })
+        }
+    }
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // 1. GET /api/v1/plugins lists built-in plugins
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/plugins")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ids: Vec<&str> = list_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"risk.martin_conflict"));
+    assert!(ids.contains(&"risk.exposure_guard"));
+    assert!(ids.contains(&"risk.daily_loss_guard"));
+    assert!(ids.contains(&"scheduler.adaptive_polling"));
+
+    // 2. PUT /api/v1/plugins/:id validates and persists to runtime_configs
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/risk.exposure_guard")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"enabled":true,"config":{"max_symbol_exposure_usd":100,"max_total_exposure_usd":200}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    // 3. Invalid config returns 400
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/risk.martin_conflict")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"config":{"mode":"invalid_mode"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Reload plugins from DB in a fresh RiskEngine and verify all 3 risk guards
+    let reg = PluginRegistry::new(pool.clone());
+    reg.register_strategy_provider(Arc::new(DummyMartinProvider));
+    reg.load_from_db().await;
+    let risk = RiskEngine::with_plugins(pool.clone(), reg.clone());
+
+    // 4a. Martin opposite conflict (short vs active martin long)
+    let opp_ctx = RiskCheckContext {
+        trader_id: 1,
+        binance_symbol: "HYPEUSDT".into(),
+        pos_side: "short".into(),
+        order_side: "SELL".into(),
+        order_notional_usd: Decimal::from(50),
+        reduce_only: false,
+        event_type: "OPEN".into(),
+    };
+    match risk.evaluate_pre_trade_ctx(&opp_ctx).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "MARTIN_OPPOSITE_CONFLICT"),
+        other => panic!("expected MARTIN_OPPOSITE_CONFLICT, got {other:?}"),
+    }
+
+    // 4b. strict_reserve blocks same-side HYPEUSDT long too
+    let long_hype_ctx = RiskCheckContext {
+        pos_side: "long".into(),
+        order_side: "BUY".into(),
+        ..opp_ctx.clone()
+    };
+    match risk.evaluate_pre_trade_ctx(&long_hype_ctx).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "MARTIN_SYMBOL_RESERVED"),
+        other => panic!("expected MARTIN_SYMBOL_RESERVED, got {other:?}"),
+    }
+
+    // 4c. Switching to opposite_only allows same-side HYPEUSDT long while still blocking short
+    reg.update_plugin(
+        "risk.martin_conflict",
+        Some(true),
+        Some(json!({ "mode": "opposite_only" })),
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(risk.evaluate_pre_trade_ctx(&long_hype_ctx).await, RiskVerdict::Approve);
+    match risk.evaluate_pre_trade_ctx(&opp_ctx).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "MARTIN_OPPOSITE_CONFLICT"),
+        other => panic!("expected MARTIN_OPPOSITE_CONFLICT in opposite_only mode, got {other:?}"),
+    }
+
+    // 4d. REDUCE/CLOSE is ALWAYS exempt
+    let close_ctx = RiskCheckContext {
+        reduce_only: true,
+        event_type: "CLOSE".into(),
+        ..opp_ctx.clone()
+    };
+    assert_eq!(risk.evaluate_pre_trade_ctx(&close_ctx).await, RiskVerdict::Approve);
+
+    // 4e. Exposure guard rejects exceeding max_symbol_exposure_usd (100U)
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_EXP_1', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'long', '0.04', '2000', 20, '80',
+            'open', ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let exp_ctx = RiskCheckContext {
+        trader_id: 1,
+        binance_symbol: "ETHUSDT".into(),
+        pos_side: "long".into(),
+        order_side: "BUY".into(),
+        order_notional_usd: Decimal::from(30),
+        reduce_only: false,
+        event_type: "ADD".into(),
+    };
+    match risk.evaluate_pre_trade_ctx(&exp_ctx).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "SYMBOL_EXPOSURE_LIMIT"),
+        other => panic!("expected SYMBOL_EXPOSURE_LIMIT, got {other:?}"),
+    }
+
+    // 4f. Daily loss guard trips circuit when today realized loss >= threshold
+    reg.update_plugin(
+        "risk.daily_loss_guard",
+        Some(true),
+        Some(json!({ "max_daily_loss_usd": 20.0, "auto_trip_circuit": true })),
+        "test",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, realized_pnl, closed_at, created_at, updated_at, is_deleted
+        ) VALUES (
+            'default', 1, 'SUB_LOSS_1', 'BTC-USDT-SWAP', 'BTCUSDT',
+            'long', '0.001', '60000', 20, '60',
+            'closed', '-25.5', ?1, ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let loss_ctx = RiskCheckContext {
+        binance_symbol: "BTCUSDT".into(),
+        order_notional_usd: Decimal::from(10),
+        ..exp_ctx
+    };
+    match risk.evaluate_pre_trade_ctx(&loss_ctx).await {
+        RiskVerdict::Reject {
+            code,
+            tripped_circuit,
+            ..
+        } => {
+            assert_eq!(code, "DAILY_LOSS_LIMIT");
+            assert!(tripped_circuit);
+        }
+        other => panic!("expected DAILY_LOSS_LIMIT, got {other:?}"),
+    }
+    assert!(risk.get_config().await.circuit_broken);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase1_adaptive_scheduler_burst_normal_eco() {
+    use okx_sentinel_backend::scheduler::{compute_next_poll_state, AdaptivePollingParams};
+
+    let params = AdaptivePollingParams {
+        burst_interval_sec: 1,
+        burst_hold_sec: 60,
+        eco_idle_after_sec: 300,
+        eco_multiplier: 3,
+        eco_max_interval_sec: 30,
+        volatility_trigger_bps: 150, // 1.5%
+    };
+
+    // 1. Plugin disabled -> fixed base interval
+    let fixed = compute_next_poll_state(false, &params, 3, 1000, None, 0, true, 1, 5.0);
+    assert_eq!(fixed.tier, "fixed");
+    assert_eq!(fixed.effective_interval_sec, 3);
+
+    // 2. Event triggers burst (1s) for 60s
+    let b1 = compute_next_poll_state(true, &params, 3, 1000, None, 900, true, 1, 0.2);
+    assert_eq!(b1.tier, "burst");
+    assert_eq!(b1.effective_interval_sec, 1);
+    assert_eq!(b1.burst_until_ts, Some(1060));
+
+    // 3. Stays burst during hold window even with no new events
+    let b2 = compute_next_poll_state(
+        true,
+        &params,
+        3,
+        1040,
+        b1.burst_until_ts,
+        b1.last_event_ts,
+        false,
+        1,
+        0.1,
+    );
+    assert_eq!(b2.tier, "burst");
+    assert_eq!(b2.effective_interval_sec, 1);
+
+    // 4. Volatility >= 1.5% renews burst window
+    let b3 = compute_next_poll_state(
+        true,
+        &params,
+        3,
+        1070,
+        b2.burst_until_ts,
+        b2.last_event_ts,
+        false,
+        1,
+        2.0,
+    );
+    assert_eq!(b3.tier, "burst");
+    assert_eq!(b3.burst_until_ts, Some(1130));
+
+    // 5. After hold window expires with open position -> normal (3s)
+    let n1 = compute_next_poll_state(
+        true,
+        &params,
+        3,
+        1200,
+        b3.burst_until_ts,
+        b3.last_event_ts,
+        false,
+        1,
+        0.3,
+    );
+    assert_eq!(n1.tier, "normal");
+    assert_eq!(n1.effective_interval_sec, 3);
+
+    // 6. Flat position idle >= 300s -> eco (3 * 3 = 9s)
+    let e1 = compute_next_poll_state(
+        true,
+        &params,
+        3,
+        1305,
+        None,
+        b3.last_event_ts,
+        false,
+        0,
+        0.1,
+    );
+    assert_eq!(e1.tier, "eco");
+    assert_eq!(e1.effective_interval_sec, 9);
+
+    // 7. New event immediately wakes eco back to burst (1s)
+    let b4 = compute_next_poll_state(
+        true,
+        &params,
+        3,
+        1310,
+        None,
+        e1.last_event_ts,
+        true,
+        1,
+        0.0,
+    );
+    assert_eq!(b4.tier, "burst");
+    assert_eq!(b4.effective_interval_sec, 1);
+}

@@ -120,7 +120,7 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
         let Some(sym) = p.get("symbol").and_then(|v| v.as_str()) else {
             continue;
         };
-        if sym.eq_ignore_ascii_case(crate::services::martin::MARTIN_SYMBOL) {
+        if state.plugins.is_strategy_reserved_symbol(sym).await {
             continue;
         }
         let qty = amt.abs();
@@ -488,6 +488,7 @@ async fn get_copytrade_status(
         "available_balance": live_snap.available_balance.map(|v| v.to_string()),
         "margin_balance": live_snap.margin_balance.map(|v| v.to_string()),
         "okx_ws": ws_status,
+        "user_stream_connected": state.user_stream.is_connected(),
     }))))
 }
 
@@ -723,6 +724,7 @@ async fn get_risk_status(
         "consecutive_failures": cfg.consecutive_failures,
         "total_exposure_usd": total_exposure_usd.to_string(),
         "today_realized_loss_usd": today_realized_loss_usd.to_string(),
+        "active_guards": state.risk.enabled_guard_ids(),
     }))))
 }
 

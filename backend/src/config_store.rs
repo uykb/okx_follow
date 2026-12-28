@@ -30,6 +30,7 @@ pub const KEY_COPYTRADE_STRATEGY: &str = "copytrade.strategy";
 pub const KEY_SECURITY_HTTP: &str = "security.http";
 pub const KEY_POLLING: &str = "polling";
 pub const KEY_APP_RELEASE: &str = "app_release";
+pub const KEY_PLUGINS_REGISTRY: &str = "plugins.registry";
 
 pub fn hash_password(plain: &str) -> Result<String, String> {
     let trimmed = plain.trim();

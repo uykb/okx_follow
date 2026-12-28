@@ -2,6 +2,7 @@ pub mod auth;
 pub mod copytrade;
 pub mod martin;
 pub mod notifications;
+pub mod plugins;
 pub mod positions;
 pub mod system;
 pub mod traders;
@@ -209,6 +210,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(copytrade::router())
         .merge(martin::router())
         .merge(system::router())
+        .merge(plugins::router())
         .merge(auth::audit_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

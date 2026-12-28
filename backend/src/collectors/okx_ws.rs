@@ -41,9 +41,16 @@ pub struct OkxWsStatus {
     pub last_rx_age_sec: Option<i64>,
 }
 
+struct PriceWindow {
+    window_start: DateTime<Utc>,
+    min_px: Decimal,
+    max_px: Decimal,
+}
+
 pub struct OkxWsClient {
     config: Arc<ConfigStore>,
     tickers: RwLock<HashMap<String, OkxTicker>>,
+    price_windows: RwLock<HashMap<String, PriceWindow>>,
     subscriptions: RwLock<HashSet<String>>,
     sub_notify: Notify,
     connected: RwLock<bool>,
@@ -62,6 +69,7 @@ impl OkxWsClient {
         Arc::new(Self {
             config,
             tickers: RwLock::new(HashMap::new()),
+            price_windows: RwLock::new(HashMap::new()),
             subscriptions: RwLock::new(HashSet::new()),
             sub_notify: Notify::new(),
             connected: RwLock::new(false),
@@ -73,21 +81,69 @@ impl OkxWsClient {
         inst_id.trim().to_uppercase()
     }
 
+    async fn record_price_sample(&self, norm_inst: &str, px: Decimal, now: DateTime<Utc>) {
+        if norm_inst.is_empty() || px <= Decimal::ZERO {
+            return;
+        }
+        let mut windows = self.price_windows.write().await;
+        match windows.get_mut(norm_inst) {
+            Some(w) if (now - w.window_start).num_seconds() <= 60 => {
+                if px < w.min_px {
+                    w.min_px = px;
+                }
+                if px > w.max_px {
+                    w.max_px = px;
+                }
+            }
+            _ => {
+                windows.insert(
+                    norm_inst.to_string(),
+                    PriceWindow {
+                        window_start: now,
+                        min_px: px,
+                        max_px: px,
+                    },
+                );
+            }
+        }
+        if windows.len() > 96 {
+            let cutoff = now - chrono::Duration::seconds(120);
+            windows.retain(|_, w| w.window_start > cutoff);
+        }
+    }
+
+    /// Return intraday 60s move range `(max - min) / min * 100` for adaptive polling.
+    pub async fn get_recent_move_pct(&self, inst_id: &str) -> f64 {
+        let norm = Self::normalize_inst_id(inst_id);
+        let now = Utc::now();
+        let guard = self.price_windows.read().await;
+        let Some(w) = guard.get(&norm) else {
+            return 0.0;
+        };
+        if (now - w.window_start).num_seconds() > 60 || w.min_px <= Decimal::ZERO {
+            return 0.0;
+        }
+        let pct = ((w.max_px - w.min_px) / w.min_px) * Decimal::from(100);
+        pct.to_string().parse::<f64>().unwrap_or(0.0)
+    }
+
     /// Directly seed a ticker into cache (useful for tests or REST fallback hydration).
     pub async fn seed_ticker(&self, inst_id: &str, last: Decimal, mark_px: Option<Decimal>) {
         let norm = Self::normalize_inst_id(inst_id);
         if norm.is_empty() || last <= Decimal::ZERO {
             return;
         }
+        let now = Utc::now();
         self.tickers.write().await.insert(
             norm.clone(),
             OkxTicker {
-                inst_id: norm,
+                inst_id: norm.clone(),
                 last,
                 mark_px,
-                updated_at: Utc::now(),
+                updated_at: now,
             },
         );
+        self.record_price_sample(&norm, last, now).await;
     }
 
     pub async fn get_ticker(&self, inst_id: &str) -> Option<OkxTicker> {
@@ -495,8 +551,14 @@ impl OkxWsClient {
         }
         if !updates.is_empty() {
             let mut map = self.tickers.write().await;
+            let mut samples: Vec<(String, Decimal)> = Vec::with_capacity(updates.len());
             for (k, v) in updates {
+                samples.push((k.clone(), v.last));
                 map.insert(k, v);
+            }
+            drop(map);
+            for (k, px) in samples {
+                self.record_price_sample(&k, px, now).await;
             }
         }
     }

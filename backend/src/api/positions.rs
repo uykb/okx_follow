@@ -79,6 +79,7 @@ async fn manual_sync_trader(
     }
 
     let events = state.sync_service.sync_trader_positions(trader_id).await;
+    state.scheduler.trigger_burst_wake(trader_id).await;
     Ok(Json(ResponseEnvelope::ok(SyncResultDTO {
         synced: true,
         changes_detected: events.len(),

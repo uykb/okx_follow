@@ -28,6 +28,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, buildApiUrl } from "@/lib/api";
+import { PluginsSection } from "@/plugins/PluginsSection";
 import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import {
@@ -1914,6 +1915,11 @@ export function SettingsPage() {
           </div>
         </div>
       </SettingsSection>
+
+      <PluginsSection
+        open={Boolean(openSections.plugins)}
+        onToggle={() => toggleSection("plugins")}
+      />
 
       {/* 6. Logout */}
       <button
