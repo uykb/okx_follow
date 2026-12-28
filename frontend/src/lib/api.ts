@@ -175,7 +175,11 @@ export async function openAuthorizedSseStream(
   }
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+async function request<T>(
+  path: string,
+  options?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options || {};
   const token = getStoredAuthToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -190,9 +194,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const timeoutId = window.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, DEFAULT_TIMEOUT_MS);
+  }, timeoutMs);
 
-  const callerSignal = options?.signal;
+  const callerSignal = fetchOptions.signal;
   const onCallerAbort = () => controller.abort();
   if (callerSignal) {
     if (callerSignal.aborted) {
@@ -205,12 +209,12 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   let response: Response;
   try {
     response = await fetch(buildApiUrl(path), {
-      ...options,
+      ...fetchOptions,
       signal: controller.signal,
       credentials: isNativeApp() ? "omit" : "include",
       headers: {
         ...headers,
-        ...options?.headers,
+        ...fetchOptions.headers,
       },
     });
   } catch (err: any) {
@@ -451,6 +455,7 @@ export const api = {
     request<Trader>("/api/v1/traders", {
       method: "POST",
       body: JSON.stringify(payload),
+      timeoutMs: 30_000,
     }),
 
   updateTrader: (id: number, payload: TraderUpdatePayload) =>

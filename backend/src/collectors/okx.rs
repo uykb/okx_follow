@@ -595,7 +595,13 @@ impl OKXExchangeAdapter {
         let mut raw = raw_input.trim().to_string();
 
         if raw.contains("oyidl.co") || raw.contains("okx.com/ul/") {
-            if let Ok(resp) = self.client.get(&raw).send().await {
+            if let Ok(resp) = self
+                .client
+                .get(&raw)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
                 raw = resp.url().to_string();
             }
         }
@@ -619,7 +625,13 @@ impl OKXExchangeAdapter {
     }
 
     async fn scrape_app_state(&self, url: &str) -> Option<Value> {
-        let resp = self.client.get(url).send().await.ok()?;
+        let resp = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -861,19 +873,30 @@ impl OKXExchangeAdapter {
         let cleaned_code = self.resolve_trader_code(raw_input).await;
         let tail = &cleaned_code[cleaned_code.len().saturating_sub(4)..];
 
-        // 1. Lead traders directory
-        let dir = self.get_lead_traders_directory().await;
-        if let Some(info) = dir.get(&cleaned_code) {
+        // 0. Fast-path Orbit traders (avoid 15-page lead directory scan & duplicate scrapes)
+        if Self::is_orbit_trader(&cleaned_code) {
+            return self.verify_orbit_trader(&cleaned_code).await;
+        }
+
+        // 1. Check already-warm lead traders cache (0ms hit)
+        if let Some(info) = self
+            .lead_traders_cache
+            .read()
+            .await
+            .1
+            .get(&cleaned_code)
+            .cloned()
+        {
             let nick = if info.nick_name.is_empty() {
                 format!("带单交易员_{tail}")
             } else {
-                info.nick_name.clone()
+                info.nick_name
             };
             return TraderProfileDTO {
                 unique_code: cleaned_code,
                 nick_name: nick,
                 is_valid: true,
-                avatar_url: info.avatar_url.clone(),
+                avatar_url: info.avatar_url,
             };
         }
 
@@ -897,28 +920,7 @@ impl OKXExchangeAdapter {
             }
         }
 
-        // 3. Direct Orbit authorId
-        if Self::is_orbit_trader(&cleaned_code) {
-            let profile = self.verify_orbit_trader(&cleaned_code).await;
-            if profile.is_valid && !profile.nick_name.starts_with("实盘_") {
-                return profile;
-            }
-        }
-
-        // 3.5 Copy-trading account -> Orbit resolution
-        if let Some(aid) = self.resolve_orbit_author_id(&cleaned_code).await {
-            let profile = self.verify_orbit_trader(&aid).await;
-            if profile.is_valid {
-                return TraderProfileDTO {
-                    unique_code: cleaned_code,
-                    nick_name: profile.nick_name,
-                    is_valid: true,
-                    avatar_url: profile.avatar_url,
-                };
-            }
-        }
-
-        // 4. Generic/Spot config endpoint
+        // 3. Generic/Spot config endpoint
         if let Ok(payload) = self
             .request_json(OKX_PUBLIC_CONFIG, &[("uniqueCode", &cleaned_code)], false)
             .await
@@ -938,8 +940,33 @@ impl OKXExchangeAdapter {
             }
         }
 
-        if Self::is_orbit_trader(&cleaned_code) {
-            return self.verify_orbit_trader(&cleaned_code).await;
+        // 4. Copy-trading account -> Orbit resolution
+        if let Some(aid) = self.resolve_orbit_author_id(&cleaned_code).await {
+            let profile = self.verify_orbit_trader(&aid).await;
+            if profile.is_valid {
+                return TraderProfileDTO {
+                    unique_code: cleaned_code,
+                    nick_name: profile.nick_name,
+                    is_valid: true,
+                    avatar_url: profile.avatar_url,
+                };
+            }
+        }
+
+        // 5. Fallback: refresh full lead traders directory only if still unresolved
+        let dir = self.get_lead_traders_directory().await;
+        if let Some(info) = dir.get(&cleaned_code) {
+            let nick = if info.nick_name.is_empty() {
+                format!("带单交易员_{tail}")
+            } else {
+                info.nick_name.clone()
+            };
+            return TraderProfileDTO {
+                unique_code: cleaned_code,
+                nick_name: nick,
+                is_valid: true,
+                avatar_url: info.avatar_url.clone(),
+            };
         }
 
         TraderProfileDTO {

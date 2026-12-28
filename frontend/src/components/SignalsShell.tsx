@@ -30,9 +30,9 @@ export function SignalsShell({ children }: { children?: React.ReactNode }) {
   );
 
   const tabs: SignalsTab[] = [
-    { href: "/positions", label: "实时持仓", icon: LineChart, count: positionsCount },
+    { href: "/positions", label: "持仓", icon: LineChart, count: positionsCount },
     { href: "/traders", label: "交易员", icon: Users, count: tradersCount },
-    { href: "/logs", label: "推送流水", icon: Bell },
+    { href: "/logs", label: "推送", icon: Bell },
     { href: "/analytics", label: "归因", icon: BarChart3 },
   ];
 
@@ -64,7 +64,7 @@ export function SignalsShell({ children }: { children?: React.ReactNode }) {
                 to={tab.href}
                 role="tab"
                 aria-selected={isActive}
-                className={`relative z-10 flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl text-xs sm:text-sm transition-colors ${
+                className={`relative z-10 flex-1 sm:flex-none inline-flex items-center justify-center gap-1 sm:gap-1.5 px-1.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap min-w-0 transition-colors ${
                   isActive
                     ? "text-white dark:text-black font-semibold"
                     : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-surface-hover/50 font-medium"
@@ -74,7 +74,7 @@ export function SignalsShell({ children }: { children?: React.ReactNode }) {
                 <span>{tab.label}</span>
                 {typeof tab.count === "number" && tab.count > 0 && (
                   <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold leading-none ${
+                    className={`px-1 sm:px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold leading-none shrink-0 ${
                       isActive
                         ? "bg-white/20 text-white dark:bg-black/15 dark:text-black"
                         : "bg-surface-hover text-gray-600 dark:text-gray-300"

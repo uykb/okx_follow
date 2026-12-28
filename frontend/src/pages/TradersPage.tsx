@@ -50,6 +50,9 @@ export function TradersPage() {
       });
     },
     onError: (err: any) => {
+      if (err?.isNetworkError) {
+        queryClient.invalidateQueries({ queryKey: ["traders"] });
+      }
       setFormError(err.message || "添加失败，请检查交易员唯一码或链接是否有效");
     },
   });
