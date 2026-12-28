@@ -15,7 +15,7 @@ const PERSISTABLE_ROOT_KEYS = new Set([
   "copytradePendingOrders",
   "copytradeOrders",
   "martinState",
-  "riskStatus",
+  "traderCopyRules",
   "appAlerts",
   "appSnapshot",
   "recentEvents",

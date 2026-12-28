@@ -4,12 +4,20 @@ import { openAuthorizedSseStream } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
 
 const TOPIC_QUERY_KEYS: Record<string, string[][]> = {
-  copytrade: [["copyTrade"], ["copyPositions"], ["copyOrders"], ["riskStatus"], ["appSnapshot"]],
-  risk: [["riskStatus"], ["appSnapshot"]],
+  copytrade: [
+    ["copytradeStatus"],
+    ["copytradePositions"],
+    ["copytradeOrders"],
+    ["copytradePendingOrders"],
+    ["copytradeRisk"],
+    ["traderCopyRules"],
+    ["appSnapshot"],
+  ],
+  risk: [["copytradeRisk"], ["copytradeStatus"], ["appSnapshot"]],
   martin: [["martinState"], ["martinSlots"], ["appSnapshot"]],
   traders: [["traders"], ["positions"], ["analyticsTraders"], ["appSnapshot"]],
   price_alerts: [["priceAlerts"]],
-  plugins: [["plugins"], ["executionVenues"], ["riskStatus"]],
+  plugins: [["plugins"], ["executionVenues"], ["copytradeRisk"], ["traders"]],
 };
 
 export function useStateDeltaSync(enabled: boolean) {
@@ -50,7 +58,7 @@ export function useStateDeltaSync(enabled: boolean) {
             onEvent: (event, data) => {
               if (event === "alert") {
                 scheduleInvalidate("alert");
-                void qc.invalidateQueries({ queryKey: ["alerts"], refetchType: "active" });
+                void qc.invalidateQueries({ queryKey: ["appAlerts"], refetchType: "active" });
                 return;
               }
               if (event === "state_delta") {

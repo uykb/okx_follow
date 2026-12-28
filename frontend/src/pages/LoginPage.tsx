@@ -254,9 +254,6 @@ export function LoginPage() {
                   {checkingServer ? "检测中" : "检测"}
                 </button>
               </div>
-              <p className="text-[11px] text-gray-400 dark:text-gray-500">
-                填入 Koyeb 或 VPS 地址后自动保存，切换服务器无需重装 APK。
-              </p>
             </div>
           )}
 

@@ -451,6 +451,7 @@ function NativeLifecycleBridge() {
           "/positions",
           "/traders",
           "/logs",
+          "/analytics",
           "/copytrade",
           "/martin",
           "/settings",

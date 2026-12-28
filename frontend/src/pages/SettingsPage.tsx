@@ -31,6 +31,7 @@ import { api, buildApiUrl } from "@/lib/api";
 import { DiagnosticsSection } from "@/components/settings/DiagnosticsSection";
 import { SessionsSection } from "@/components/settings/SessionsSection";
 import { PluginsSection } from "@/plugins/PluginsSection";
+import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import {
@@ -70,7 +71,6 @@ import { AlertPreferences, ExchangeTestResponse } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
-import { GlassSelect } from "@/components/motion/GlassSelect";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 
 const ALERT_CATEGORIES: Array<{ key: string; label: string }> = [
@@ -205,11 +205,6 @@ export function SettingsPage() {
   const [okxPassphraseInput, setOkxPassphraseInput] = useState("");
   const [binanceApiKeyInput, setBinanceApiKeyInput] = useState("");
   const [binanceSecretInput, setBinanceSecretInput] = useState("");
-  const [copyEnabledInput, setCopyEnabledInput] = useState(false);
-  const [targetCodesInput, setTargetCodesInput] = useState("");
-  const [multiplierInput, setMultiplierInput] = useState("10");
-  const [marginTypeInput, setMarginTypeInput] = useState("CROSSED");
-  const [leverageCapsInput, setLeverageCapsInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
   const [newAdminPwdInput, setNewAdminPwdInput] = useState("");
   const [showOkxCreds, setShowOkxCreds] = useState(false);
@@ -327,15 +322,13 @@ export function SettingsPage() {
     retry: false,
   });
 
-  useEffect(() => {
-    if (!systemConfig?.copytrade_strategy) return;
-    const st = systemConfig.copytrade_strategy;
-    setCopyEnabledInput(Boolean(st.enabled));
-    setTargetCodesInput((st.target_trader_codes || []).join(","));
-    setMultiplierInput(String(st.notional_multiplier ?? 10));
-    setMarginTypeInput(st.margin_type || "CROSSED");
-    setLeverageCapsInput(st.symbol_leverage_caps_text || "");
-  }, [systemConfig]);
+  const { data: pluginsList = [] } = useQuery({
+    queryKey: ["plugins"],
+    queryFn: api.getPlugins,
+    enabled: Boolean(openSections.runtimeConfig),
+    retry: false,
+  });
+  const binanceVenuePlugin = pluginsList.find((p) => p.id === "venue.binance_futures");
 
   const updateSystemConfigMutation = useMutation({
     mutationFn: api.updateSystemConfig,
@@ -729,9 +722,6 @@ export function SettingsPage() {
           <h1 className="text-lg sm:text-xl font-extrabold text-gray-900 dark:text-white">
             设置中心
           </h1>
-          <p className="text-xs text-gray-500 dark:text-gray-400">
-            服务连接、提醒诊断、安全隐私与设备管理
-          </p>
         </div>
         <button
           type="button"
@@ -866,7 +856,7 @@ export function SettingsPage() {
       {/* 1.5 Exchange APIs, Strategy & Admin Password (SQLite Hot-Reload) */}
       <SettingsSection
         icon={<KeyRound className="w-4 h-4" />}
-        title="交易所与策略配置"
+        title="交易所凭证"
         open={Boolean(openSections.runtimeConfig)}
         onToggle={() => toggleSection("runtimeConfig")}
         badge={
@@ -998,73 +988,13 @@ export function SettingsPage() {
                 placeholder="Binance Secret Key（留空保持原值）"
                 className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
               />
+              {binanceVenuePlugin && (
+                <div className="pt-2 border-t border-surface-border">
+                  <PluginSchemaForm plugin={binanceVenuePlugin} />
+                </div>
+              )}
             </div>
           )}
-
-          {/* Core copytrade strategy */}
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-gray-900 dark:text-white">自动跟单策略</span>
-              <MachinedToggle
-                size="sm"
-                checked={copyEnabledInput}
-                onChange={() => setCopyEnabledInput((v) => !v)}
-                ariaLabel="切换自动跟单总开关"
-              />
-            </div>
-            <label className="block space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                目标交易员代码（英文逗号分隔）
-              </span>
-              <input
-                type="text"
-                value={targetCodesInput}
-                onChange={(e) => setTargetCodesInput(e.target.value)}
-                placeholder="例如 1D3C97AE1445E81F"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-            </label>
-            <div className="grid grid-cols-2 gap-2">
-              <label className="block space-y-1">
-                <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                  名义价值倍率
-                </span>
-                <input
-                  type="number"
-                  step="0.1"
-                  min="0.1"
-                  value={multiplierInput}
-                  onChange={(e) => setMultiplierInput(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                />
-              </label>
-              <div className="space-y-1">
-                <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                  保证金模式
-                </span>
-                <GlassSelect
-                  value={marginTypeInput}
-                  onChange={setMarginTypeInput}
-                  options={[
-                    { value: "CROSSED", label: "CROSSED (全仓)" },
-                    { value: "ISOLATED", label: "ISOLATED (逐仓)" },
-                  ]}
-                  className="w-full"
-                />
-              </div>
-            </div>
-            <label className="block space-y-1">
-              <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                币种杠杆上限（如 ANTUSDT:20,SOXLUSDT:20）
-              </span>
-              <input
-                type="text"
-                value={leverageCapsInput}
-                onChange={(e) => setLeverageCapsInput(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-            </label>
-          </div>
 
           {/* Admin password change (collapsed by default) */}
           <div className="rounded-xl bg-surface-subtle border border-surface-border overflow-hidden">
@@ -1166,16 +1096,6 @@ export function SettingsPage() {
                           secret_key: binanceSecretInput.trim() || undefined,
                         }
                       : undefined,
-                  copytrade_strategy: {
-                    enabled: copyEnabledInput,
-                    target_trader_codes: targetCodesInput
-                      .split(",")
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                    notional_multiplier: Math.max(0.01, Number(multiplierInput) || 10),
-                    margin_type: marginTypeInput,
-                    symbol_leverage_caps_text: leverageCapsInput,
-                  },
                   password_change: newAdminPwdInput.trim()
                     ? {
                         current_password: currentPwdInput.trim(),
@@ -1307,9 +1227,6 @@ export function SettingsPage() {
                   <span>应用详情</span>
                 </button>
               </div>
-              <p className="text-[10px] leading-relaxed text-gray-400">
-                点击“一键加入白名单”在弹窗点允许；如机型未弹窗，点“应用详情”→ 耗电管理/省电策略 → 设为无限制。
-              </p>
             </div>
           </div>
         )}
@@ -1536,13 +1453,11 @@ export function SettingsPage() {
                 <div className="text-xs font-semibold text-gray-900 dark:text-white">
                   生物识别应用锁
                 </div>
-                <div className="text-[11px] text-gray-500 dark:text-gray-400">
-                  {native
-                    ? securityPrefs.biometricAvailable
-                      ? "冷启动、后台超时及高危操作前校验指纹/面容"
-                      : "当前设备未检测到可用生物识别"
-                    : "仅 Android App 支持"}
-                </div>
+                {(!native || !securityPrefs.biometricAvailable) && (
+                  <div className="text-[11px] text-gray-400">
+                    {!native ? "仅 App" : "不可用"}
+                  </div>
+                )}
               </div>
             </div>
             <MachinedToggle
@@ -1561,11 +1476,7 @@ export function SettingsPage() {
                 <div className="text-xs font-semibold text-gray-900 dark:text-white">
                   隐私防截屏保护
                 </div>
-                <div className="text-[11px] text-gray-500 dark:text-gray-400">
-                  {native
-                    ? "禁止系统截图并遮挡最近任务预览缩略图"
-                    : "仅 Android App 支持"}
-                </div>
+                {!native && <div className="text-[11px] text-gray-400">仅 App</div>}
               </div>
             </div>
             <MachinedToggle
@@ -1616,10 +1527,7 @@ export function SettingsPage() {
         {/* Auto-check toggle modeled after native updater */}
         <div className="flex items-center justify-between gap-3 pb-2 border-b border-surface-border">
           <div className="min-w-0">
-            <div className="text-xs font-bold text-gray-900 dark:text-white">检查更新</div>
-            <div className="text-[11px] text-gray-500 dark:text-gray-400">
-              启动 OKX Sentinel 时自动检查更新。
-            </div>
+            <div className="text-xs font-bold text-gray-900 dark:text-white">自动检查更新</div>
           </div>
           <MachinedToggle
             size="sm"

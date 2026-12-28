@@ -18,6 +18,8 @@ use crate::{
             calculate_order_quantity, format_price, format_quantity, make_client_order_id,
             BinanceApi, OrderExecutionResult,
         },
+        binance_lead::BinanceLeadAdapter,
+        hyperliquid::HyperliquidAdapter,
         okx::OKXExchangeAdapter,
         okx_ws::OkxWsClient,
     },
@@ -42,6 +44,8 @@ pub struct CopyTradeService {
     config: Arc<crate::config_store::ConfigStore>,
     okx: Arc<OKXExchangeAdapter>,
     okx_ws: Arc<OkxWsClient>,
+    hyperliquid: Option<Arc<HyperliquidAdapter>>,
+    binance_lead: Option<Arc<BinanceLeadAdapter>>,
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     pending_service: Arc<PendingOrderService>,
@@ -107,6 +111,8 @@ impl CopyTradeService {
             config,
             okx,
             okx_ws,
+            hyperliquid: None,
+            binance_lead: None,
             binance,
             notifier,
             pending_service,
@@ -123,6 +129,16 @@ impl CopyTradeService {
 
     pub fn with_execution_router(mut self, router: Arc<ExecutionRouter>) -> Self {
         self.execution_router = Some(router);
+        self
+    }
+
+    pub fn with_signal_sources(
+        mut self,
+        hyperliquid: Arc<HyperliquidAdapter>,
+        binance_lead: Arc<BinanceLeadAdapter>,
+    ) -> Self {
+        self.hyperliquid = Some(hyperliquid);
+        self.binance_lead = Some(binance_lead);
         self
     }
 
@@ -231,24 +247,7 @@ impl CopyTradeService {
         inst_id: &str,
         aliases: &std::collections::HashMap<String, String>,
     ) -> String {
-        let mut clean = inst_id.trim().to_uppercase();
-        if let Some(mapped) = aliases.get(&clean) {
-            return mapped.to_uppercase();
-        }
-        if let Some(stripped) = clean.strip_suffix("-SWAP") {
-            clean = stripped.to_string();
-        }
-        if let Some(mapped) = aliases.get(&clean) {
-            return mapped.to_uppercase();
-        }
-        let parts: Vec<&str> = clean.split('-').collect();
-        if parts.len() == 2 {
-            if let Some(mapped) = aliases.get(parts[0]) {
-                return mapped.to_uppercase();
-            }
-            return format!("{}{}", parts[0], parts[1]);
-        }
-        clean.replace('-', "")
+        crate::services::symbols::to_binance_futures_symbol(inst_id, aliases)
     }
 
     pub fn is_trader_target(&self, trader_unique_code: &str) -> bool {
@@ -257,7 +256,9 @@ impl CopyTradeService {
             return false;
         }
         let code = trader_unique_code.trim();
-        cfg.binance_target_trader_codes.iter().any(|t| t == code)
+        cfg.binance_target_trader_codes
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(code))
     }
 
     async fn determine_leverage(&self, binance_symbol: &str) -> i64 {
@@ -525,41 +526,52 @@ impl CopyTradeService {
         let lock = self.get_symbol_lock(&binance_symbol).await;
         let _guard = lock.lock().await;
 
-        let exchange_info = self.binance.get_exchange_info().await;
-        if !exchange_info.contains_key(&binance_symbol) {
-            tracing::info!(
-                binance_symbol = %binance_symbol,
-                inst_id = %event.inst_id,
-                "Skip copy trade: contract not listed on Binance Futures"
-            );
-            self.insert_order_log(
-                event.trader_id,
-                &event.sub_pos_id,
-                &event.event_type,
-                &binance_symbol,
-                None,
-                None,
-                "NONE",
-                Decimal::ZERO,
-                None,
-                None,
-                "SKIPPED",
-                Some("Binance Futures does not support this contract."),
-                &json!({}),
-            )
-            .await;
+        let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
+        let target_venue = if let Some(ref router) = self.execution_router {
+            router
+                .resolve_venue_id(&binance_symbol, &source_exchange)
+                .await
+        } else {
+            VENUE_BINANCE_FUTURES.to_string()
+        };
 
-            let msg = format!(
-                "⚠️ <b>【币安自动跟单 - 未上线跳过】</b>\n\
-                 ━━━━━━━━━━━━━━━━━━━━\n\
-                 👤 交易员: <b>{trader_name}</b>\n\
-                 🪙 标的代码: <code>{}</code>\n\
-                 ℹ️ 说明: 币安合约未上线该代币，已跳过自动跟单，仅作消息提醒。\n\
-                 ━━━━━━━━━━━━━━━━━━━━",
-                event.inst_id
-            );
-            self.notifier.send_html_message(&msg).await;
-            return;
+        if target_venue == VENUE_BINANCE_FUTURES {
+            let exchange_info = self.binance.get_exchange_info().await;
+            if !exchange_info.contains_key(&binance_symbol) {
+                tracing::info!(
+                    binance_symbol = %binance_symbol,
+                    inst_id = %event.inst_id,
+                    "Skip copy trade: contract not listed on Binance Futures"
+                );
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    &binance_symbol,
+                    None,
+                    None,
+                    "NONE",
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some("Binance Futures does not support this contract."),
+                    &json!({}),
+                )
+                .await;
+
+                let msg = format!(
+                    "⚠️ <b>【币安自动跟单 - 未上线跳过】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的代码: <code>{}</code>\n\
+                     ℹ️ 说明: 币安合约未上线该代币，已跳过自动跟单，仅作消息提醒。\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    event.inst_id
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            }
         }
 
         match event.event_type.as_str() {
@@ -641,10 +653,27 @@ impl CopyTradeService {
             }
         }
 
-        // 1. Rules + OKX real-time price (WS -> event -> REST) & Binance price (NO spread block)
-        let Some(rules) = self.binance.get_symbol_rules(binance_symbol).await else {
-            tracing::error!(symbol = %binance_symbol, "Cannot get symbol rules");
-            return;
+        // 1. Rules + source-aware real-time price (WS -> event -> REST only for OKX signals)
+        let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
+        let target_venue = if let Some(ref router) = self.execution_router {
+            router
+                .resolve_venue_id(binance_symbol, &source_exchange)
+                .await
+        } else {
+            VENUE_BINANCE_FUTURES.to_string()
+        };
+        let rules = match self.binance.get_symbol_rules(binance_symbol).await {
+            Some(r) => r,
+            None if target_venue != VENUE_BINANCE_FUTURES => crate::collectors::binance::SymbolRules {
+                min_qty: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
+                step_size: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
+                min_notional: Decimal::from(5),
+                tick_size: Decimal::from_str("0.01").unwrap_or(Decimal::ONE),
+            },
+            None => {
+                tracing::error!(symbol = %binance_symbol, "Cannot get symbol rules");
+                return;
+            }
         };
         let eff_rule = self.rules.resolve_for_trader(event.trader_id).await;
         let raw_side_lower = event.pos_side.to_lowercase();
@@ -692,9 +721,12 @@ impl CopyTradeService {
         let mult = Decimal::from_f64_retain(mult_f64).unwrap_or(Decimal::from(10));
         let base_notional = rules.min_notional * mult;
 
-        self.okx_ws
-            .ensure_subscribed(std::slice::from_ref(&event.inst_id))
-            .await;
+        let is_okx_source = source_exchange.eq_ignore_ascii_case("okx");
+        if is_okx_source {
+            self.okx_ws
+                .ensure_subscribed(std::slice::from_ref(&event.inst_id))
+                .await;
+        }
 
         let binance_price_opt = self
             .binance
@@ -703,22 +735,33 @@ impl CopyTradeService {
             .filter(|&p| p > Decimal::ZERO);
 
         let mut okx_price_source = "ws";
-        let okx_price = if let Some(p) = self.okx_ws.get_price(&event.inst_id).await {
-            p
+        let okx_price = if is_okx_source {
+            if let Some(p) = self.okx_ws.get_price(&event.inst_id).await {
+                p
+            } else if let Some(p) = event.current_price.filter(|&p| p > Decimal::ZERO) {
+                okx_price_source = "event";
+                self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
+                p
+            } else if let Some(p) = self.okx.get_ticker_price(&event.inst_id).await {
+                okx_price_source = "rest";
+                self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
+                p
+            } else if event.trigger_price > Decimal::ZERO {
+                okx_price_source = "trigger_fallback";
+                event.trigger_price
+            } else {
+                okx_price_source = "binance_fallback";
+                binance_price_opt.unwrap_or(Decimal::ZERO)
+            }
         } else if let Some(p) = event.current_price.filter(|&p| p > Decimal::ZERO) {
             okx_price_source = "event";
-            self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
             p
-        } else if let Some(p) = self.okx.get_ticker_price(&event.inst_id).await {
-            okx_price_source = "rest";
-            self.okx_ws.seed_ticker(&event.inst_id, p, None).await;
+        } else if let Some(p) = binance_price_opt {
+            okx_price_source = "binance_fallback";
             p
-        } else if event.trigger_price > Decimal::ZERO {
+        } else {
             okx_price_source = "trigger_fallback";
             event.trigger_price
-        } else {
-            okx_price_source = "binance_fallback";
-            binance_price_opt.unwrap_or(Decimal::ZERO)
         };
 
         let sizing_price = binance_price_opt.unwrap_or(okx_price);
@@ -1507,11 +1550,12 @@ impl CopyTradeService {
         .await
         .unwrap_or_default();
 
+        let aliases = self.config.snapshot().stock_token_aliases.clone();
         for row in rows {
             let unique_code: String = row.try_get("unique_code").unwrap_or_default();
             let inst_id: String = row.try_get("inst_id").unwrap_or_default();
             if self.is_trader_target(&unique_code)
-                && Self::convert_okx_inst_to_binance(&inst_id) == binance_symbol
+                && Self::convert_okx_inst_to_binance_with_aliases(&inst_id, &aliases) == binance_symbol
             {
                 return true;
             }
@@ -1590,6 +1634,113 @@ impl CopyTradeService {
             .flatten()
             .map(|r| row_to_copy_position(&r)),
         };
+
+        // Non-Binance venues route closes directly through ExecutionRouter without querying Binance risk
+        if let Some(ref router) = self.execution_router {
+            let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
+            let target_venue = router
+                .resolve_venue_id(binance_symbol, &source_exchange)
+                .await;
+            if target_venue != VENUE_BINANCE_FUTURES {
+                let Some(pos) = open_pos else {
+                    return;
+                };
+                let close_side = if pos.side.eq_ignore_ascii_case("long") {
+                    "SELL"
+                } else {
+                    "BUY"
+                };
+                let is_partial = event.event_type == "REDUCE" && pos.binance_qty > Decimal::ZERO;
+                let close_qty = if is_partial {
+                    (pos.binance_qty / Decimal::from(2)).normalize()
+                } else {
+                    pos.binance_qty
+                };
+                let close_cid = make_client_order_id("c", &event.dedup_id);
+                let req = ExecutionRequest {
+                    symbol: binance_symbol.to_string(),
+                    inst_id: event.inst_id.clone(),
+                    order_side: close_side.to_string(),
+                    pos_side: pos.side.clone(),
+                    quantity: close_qty,
+                    price: None,
+                    time_in_force: None,
+                    reduce_only: true,
+                    leverage: Some(pos.leverage),
+                    client_order_id: Some(close_cid.clone()),
+                    source_exchange,
+                };
+                let order_res = router.execute(&target_venue, &req).await;
+                let now_str = Utc::now().to_rfc3339();
+                if order_res.success {
+                    self.risk.record_order_success().await;
+                    let close_px = event
+                        .current_price
+                        .filter(|&p| p > Decimal::ZERO)
+                        .unwrap_or(event.trigger_price);
+                    if is_partial {
+                        let rem = (pos.binance_qty - close_qty).max(Decimal::ZERO);
+                        let _ = sqlx::query(
+                            "UPDATE copy_trade_positions SET binance_qty = ?1, updated_at = ?2 WHERE id = ?3",
+                        )
+                        .bind(rem.to_string())
+                        .bind(&now_str)
+                        .bind(pos.id)
+                        .execute(&self.pool)
+                        .await;
+                    } else {
+                        let _ = sqlx::query(
+                            "UPDATE copy_trade_positions SET status = 'closed', close_price = ?1, closed_at = ?2, updated_at = ?2 WHERE id = ?3",
+                        )
+                        .bind(close_px.to_string())
+                        .bind(&now_str)
+                        .bind(pos.id)
+                        .execute(&self.pool)
+                        .await;
+                    }
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        &event.event_type,
+                        binance_symbol,
+                        order_res.data.get("orderId").and_then(|v| v.as_str()),
+                        Some(&close_cid),
+                        close_side,
+                        close_qty,
+                        Some(close_px),
+                        None,
+                        "FILLED",
+                        None,
+                        &order_res.data,
+                    )
+                    .await;
+                    self.emit_delta("copytrade", "close", Some(binance_symbol));
+                } else {
+                    let err_msg = order_res
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Venue close failed".to_string());
+                    self.insert_order_log(
+                        event.trader_id,
+                        &event.sub_pos_id,
+                        &event.event_type,
+                        binance_symbol,
+                        None,
+                        Some(&close_cid),
+                        close_side,
+                        close_qty,
+                        None,
+                        None,
+                        "FAILED",
+                        Some(&err_msg),
+                        &order_res.raw,
+                    )
+                    .await;
+                    let _ = self.risk.record_order_failure(&err_msg).await;
+                }
+                return;
+            }
+        }
 
         // 2. External HTTP I/O outside any transaction (never swallow errors as empty position)
         let live_pos = match self.fetch_live_position_with_retry(binance_symbol).await {
@@ -2257,24 +2408,48 @@ impl CopyTradeService {
             }
 
             if verify_live_okx {
-                match self.okx.get_current_positions(&trader.unique_code).await {
-                    Ok(live_okx) => {
-                        let still_open_on_okx = live_okx.iter().any(|p| {
-                            Self::convert_okx_inst_to_binance(&p.inst_id) == binance_symbol
-                        });
-                        if still_open_on_okx {
-                            self.orphan_strikes.lock().await.remove(&key);
+                let exchange_lc = trader.exchange.trim().to_ascii_lowercase();
+                let live_res = match exchange_lc.as_str() {
+                    "webhook" => None,
+                    "binance" | "binance_lead" => {
+                        if let Some(ref bn) = self.binance_lead {
+                            Some(bn.get_current_positions(&trader.unique_code).await)
+                        } else {
                             continue;
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            trader_id,
-                            symbol = %binance_symbol,
-                            error = %err,
-                            "Live OKX verification failed during orphan check; skipping close"
-                        );
-                        continue;
+                    "hyperliquid" => {
+                        if let Some(ref hl) = self.hyperliquid {
+                            Some(hl.get_current_positions(&trader.unique_code).await)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => Some(self.okx.get_current_positions(&trader.unique_code).await),
+                };
+                if let Some(res) = live_res {
+                    match res {
+                        Ok(live_positions) => {
+                            let aliases = self.config.snapshot().stock_token_aliases.clone();
+                            let still_open = live_positions.iter().any(|p| {
+                                Self::convert_okx_inst_to_binance_with_aliases(&p.inst_id, &aliases)
+                                    == binance_symbol
+                            });
+                            if still_open {
+                                self.orphan_strikes.lock().await.remove(&key);
+                                continue;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                trader_id,
+                                exchange = %exchange_lc,
+                                symbol = %binance_symbol,
+                                error = %err,
+                                "Live signal-source verification failed during orphan check; skipping close"
+                            );
+                            continue;
+                        }
                     }
                 }
             }
@@ -2519,12 +2694,13 @@ impl CopyTradeService {
         .await
         .unwrap_or_default();
 
+        let aliases = self.config.snapshot().stock_token_aliases.clone();
         let mut set = HashSet::new();
         for r in rows {
             let code: String = r.try_get("unique_code").unwrap_or_default();
             let inst: String = r.try_get("inst_id").unwrap_or_default();
             if self.is_trader_target(&code) {
-                set.insert(Self::convert_okx_inst_to_binance(&inst));
+                set.insert(Self::convert_okx_inst_to_binance_with_aliases(&inst, &aliases));
             }
         }
         set

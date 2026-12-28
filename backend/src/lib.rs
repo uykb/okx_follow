@@ -180,6 +180,7 @@ impl AppState {
                 metrics.clone(),
             )
             .with_execution_router(execution_router.clone())
+            .with_signal_sources(hyperliquid.clone(), binance_lead.clone())
             .with_state_delta_tx(state_delta_tx.clone()),
         );
         let martin = Arc::new(

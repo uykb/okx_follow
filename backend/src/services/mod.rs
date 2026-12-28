@@ -14,4 +14,5 @@ pub mod r2_backup;
 pub mod risk;
 pub mod rules;
 pub mod sentinels;
+pub mod symbols;
 pub mod sync;

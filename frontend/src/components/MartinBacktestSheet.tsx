@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { BottomSheet } from "@/components/BottomSheet";
@@ -54,6 +54,13 @@ export function MartinBacktestSheet({
   const [initialBalance, setInitialBalance] = useState("1000");
   const [leverage, setLeverage] = useState("10");
   const [result, setResult] = useState<MartinBacktestResult | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setSymbol(defaultSymbol);
+      setResult(null);
+    }
+  }, [open, defaultSymbol]);
 
   const runMutation = useMutation({
     mutationFn: () =>

@@ -10,6 +10,7 @@ import {
   Info,
   RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { api } from "@/lib/api";
@@ -17,6 +18,7 @@ import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
+import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 
 type CategoryKey = "all" | "martin" | "risk" | "copytrade" | "signal" | "system";
@@ -82,8 +84,62 @@ export function AlertsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const appActive = useAppActive();
+  const [mainTab, setMainTab] = useState<"messages" | "price" | "funding">("messages");
   const [category, setCategory] = useState<CategoryKey>("all");
   const [clearSheetOpen, setClearSheetOpen] = useState(false);
+  const [showFundingCfg, setShowFundingCfg] = useState(false);
+
+  // Price alerts quick-create state
+  const [paSymbol, setPaSymbol] = useState("BTCUSDT");
+  const [paCond, setPaCond] = useState<"ABOVE" | "BELOW">("ABOVE");
+  const [paPrice, setPaPrice] = useState("");
+  const [paNote, setPaNote] = useState("");
+
+  const { data: allPriceAlerts = [], isFetching: fetchingPa, refetch: refetchPa } = useQuery({
+    queryKey: ["priceAlerts", "all"],
+    queryFn: () => api.getPriceAlerts(undefined, false),
+    enabled: mainTab === "price",
+  });
+
+  const { data: funding, isFetching: fetchingFunding, refetch: refetchFunding } = useQuery({
+    queryKey: ["fundingRates"],
+    queryFn: () => api.getFundingRates(15),
+    enabled: mainTab === "funding",
+    staleTime: 30_000,
+  });
+
+  const { data: pluginsList = [] } = useQuery({
+    queryKey: ["plugins"],
+    queryFn: api.getPlugins,
+    enabled: mainTab === "funding" && showFundingCfg,
+  });
+  const fundingPlugin = pluginsList.find((p) => p.id === "sentinel.funding_radar");
+
+  const createPaMutation = useMutation({
+    mutationFn: () =>
+      api.createPriceAlert({
+        symbol: paSymbol.trim().toUpperCase(),
+        condition: paCond,
+        target_price: paPrice.trim(),
+        note: paNote.trim(),
+      }),
+    onSuccess: () => {
+      setPaPrice("");
+      setPaNote("");
+      void queryClient.invalidateQueries({ queryKey: ["priceAlerts"] });
+      emitIsland({ message: "已添加价格警报", tone: "success", durationMs: 1400 });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: err.message || "添加失败", tone: "error" });
+    },
+  });
+
+  const deletePaMutation = useMutation({
+    mutationFn: (id: number) => api.deletePriceAlert(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["priceAlerts"] });
+    },
+  });
 
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["appAlerts", "list"],
@@ -229,6 +285,32 @@ export function AlertsPage() {
         </div>
       </div>
 
+      {/* 3-Tab Hub Switcher */}
+      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs">
+        {(
+          [
+            { key: "messages", label: "消息" },
+            { key: "price", label: "价格警报" },
+            { key: "funding", label: "费率哨兵" },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            onClick={() => setMainTab(t.key)}
+            className={`py-1.5 rounded-lg font-semibold transition-colors ${
+              mainTab === t.key
+                ? "bg-black text-white dark:bg-white dark:text-black"
+                : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {mainTab === "messages" && (
+        <>
       {/* Category Filter Chips */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
         {CATEGORY_CHIPS.map((chip) => {
@@ -397,6 +479,191 @@ export function AlertsPage() {
           })
         )}
       </div>
+        </>
+      )}
+
+      {mainTab === "price" && (
+        <div className="space-y-3">
+          <div className="bg-surface rounded-2xl border border-surface-border p-4 space-y-2.5 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                value={paSymbol}
+                onChange={(e) => setPaSymbol(e.target.value.toUpperCase())}
+                placeholder="BTCUSDT"
+                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setPaCond((c) => (c === "ABOVE" ? "BELOW" : "ABOVE"))}
+                className={`h-9 rounded-lg border font-bold ${
+                  paCond === "ABOVE"
+                    ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
+                    : "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30"
+                }`}
+              >
+                {paCond === "ABOVE" ? "上穿 ↑" : "下破 ↓"}
+              </button>
+              <input
+                type="number"
+                step="any"
+                inputMode="decimal"
+                value={paPrice}
+                onChange={(e) => setPaPrice(e.target.value)}
+                placeholder="目标价"
+                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                value={paNote}
+                onChange={(e) => setPaNote(e.target.value)}
+                placeholder="备注"
+                className="flex-1 h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle"
+              />
+              <button
+                type="button"
+                disabled={fetchingPa}
+                onClick={() => void refetchPa()}
+                aria-label="刷新"
+                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle text-gray-600 dark:text-gray-300"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fetchingPa ? "animate-spin" : ""}`} />
+              </button>
+              <button
+                type="button"
+                disabled={createPaMutation.isPending || !paSymbol.trim() || !paPrice.trim()}
+                onClick={() => createPaMutation.mutate()}
+                className="h-9 px-4 rounded-lg bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
+              >
+                添加
+              </button>
+            </div>
+          </div>
+
+          <div className="bg-surface rounded-2xl border border-surface-border overflow-hidden divide-y divide-surface-border">
+            {allPriceAlerts.length === 0 ? (
+              <div className="p-8 text-center text-xs text-gray-400">暂无价格警报</div>
+            ) : (
+              allPriceAlerts.map((a) => {
+                const isAbove = a.condition === "ABOVE";
+                return (
+                  <div
+                    key={a.id}
+                    className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 font-mono">
+                      <span className="font-bold text-gray-900 dark:text-white">{a.symbol}</span>
+                      <span
+                        className={
+                          isAbove
+                            ? "text-[#008a52] dark:text-[#00c076] font-bold"
+                            : "text-[#f6465d] font-bold"
+                        }
+                      >
+                        {isAbove ? "↑" : "↓"} {a.target_price}
+                      </span>
+                      {a.note && (
+                        <span className="font-sans text-[11px] text-gray-400 truncate">
+                          {a.note}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletePaMutation.isPending}
+                      onClick={() => deletePaMutation.mutate(a.id)}
+                      aria-label="删除警报"
+                      className="p-1.5 rounded-lg text-gray-400 hover:text-[#f6465d]"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {mainTab === "funding" && (
+        <div className="bg-surface rounded-2xl border border-surface-border p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-gray-900 dark:text-white">
+              <span>资金费率</span>
+              {funding && funding.extreme_count > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15">
+                  {funding.extreme_count}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowFundingCfg((v) => !v)}
+                aria-label="阈值设置"
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  showFundingCfg
+                    ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+                    : "border-surface-border bg-surface-subtle text-gray-600 dark:text-gray-300"
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={fetchingFunding}
+                onClick={() => void refetchFunding()}
+                aria-label="刷新资金费率"
+                className="p-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fetchingFunding ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+          </div>
+
+          {showFundingCfg && fundingPlugin && (
+            <div className="rounded-xl border border-surface-border bg-surface-subtle/60 p-3">
+              <PluginSchemaForm
+                plugin={fundingPlugin}
+                showToggle
+                onSaved={() => void refetchFunding()}
+              />
+            </div>
+          )}
+
+          <div className="divide-y divide-surface-border">
+            {(funding?.items || []).map((it) => (
+              <div
+                key={it.symbol}
+                className="py-1.5 flex items-center justify-between gap-2 text-xs font-mono"
+              >
+                <span className="font-semibold text-gray-900 dark:text-white">{it.symbol}</span>
+                <div className="flex items-center gap-3">
+                  <span
+                    className={
+                      it.is_extreme
+                        ? it.rate_pct >= 0
+                          ? "font-bold text-[#f6465d]"
+                          : "font-bold text-[#008a52] dark:text-[#00c076]"
+                        : "text-gray-600 dark:text-gray-300"
+                    }
+                  >
+                    {it.rate_pct >= 0 ? "+" : ""}
+                    {it.rate_pct.toFixed(4)}%
+                  </span>
+                  <span className="w-16 text-right text-[11px] text-gray-400">
+                    {it.annualized_pct >= 0 ? "+" : ""}
+                    {it.annualized_pct.toFixed(0)}%
+                  </span>
+                </div>
+              </div>
+            ))}
+            {(!funding || funding.items.length === 0) && (
+              <div className="py-4 text-center text-xs text-gray-400">暂无数据</div>
+            )}
+          </div>
+        </div>
+      )}
 
       <BottomSheet
         open={clearSheetOpen}

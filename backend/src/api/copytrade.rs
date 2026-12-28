@@ -17,9 +17,10 @@ use sqlx::Row;
 
 use crate::{
     api::auth::{extract_client_ip, record_audit_log, AuthSession},
+    config_store::{upsert_pretty_config, CopyTradeStrategyConfig, KEY_COPYTRADE_STRATEGY},
     db::{row_to_copy_order, row_to_copy_position, row_to_pending_order},
     error::AppError,
-    models::{CopyTradeOrder, CopyTradePendingOrder, PageResult, ResponseEnvelope},
+    models::{CopyTradePendingOrder, PageResult, ResponseEnvelope},
     services::{
         copytrade::CopyTradeService,
         notifier::NotifierBackend,
@@ -258,10 +259,11 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
             .await
             .unwrap_or_default();
 
+            let aliases = state.config.snapshot().stock_token_aliases.clone();
             for live in missing {
                 let matched_okx = okx_open_rows.iter().find_map(|r| {
                     let inst_id: String = r.try_get("inst_id").unwrap_or_default();
-                    if CopyTradeService::convert_okx_inst_to_binance(&inst_id) == live.symbol {
+                    if CopyTradeService::convert_okx_inst_to_binance_with_aliases(&inst_id, &aliases) == live.symbol {
                         let trader_id: i64 = r.try_get("trader_id").unwrap_or(0);
                         let sub_pos_id: String = r.try_get("sub_pos_id").unwrap_or_default();
                         Some((trader_id, sub_pos_id, inst_id))
@@ -542,6 +544,22 @@ async fn list_copytrade_positions(
         }
     };
 
+    let trader_meta: HashMap<i64, (Option<i64>, String, String)> = sqlx::query(
+        "SELECT id, slot_no, nick_name, exchange FROM monitored_traders",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| {
+        let id: i64 = r.get("id");
+        let slot_no: Option<i64> = r.try_get("slot_no").ok().flatten();
+        let nick: String = r.try_get("nick_name").unwrap_or_default();
+        let ex: String = r.try_get("exchange").unwrap_or_default();
+        (id, (slot_no, nick, ex))
+    })
+    .collect();
+
     let items: Vec<Value> = rows
         .iter()
         .map(|row| {
@@ -566,6 +584,11 @@ async fn list_copytrade_positions(
                     "margin_type".to_string(),
                     live.map(|l| json!(l.margin_type)).unwrap_or(Value::Null),
                 );
+                if let Some((slot_no, nick, ex)) = trader_meta.get(&p.trader_id) {
+                    obj.insert("trader_slot_no".to_string(), json!(slot_no));
+                    obj.insert("trader_nick_name".to_string(), json!(nick));
+                    obj.insert("trader_exchange".to_string(), json!(ex));
+                }
             }
             val
         })
@@ -582,7 +605,7 @@ async fn list_copytrade_positions(
 async fn list_copytrade_orders(
     State(state): State<AppState>,
     Query(q): Query<CopyOrdersQuery>,
-) -> Result<Json<ResponseEnvelope<PageResult<CopyTradeOrder>>>, AppError> {
+) -> Result<Json<ResponseEnvelope<PageResult<Value>>>, AppError> {
     let page = q.page.max(1);
     let page_size = q.page_size.clamp(1, 100);
     let offset = (page - 1) * page_size;
@@ -627,7 +650,37 @@ async fn list_copytrade_orders(
         }
     };
 
-    let items = rows.iter().map(row_to_copy_order).collect();
+    let trader_meta: HashMap<i64, (Option<i64>, String, String)> = sqlx::query(
+        "SELECT id, slot_no, nick_name, exchange FROM monitored_traders",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| {
+        let id: i64 = r.get("id");
+        let slot_no: Option<i64> = r.try_get("slot_no").ok().flatten();
+        let nick: String = r.try_get("nick_name").unwrap_or_default();
+        let ex: String = r.try_get("exchange").unwrap_or_default();
+        (id, (slot_no, nick, ex))
+    })
+    .collect();
+
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let o = row_to_copy_order(row);
+            let mut val = serde_json::to_value(&o).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                if let Some((slot_no, nick, ex)) = trader_meta.get(&o.trader_id) {
+                    obj.insert("trader_slot_no".to_string(), json!(slot_no));
+                    obj.insert("trader_nick_name".to_string(), json!(nick));
+                    obj.insert("trader_exchange".to_string(), json!(ex));
+                }
+            }
+            val
+        })
+        .collect();
     Ok(Json(ResponseEnvelope::ok(PageResult {
         total,
         page,
@@ -1151,6 +1204,89 @@ async fn delete_trader_copy_rule(
     }))))
 }
 
+#[derive(Debug, Deserialize)]
+struct ToggleCopyTargetDTO {
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_enable_engine: Option<bool>,
+}
+
+async fn toggle_copytrade_target(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(trader_id): Path<i64>,
+    Json(payload): Json<ToggleCopyTargetDTO>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let row = sqlx::query(
+        "SELECT id, unique_code, nick_name, exchange FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(trader_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| AppError::not_found(format!("Trader #{trader_id} not found")))?;
+
+    let unique_code: String = row.get("unique_code");
+    let nick_name: String = row.try_get("nick_name").unwrap_or_default();
+    let exchange: String = row.try_get("exchange").unwrap_or_default();
+
+    let mut st = CopyTradeStrategyConfig::from_settings(&state.config.snapshot());
+    st.target_trader_codes
+        .retain(|c| !c.trim().eq_ignore_ascii_case(unique_code.trim()));
+    if payload.enabled {
+        st.target_trader_codes.push(unique_code.trim().to_string());
+        if payload.auto_enable_engine == Some(true) {
+            st.enabled = true;
+        }
+    }
+    let norm = st.normalized();
+    upsert_pretty_config(
+        &state.pool,
+        KEY_COPYTRADE_STRATEGY,
+        &norm,
+        false,
+        &session.username,
+    )
+    .await?;
+    state
+        .config
+        .reload_from_db(&state.pool)
+        .await
+        .map_err(AppError::Internal)?;
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "COPYTRADE_TARGET_UPDATE",
+        "copytrade_target",
+        Some(&trader_id.to_string()),
+        None,
+        Some(json!({
+            "unique_code": unique_code,
+            "nick_name": nick_name,
+            "exchange": exchange,
+            "enabled": payload.enabled,
+            "copytrade_enabled": norm.enabled,
+        })),
+        "SUCCESS",
+    )
+    .await;
+    state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_state_delta("traders", "updated", None);
+
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "trader_id": trader_id,
+        "unique_code": unique_code,
+        "enabled": payload.enabled,
+        "copytrade_enabled": norm.enabled,
+        "target_trader_codes": norm.target_trader_codes,
+    }))))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/copytrade/status", get(get_copytrade_status))
@@ -1166,6 +1302,7 @@ pub fn router() -> Router<AppState> {
         .route("/copytrade/jobs/:id/retry", post(retry_dead_outbox_job))
         .route("/copytrade/jobs/:id", delete(dismiss_dead_outbox_job))
         .route("/copytrade/rules", get(get_copy_rules).put(update_copy_rules))
+        .route("/copytrade/targets/:trader_id", axum::routing::put(toggle_copytrade_target))
         .route("/copytrade/trader-rules", get(list_trader_copy_rules))
         .route(
             "/copytrade/trader-rules/:trader_id",

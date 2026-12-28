@@ -90,7 +90,7 @@ export function NavBar() {
   const activeNavHref =
     [
       { href: "/", matchPaths: ["/"] },
-      { href: "/positions", matchPaths: ["/positions", "/traders", "/logs", "/signals"] },
+      { href: "/positions", matchPaths: ["/positions", "/traders", "/logs", "/analytics", "/signals"] },
       { href: "/copytrade", matchPaths: ["/copytrade"] },
       { href: "/martin", matchPaths: ["/martin"] },
       { href: "/settings", matchPaths: ["/settings"] },
@@ -141,7 +141,7 @@ export function NavBar() {
       desktopLabel: "信号中心",
       mobileLabel: "信号",
       icon: Activity,
-      matchPaths: ["/positions", "/traders", "/logs", "/signals"],
+      matchPaths: ["/positions", "/traders", "/logs", "/analytics", "/signals"],
       dot: null,
     },
     {

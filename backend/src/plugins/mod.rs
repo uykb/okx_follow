@@ -26,6 +26,20 @@ pub enum PluginKind {
     System,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginUiScope {
+    HiddenCore,
+    CopytradeRisk,
+    ExchangeVenue,
+    Diagnostics,
+    Extension,
+}
+
+fn default_ui_scope() -> PluginUiScope {
+    PluginUiScope::Extension
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginMeta {
     pub id: String,
@@ -34,6 +48,10 @@ pub struct PluginMeta {
     pub version: String,
     pub default_enabled: bool,
     pub configurable: bool,
+    #[serde(default)]
+    pub core: bool,
+    #[serde(default = "default_ui_scope")]
+    pub ui_scope: PluginUiScope,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,6 +73,10 @@ pub struct PluginView {
     pub version: String,
     pub enabled: bool,
     pub configurable: bool,
+    #[serde(default)]
+    pub core: bool,
+    #[serde(default = "default_ui_scope")]
+    pub ui_scope: PluginUiScope,
     pub config: Value,
 }
 
@@ -444,6 +466,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: true,
+                ui_scope: PluginUiScope::HiddenCore,
             },
             default_config: json!({
                 "burst_interval_sec": 1,
@@ -464,6 +488,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: false,
+                core: true,
+                ui_scope: PluginUiScope::HiddenCore,
             },
             default_config: json!({}),
             validator: None,
@@ -477,6 +503,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: true,
+                ui_scope: PluginUiScope::HiddenCore,
             },
             default_config: json!({
                 "info_url": "https://api.hyperliquid.xyz/info",
@@ -492,6 +520,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: true,
+                ui_scope: PluginUiScope::HiddenCore,
             },
             default_config: json!({
                 "base_url": "https://www.binance.com",
@@ -510,6 +540,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
                 "secret": "",
@@ -526,6 +558,8 @@ impl PluginRegistry {
                 version: "1.1.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: true,
+                ui_scope: PluginUiScope::ExchangeVenue,
             },
             default_config: json!({
                 "position_mode": "one_way",
@@ -542,6 +576,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
                 "default_venue": "venue.binance_futures",
@@ -559,6 +595,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: false,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
                 "td_mode": "cross",
@@ -576,6 +614,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: false,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
                 "exchange_url": "https://api.hyperliquid.xyz/exchange",
@@ -594,6 +634,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: false,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({}),
             validator: None,
@@ -607,6 +649,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
                 "abs_rate_warn_pct": 0.08,
@@ -624,6 +668,8 @@ impl PluginRegistry {
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: true,
+                core: false,
+                ui_scope: PluginUiScope::Diagnostics,
             },
             default_config: json!({
                 "min_interval_sec": 300,
@@ -634,38 +680,14 @@ impl PluginRegistry {
 
         reg.register_descriptor(DescriptorPlugin {
             meta: PluginMeta {
-                id: "strategy.copytrade".to_string(),
-                kind: PluginKind::Strategy,
-                name: "自动跟单".to_string(),
-                version: "1.0.0".to_string(),
-                default_enabled: true,
-                configurable: false,
-            },
-            default_config: json!({}),
-            validator: None,
-        });
-
-        reg.register_descriptor(DescriptorPlugin {
-            meta: PluginMeta {
-                id: "strategy.martin".to_string(),
-                kind: PluginKind::Strategy,
-                name: "马丁网格".to_string(),
-                version: "1.0.0".to_string(),
-                default_enabled: true,
-                configurable: false,
-            },
-            default_config: json!({}),
-            validator: None,
-        });
-
-        reg.register_descriptor(DescriptorPlugin {
-            meta: PluginMeta {
                 id: "risk.local_tpsl_monitor".to_string(),
                 kind: PluginKind::RiskGuard,
                 name: "本地止盈止损".to_string(),
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: false,
+                core: true,
+                ui_scope: PluginUiScope::HiddenCore,
             },
             default_config: json!({}),
             validator: None,
@@ -750,14 +772,16 @@ impl PluginRegistry {
         };
 
         let defaults = self.defaults.read().unwrap().clone();
+        let metas = self.metas.read().unwrap().clone();
         let mut states = self.states.write().unwrap();
         for (id, entry) in persisted {
             let mut merged_cfg = defaults.get(&id).cloned().unwrap_or_else(|| json!({}));
             merge_json(&mut merged_cfg, &entry.config);
+            let is_core = metas.get(&id).map(|m| m.core).unwrap_or(false);
             states.insert(
                 id,
                 PluginStateEntry {
-                    enabled: entry.enabled,
+                    enabled: if is_core { true } else { entry.enabled },
                     config: merged_cfg,
                 },
             );
@@ -765,6 +789,9 @@ impl PluginRegistry {
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
+        if self.metas.read().unwrap().get(id).map(|m| m.core).unwrap_or(false) {
+            return true;
+        }
         self.states
             .read()
             .unwrap()
@@ -810,8 +837,14 @@ impl PluginRegistry {
                     kind: m.kind,
                     name: m.name.clone(),
                     version: m.version.clone(),
-                    enabled: st.map(|e| e.enabled).unwrap_or(m.default_enabled),
+                    enabled: if m.core {
+                        true
+                    } else {
+                        st.map(|e| e.enabled).unwrap_or(m.default_enabled)
+                    },
                     configurable: m.configurable,
+                    core: m.core,
+                    ui_scope: m.ui_scope,
                     config: st
                         .map(|e| e.config.clone())
                         .or_else(|| defaults.get(&m.id).cloned())
@@ -863,6 +896,10 @@ impl PluginRegistry {
             .cloned()
             .ok_or_else(|| format!("Plugin '{id}' not found"))?;
 
+        if meta.core && enabled == Some(false) {
+            return Err(format!("Core module '{id}' cannot be disabled"));
+        }
+
         let current = self
             .states
             .read()
@@ -893,7 +930,11 @@ impl PluginRegistry {
         }
 
         let next_entry = PluginStateEntry {
-            enabled: enabled.unwrap_or(current.enabled),
+            enabled: if meta.core {
+                true
+            } else {
+                enabled.unwrap_or(current.enabled)
+            },
             config: next_cfg,
         };
 
@@ -932,6 +973,8 @@ impl PluginRegistry {
             version: meta.version,
             enabled: next_entry.enabled,
             configurable: meta.configurable,
+            core: meta.core,
+            ui_scope: meta.ui_scope,
             config: next_entry.config,
         })
     }

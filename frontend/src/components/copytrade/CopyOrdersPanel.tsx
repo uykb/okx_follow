@@ -139,6 +139,11 @@ export function CopyOrdersPanel({
                 <span className="font-mono font-extrabold text-sm text-gray-900 dark:text-white">
                   {o.binance_symbol}
                 </span>
+                {o.trader_nick_name && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-surface-subtle border border-surface-border text-gray-500 dark:text-gray-300 truncate max-w-[110px]">
+                    #{o.trader_slot_no ?? o.trader_id} {o.trader_nick_name}
+                  </span>
+                )}
               </div>
               <span
                 className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${getOrderStatusClass(

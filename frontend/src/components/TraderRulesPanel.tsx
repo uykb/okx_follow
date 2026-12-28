@@ -18,6 +18,8 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
   const [reverseCopy, setReverseCopy] = useState(false);
   const [tpInput, setTpInput] = useState("");
   const [slInput, setSlInput] = useState("");
+  const [whitelistInput, setWhitelistInput] = useState("");
+  const [blacklistInput, setBlacklistInput] = useState("");
 
   const { data: rules = [] } = useQuery({
     queryKey: ["traderCopyRules"],
@@ -39,6 +41,8 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
       setReverseCopy(found.reverse_copy);
       setTpInput(found.take_profit_pct != null ? String(found.take_profit_pct) : "");
       setSlInput(found.stop_loss_pct != null ? String(found.stop_loss_pct) : "");
+      setWhitelistInput((found.symbol_whitelist || []).join(", "));
+      setBlacklistInput((found.symbol_blacklist || []).join(", "));
     } else {
       setEnabled(true);
       setMultInput("");
@@ -46,6 +50,8 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
       setReverseCopy(false);
       setTpInput("");
       setSlInput("");
+      setWhitelistInput("");
+      setBlacklistInput("");
     }
   }, [selectedId, rules]);
 
@@ -82,7 +88,11 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
       const n = Number(t);
       return Number.isFinite(n) ? n : null;
     };
-    const existing = rules.find((r) => r.trader_id === selectedId);
+    const parseList = (s: string) =>
+      s
+        .split(/[\s,，]+/)
+        .map((x) => x.trim().toUpperCase())
+        .filter(Boolean);
     saveMutation.mutate({
       trader_id: selectedId,
       enabled,
@@ -91,8 +101,8 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
       reverse_copy: reverseCopy,
       take_profit_pct: parseOptNum(tpInput),
       stop_loss_pct: parseOptNum(slInput),
-      symbol_whitelist: existing?.symbol_whitelist || [],
-      symbol_blacklist: existing?.symbol_blacklist || [],
+      symbol_whitelist: parseList(whitelistInput),
+      symbol_blacklist: parseList(blacklistInput),
     });
   };
 
@@ -162,6 +172,26 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
             placeholder="关闭"
             value={slInput}
             onChange={(e) => setSlInput(e.target.value)}
+            className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+          />
+        </div>
+        <div className="col-span-2 space-y-1">
+          <label className="text-[11px] text-gray-500">白名单币种</label>
+          <input
+            type="text"
+            placeholder="留空不限，如 BTCUSDT, ETHUSDT"
+            value={whitelistInput}
+            onChange={(e) => setWhitelistInput(e.target.value)}
+            className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+          />
+        </div>
+        <div className="col-span-2 space-y-1">
+          <label className="text-[11px] text-gray-500">黑名单币种</label>
+          <input
+            type="text"
+            placeholder="如 DOGEUSDT"
+            value={blacklistInput}
+            onChange={(e) => setBlacklistInput(e.target.value)}
             className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
           />
         </div>

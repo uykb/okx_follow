@@ -127,14 +127,6 @@ impl SyncService {
         match exchange_lc {
             "webhook" => Ok(None),
             "hyperliquid" => {
-                if self
-                    .plugins
-                    .as_ref()
-                    .map(|p| !p.is_enabled("source.hyperliquid"))
-                    .unwrap_or(false)
-                {
-                    return Ok(None);
-                }
                 let Some(ref hl) = self.hyperliquid else {
                     return Ok(None);
                 };
@@ -146,14 +138,6 @@ impl SyncService {
                     }))
             }
             "binance" | "binance_lead" => {
-                if self
-                    .plugins
-                    .as_ref()
-                    .map(|p| !p.is_enabled("source.binance_lead"))
-                    .unwrap_or(false)
-                {
-                    return Ok(None);
-                }
                 let Some(ref bn) = self.binance_lead else {
                     return Ok(None);
                 };

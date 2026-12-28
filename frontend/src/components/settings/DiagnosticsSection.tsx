@@ -14,6 +14,7 @@ import { formatGMT8DateTime } from "@/lib/date";
 import { confirmBiometricIfEnabled, DiagnosticsSummaryResult } from "@/lib/native";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { SystemDiagnostics } from "@/types";
 
 interface DiagnosticsSectionProps {
@@ -58,6 +59,12 @@ export function DiagnosticsSection({
     queryFn: api.getR2Snapshots,
     enabled: open && r2Enabled,
   });
+  const { data: pluginsList = [] } = useQuery({
+    queryKey: ["plugins"],
+    queryFn: api.getPlugins,
+    enabled: open && r2Enabled,
+  });
+  const r2PitrPlugin = pluginsList.find((p) => p.id === "backup.r2_pitr");
 
   const rollbackMutation = useMutation({
     mutationFn: async (key: string) => {
@@ -238,7 +245,12 @@ export function DiagnosticsSection({
           </div>
 
           {r2Enabled && (
-            <div className="pt-2 border-t border-surface-border space-y-2">
+            <div className="pt-2 border-t border-surface-border space-y-2.5">
+              {r2PitrPlugin && (
+                <div className="rounded-xl border border-surface-border bg-surface-subtle/60 p-3">
+                  <PluginSchemaForm plugin={r2PitrPlugin} showToggle />
+                </div>
+              )}
               <div className="flex items-center justify-between text-xs font-semibold text-gray-900 dark:text-white">
                 <span className="inline-flex items-center gap-1.5">
                   <History className="w-3.5 h-3.5" />

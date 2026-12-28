@@ -1,20 +1,31 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
-import { MartinSlotConfig } from "@/types";
+import { MartinSlotConfig, MartinSlotSummary } from "@/types";
 
 interface MartinSlotSheetProps {
   open: boolean;
   onClose: () => void;
   onCreated: (slotId: string) => void;
+  editingSlot?: MartinSlotSummary | null;
+  canDelete?: boolean;
+  onDeleted?: (slotId: string) => void;
 }
 
 const DEFAULT_GRID = "1.0, 1.0, 1.0, 1.1, 2.1, 2.2, 4.5, 4.8, 7.7";
 const DEFAULT_ALLOC = "0.03, 0.03, 0.05, 0.05, 0.18, 0.32, 0.567, 0.578, 1.16";
 
-export function MartinSlotSheet({ open, onClose, onCreated }: MartinSlotSheetProps) {
+export function MartinSlotSheet({
+  open,
+  onClose,
+  onCreated,
+  editingSlot,
+  canDelete = false,
+  onDeleted,
+}: MartinSlotSheetProps) {
   const queryClient = useQueryClient();
   const [symbol, setSymbol] = useState("");
   const [baseRatioPct, setBaseRatioPct] = useState("6");
@@ -23,23 +34,65 @@ export function MartinSlotSheet({ open, onClose, onCreated }: MartinSlotSheetPro
   const [gridPctsText, setGridPctsText] = useState(DEFAULT_GRID);
   const [allocText, setAllocText] = useState(DEFAULT_ALLOC);
 
+  useEffect(() => {
+    if (!open) return;
+    if (editingSlot) {
+      const cfg = editingSlot.config;
+      setSymbol(cfg.symbol || editingSlot.symbol);
+      setBaseRatioPct(String(Number(((cfg.base_ratio ?? 0.06) * 100).toFixed(2))));
+      setMinOrderVal(String(cfg.min_order_value ?? 6));
+      setTpPct(String(Number((((cfg.tp_multiplier ?? 1.008) - 1) * 100).toFixed(2))));
+      setGridPctsText((cfg.grid_pcts || []).join(", ") || DEFAULT_GRID);
+      setAllocText((cfg.safety_allocations || []).join(", ") || DEFAULT_ALLOC);
+    } else {
+      setSymbol("");
+      setBaseRatioPct("6");
+      setMinOrderVal("6");
+      setTpPct("0.8");
+      setGridPctsText(DEFAULT_GRID);
+      setAllocText(DEFAULT_ALLOC);
+    }
+  }, [open, editingSlot]);
+
   const parseNums = (raw: string) =>
     raw
       .split(/[,\s，]+/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isFinite(n) && n > 0);
 
-  const createMutation = useMutation({
-    mutationFn: (cfg: MartinSlotConfig) => api.createMartinSlot(cfg),
-    onSuccess: async (created) => {
+  const saveMutation = useMutation({
+    mutationFn: (cfg: MartinSlotConfig) =>
+      editingSlot
+        ? api.updateMartinSlot(editingSlot.slot_id, cfg)
+        : api.createMartinSlot(cfg),
+    onSuccess: async (saved) => {
       await queryClient.invalidateQueries({ queryKey: ["martinSlots"] });
-      emitIsland({ message: `已创建 ${created.symbol}`, tone: "success" });
-      setSymbol("");
-      onCreated(created.slot_id);
+      await queryClient.invalidateQueries({ queryKey: ["martinState"] });
+      emitIsland({
+        message: editingSlot ? `已更新 ${saved.symbol}` : `已创建 ${saved.symbol}`,
+        tone: "success",
+      });
+      if (!editingSlot) {
+        onCreated(saved.slot_id);
+      }
       onClose();
     },
     onError: (err: any) => {
-      emitIsland({ message: err?.message || "创建失败", tone: "error" });
+      emitIsland({ message: err?.message || "保存失败", tone: "error" });
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (slotId: string) => api.deleteMartinSlot(slotId),
+    onSuccess: async (res) => {
+      await queryClient.invalidateQueries({ queryKey: ["martinSlots"] });
+      await queryClient.invalidateQueries({ queryKey: ["martinState"] });
+      emitIsland({ message: "已删除槽位", tone: "warning" });
+      onDeleted?.(res.slot_id);
+      onClose();
+    },
+    onError: (err: any) => {
+      emitIsland({ message: err?.message || "删除失败", tone: "error" });
     },
   });
 
@@ -56,21 +109,26 @@ export function MartinSlotSheet({ open, onClose, onCreated }: MartinSlotSheetPro
       emitIsland({ message: "间距与配比层数须一致", tone: "error" });
       return;
     }
-    createMutation.mutate({
-      slot_id: `slot_${sym.toLowerCase()}`,
+    saveMutation.mutate({
+      slot_id: editingSlot ? editingSlot.slot_id : `slot_${sym.toLowerCase()}`,
       symbol: sym,
       base_ratio: (Number(baseRatioPct) || 6) / 100,
       min_order_value: Number(minOrderVal) || 6,
       tp_multiplier: 1 + (Number(tpPct) || 0.8) / 100,
       grid_pcts,
       safety_allocations,
-      entry_timeout_secs: 10,
-      tp_cooldown_secs: 30,
+      entry_timeout_secs: editingSlot?.config.entry_timeout_secs ?? 10,
+      tp_cooldown_secs: editingSlot?.config.tp_cooldown_secs ?? 30,
     });
   };
 
   return (
-    <BottomSheet open={open} onClose={onClose} title="新增马丁槽位" maxWidthClass="sm:max-w-md">
+    <BottomSheet
+      open={open}
+      onClose={onClose}
+      title={editingSlot ? `编辑槽位 · ${editingSlot.symbol}` : "新增马丁槽位"}
+      maxWidthClass="sm:max-w-md"
+    >
       <form onSubmit={handleSubmit} className="space-y-3 text-xs">
         <div className="grid grid-cols-2 gap-2">
           <div className="space-y-1 col-span-2">
@@ -78,8 +136,9 @@ export function MartinSlotSheet({ open, onClose, onCreated }: MartinSlotSheetPro
             <input
               placeholder="SOLUSDT"
               value={symbol}
+              disabled={Boolean(editingSlot)}
               onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+              className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono disabled:opacity-60"
             />
           </div>
           <div className="space-y-1">
@@ -130,21 +189,36 @@ export function MartinSlotSheet({ open, onClose, onCreated }: MartinSlotSheetPro
             />
           </div>
         </div>
-        <div className="flex justify-end gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl bg-surface-hover text-gray-700 dark:text-gray-200 font-semibold"
-          >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={createMutation.isPending}
-            className="px-4 py-2 rounded-xl bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
-          >
-            {createMutation.isPending ? "创建中..." : "创建"}
-          </button>
+        <div className="flex items-center justify-between gap-2 pt-1">
+          <div>
+            {editingSlot && canDelete && editingSlot.slot_id !== "default" && (
+              <button
+                type="button"
+                disabled={deleteMutation.isPending}
+                onClick={() => deleteMutation.mutate(editingSlot.slot_id)}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-50 dark:bg-[#f6465d]/15 text-[#e11d48] dark:text-[#f6465d] font-semibold disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>删除</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-gray-700 dark:text-gray-200 font-semibold"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={saveMutation.isPending}
+              className="px-4 py-2 rounded-xl bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
+            >
+              {saveMutation.isPending ? "保存中..." : editingSlot ? "保存" : "创建"}
+            </button>
+          </div>
         </div>
       </form>
     </BottomSheet>

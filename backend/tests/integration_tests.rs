@@ -4539,7 +4539,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     let h_json: Value =
         serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["latest_app_version"], "0.6.2");
+    assert_eq!(h_json["latest_app_version"], "0.7.0");
     assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
 
     // Suppressed: muted category "signal" (even critical)
@@ -8486,6 +8486,328 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
     assert_eq!(closed_out.open_positions_count, 0);
     assert_eq!(closed_out.events.len(), 1);
     assert_eq!(closed_out.events[0].event_type, "CLOSE");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_batch1_core_plugins_copytrade_targets_and_hl_pos() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("batch1.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let state = AppState::build(pool.clone(), test_settings(&db_url));
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // 1. GET /api/v1/plugins marks core modules and omits dead strategy descriptors
+    let list_p = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/plugins")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_p.status(), StatusCode::OK);
+    let pj: Value =
+        serde_json::from_slice(&list_p.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let plist = pj["data"].as_array().unwrap();
+    assert!(!plist.iter().any(|p| p["id"] == "strategy.copytrade"));
+    assert!(!plist.iter().any(|p| p["id"] == "strategy.martin"));
+    let bn = plist.iter().find(|p| p["id"] == "source.binance_lead").unwrap();
+    assert_eq!(bn["core"], true);
+    assert_eq!(bn["ui_scope"], "hidden_core");
+    assert_eq!(bn["enabled"], true);
+
+    // 2. Core module cannot be disabled (HTTP 422), while config updates still succeed (HTTP 200)
+    let disable_bn = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "enabled": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_bn.status(), StatusCode::BAD_REQUEST);
+    let disable_bn_j: Value =
+        serde_json::from_slice(&disable_bn.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(disable_bn_j["code"], 42200);
+
+    let cfg_bn = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "config": { "min_poll_interval_sec": 15 } }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_bn.status(), StatusCode::OK);
+    let cfg_bn_j: Value =
+        serde_json::from_slice(&cfg_bn.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cfg_bn_j["data"]["enabled"], true);
+    assert_eq!(cfg_bn_j["data"]["config"]["min_poll_interval_sec"], 15);
+
+    // 3. PUT /api/v1/copytrade/targets/:trader_id toggles target & DELETE cleans it up
+    let now_str = chrono::Utc::now().to_rfc3339();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'hyperliquid', '0xabc123def4567890abc123def4567890abc123de', 'WhaleA', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let on_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/copytrade/targets/{tid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "enabled": true, "auto_enable_engine": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(on_resp.status(), StatusCode::OK);
+    assert!(state.copytrade.is_trader_target("0xAbC123dEf4567890AbC123dEf4567890AbC123De"));
+
+    let traders_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tj: Value =
+        serde_json::from_slice(&traders_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(tj["data"]["items"][0]["is_copy_target"], true);
+
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/traders/{tid}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    assert!(!state.copytrade.is_trader_target("0xabc123def4567890abc123def4567890abc123de"));
+    assert!(!state
+        .config
+        .snapshot()
+        .binance_target_trader_codes
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("0xabc123def4567890abc123def4567890abc123de")));
+
+    // 4. Hyperliquid parse_clearinghouse_positions emits top-level raw_data["pos"] -> ADD/REDUCE
+    let hl_v1 = json!({
+        "assetPositions": [{
+            "position": {
+                "coin": "BTC",
+                "szi": "1.5",
+                "entryPx": "90000",
+                "unrealizedPnl": "100",
+                "leverage": { "type": "cross", "value": 10 }
+            }
+        }]
+    });
+    let hl_v2 = json!({
+        "assetPositions": [{
+            "position": {
+                "coin": "BTC",
+                "szi": "2.5",
+                "entryPx": "91000",
+                "unrealizedPnl": "150",
+                "leverage": { "type": "cross", "value": 10 }
+            }
+        }]
+    });
+    let p1 = okx_sentinel_backend::collectors::hyperliquid::parse_clearinghouse_positions(&hl_v1);
+    let p2 = okx_sentinel_backend::collectors::hyperliquid::parse_clearinghouse_positions(&hl_v2);
+    assert_eq!(p1[0].raw_data["pos"], "1.5");
+    let mut prev = HashMap::new();
+    prev.insert(
+        p1[0].sub_pos_id.clone(),
+        okx_sentinel_backend::models::TraderPosition {
+            id: 1,
+            trader_id: tid,
+            sub_pos_id: p1[0].sub_pos_id.clone(),
+            inst_id: p1[0].inst_id.clone(),
+            pos_side: p1[0].pos_side.clone(),
+            open_avg_px: p1[0].open_avg_px,
+            open_time: p1[0].open_time,
+            sub_pos_status: "open".to_string(),
+            margin_mode: p1[0].margin_mode.clone(),
+            leverage: p1[0].leverage,
+            raw_data: p1[0].raw_data.clone(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        },
+    );
+    let (evs, _) = ChangeDetector::detect_changes(tid, &prev, &p2);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].event_type, "ADD");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_batch3_symbols_and_non_binance_close_route() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("batch3.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let state = AppState::build(pool.clone(), test_settings(&db_url));
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // 1. Canonical cross-exchange symbol normalizer
+    let aliases = okx_sentinel_backend::config_store::default_stock_token_aliases();
+    assert_eq!(
+        okx_sentinel_backend::services::symbols::to_okx_swap_inst("BTC-PERP"),
+        "BTC-USDT-SWAP"
+    );
+    assert_eq!(
+        okx_sentinel_backend::services::symbols::to_okx_swap_inst("SOL/USDT:USDT"),
+        "SOL-USDT-SWAP"
+    );
+    assert_eq!(
+        okx_sentinel_backend::services::symbols::to_okx_swap_inst("XAUUSD"),
+        "XAU-USDT-SWAP"
+    );
+    assert_eq!(
+        okx_sentinel_backend::services::symbols::to_binance_futures_symbol("kPEPE", &aliases),
+        "1000PEPEUSDT"
+    );
+
+    // 2. Non-Binance venue (venue.okx_swap dry_run) handles OPEN + CLOSE without Binance listing
+    for (id, body) in [
+        ("venue.okx_swap", json!({ "enabled": true, "config": { "dry_run": true } })),
+        ("venue.router", json!({ "enabled": true, "config": { "default_venue": "venue.okx_swap" } })),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/plugins/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let now_str = chrono::Utc::now().to_rfc3339();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'okx', 'TRADER_TEST_1', 'RouterTrader', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Seed an open non-Binance copy position (UNLISTEDUSDT) and close it through execution_router
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side,
+            binance_qty, open_price, leverage, notional_usd, status,
+            created_at, updated_at, is_deleted
+        ) VALUES ('default', ?1, 'sub_unlisted_1', 'UNLISTED-USDT-SWAP', 'UNLISTEDUSDT', 'long', '10', '2.5', 5, '25', 'open', ?2, ?2, 0)
+        "#,
+    )
+    .bind(tid)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let close_ev = okx_sentinel_backend::models::PositionEvent {
+        id: 1,
+        dedup_id: "batch3_close_unlisted_1".to_string(),
+        trader_id: tid,
+        sub_pos_id: "sub_unlisted_1".to_string(),
+        event_type: "CLOSE".to_string(),
+        inst_id: "UNLISTED-USDT-SWAP".to_string(),
+        pos_side: "long".to_string(),
+        trigger_price: Decimal::from_str("2.8").unwrap(),
+        current_price: Some(Decimal::from_str("2.8").unwrap()),
+        pos_size: Some(Decimal::from(10)),
+        raw_data: None,
+        notify_status: "SENT".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: chrono::Utc::now(),
+    };
+    state
+        .copytrade
+        .process_event(&close_ev, "TRADER_TEST_1", "RouterTrader")
+        .await;
+
+    let pos_status: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_positions WHERE trader_id = ?1 AND sub_pos_id = 'sub_unlisted_1' LIMIT 1",
+    )
+    .bind(tid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pos_status, "closed");
+
+    let order_status: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_orders WHERE trader_id = ?1 AND sub_pos_id = 'sub_unlisted_1' AND action = 'CLOSE' LIMIT 1",
+    )
+    .bind(tid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(order_status, "FILLED");
+
+    // 3. Disabling venue.router falls back to venue.binance_futures
+    let disable_router = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/venue.router")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "enabled": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable_router.status(), StatusCode::OK);
+    let resolved = state
+        .execution_router
+        .resolve_venue_id("UNLISTEDUSDT", "okx")
+        .await;
+    assert_eq!(resolved, "venue.binance_futures");
 
     pool.close().await;
 }

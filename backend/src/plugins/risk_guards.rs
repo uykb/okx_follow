@@ -8,7 +8,10 @@ use sqlx::{Row, SqlitePool};
 
 use crate::db::{get_decimal, get_opt_decimal, parse_utc_datetime};
 
-use super::{GuardVerdict, PluginKind, PluginMeta, PluginRegistry, RiskCheckContext, RiskGuardPlugin};
+use super::{
+    GuardVerdict, PluginKind, PluginMeta, PluginRegistry, PluginUiScope, RiskCheckContext,
+    RiskGuardPlugin,
+};
 
 pub struct MartinConflictGuard {
     pool: SqlitePool,
@@ -30,6 +33,8 @@ impl RiskGuardPlugin for MartinConflictGuard {
             version: "1.0.0".to_string(),
             default_enabled: true,
             configurable: true,
+            core: false,
+            ui_scope: PluginUiScope::CopytradeRisk,
         }
     }
 
@@ -175,6 +180,8 @@ impl RiskGuardPlugin for ExposureGuard {
             version: "1.0.0".to_string(),
             default_enabled: true,
             configurable: true,
+            core: false,
+            ui_scope: PluginUiScope::CopytradeRisk,
         }
     }
 
@@ -293,6 +300,8 @@ impl RiskGuardPlugin for DailyLossGuard {
             version: "1.0.0".to_string(),
             default_enabled: true,
             configurable: true,
+            core: false,
+            ui_scope: PluginUiScope::CopytradeRisk,
         }
     }
 

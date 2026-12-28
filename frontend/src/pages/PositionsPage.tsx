@@ -473,7 +473,6 @@ export function PositionsPage() {
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] font-mono text-gray-400 mt-0.5">{g.inst_id}</div>
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold ${
@@ -503,9 +502,6 @@ export function PositionsPage() {
                       </span>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30 shrink-0">
-                    汇总
-                  </span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border">
@@ -611,8 +607,8 @@ export function PositionsPage() {
                                 <button
                                   type="button"
                                   onClick={() => setInspectingRaw(sub.raw_data)}
-                                  title="查看 OKX 原始报文"
-                                  aria-label="查看 OKX 原始报文"
+                                  title="查看原始报文"
+                                  aria-label="查看原始报文"
                                   className="text-gray-400 hover:text-black dark:hover:text-white p-0.5"
                                 >
                                   <FileJson className="w-3.5 h-3.5" />
@@ -649,7 +645,6 @@ export function PositionsPage() {
                     <h2 className="font-extrabold text-base text-gray-900 dark:text-white">
                       {d.instDisplayName}
                     </h2>
-                    <div className="text-[11px] font-mono text-gray-400 mt-0.5">{pos.inst_id}</div>
                     <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-bold ${
@@ -677,8 +672,8 @@ export function PositionsPage() {
                   <button
                     type="button"
                     onClick={() => setInspectingRaw(pos.raw_data)}
-                    title="查看 OKX 原始报文"
-                    aria-label="查看 OKX 原始报文"
+                    title="查看原始报文"
+                    aria-label="查看原始报文"
                     className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-surface-hover text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white border border-surface-border text-[11px] font-medium shrink-0"
                   >
                     <FileJson className="w-3.5 h-3.5" />
@@ -742,7 +737,7 @@ export function PositionsPage() {
       <BottomSheet
         open={!!inspectingRaw}
         onClose={() => setInspectingRaw(null)}
-        title="OKX 原始持仓快照报文"
+        title="原始持仓报文"
         maxWidthClass="sm:max-w-2xl"
       >
         {inspectingRaw && (
@@ -755,7 +750,7 @@ export function PositionsPage() {
                 text={JSON.stringify(inspectingRaw, null, 2)}
                 label="复制 JSON"
                 title="复制原始报文"
-                successMessage="已复制 OKX 原始报文"
+                successMessage="已复制原始报文"
                 className="px-3 py-2 text-xs"
               />
               <button

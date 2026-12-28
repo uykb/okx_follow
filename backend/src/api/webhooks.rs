@@ -60,21 +60,7 @@ fn parse_opt_decimal(v: Option<&Value>) -> Option<Decimal> {
 }
 
 fn normalize_symbol_to_okx_inst(raw: &str) -> String {
-    let s = raw
-        .trim()
-        .to_uppercase()
-        .trim_end_matches(".P")
-        .trim_end_matches("PERP")
-        .replace('/', "");
-    if s.contains("-USDT-SWAP") {
-        return s;
-    }
-    if let Some(base) = s.strip_suffix("USDT") {
-        if !base.is_empty() {
-            return format!("{base}-USDT-SWAP");
-        }
-    }
-    format!("{s}-USDT-SWAP")
+    crate::services::symbols::to_okx_swap_inst(raw)
 }
 
 fn normalize_action_and_side(raw_action: &str, raw_side: Option<&str>) -> Result<(&'static str, &'static str), String> {

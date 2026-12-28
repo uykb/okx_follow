@@ -4,6 +4,7 @@ import { ChevronDown, Puzzle, SlidersHorizontal } from "lucide-react";
 import { api } from "@/lib/api";
 import { PluginItem } from "@/types";
 import { PLUGIN_FIELD_SCHEMAS } from "@/plugins/registry";
+import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 
@@ -12,10 +13,15 @@ interface PluginsSectionProps {
   onToggle: () => void;
 }
 
+const GROUP_ORDER: Array<{ key: string; label: string; match: (p: PluginItem) => boolean }> = [
+  { key: "source", label: "外部信号", match: (p) => p.kind === "signal_source" },
+  { key: "sentinel", label: "市场哨兵", match: (p) => p.kind === "sentinel" },
+  { key: "venue", label: "多通道执行", match: (p) => p.kind === "execution_venue" },
+];
+
 export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
   const queryClient = useQueryClient();
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Record<string, any>>({});
 
   const { data: plugins = [], isLoading } = useQuery({
     queryKey: ["plugins"],
@@ -23,75 +29,36 @@ export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
     enabled: open,
   });
 
-  const updateMutation = useMutation({
-    mutationFn: ({
-      id,
-      enabled,
-      config,
-    }: {
-      id: string;
-      enabled?: boolean;
-      config?: Record<string, any>;
-    }) => api.updatePlugin(id, { enabled, config }),
+  const toggleMutation = useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api.updatePlugin(id, { enabled }),
     onSuccess: (updated) => {
       queryClient.setQueryData<PluginItem[]>(["plugins"], (prev) =>
         (prev || []).map((p) => (p.id === updated.id ? updated : p))
       );
-      queryClient.invalidateQueries({ queryKey: ["riskStatus"] });
-      queryClient.invalidateQueries({ queryKey: ["traders"] });
-      setEditingId(null);
-      emitIsland({ message: `${updated.name} 已更新`, tone: "success", durationMs: 1600 });
+      queryClient.invalidateQueries({ queryKey: ["executionVenues"] });
+      queryClient.invalidateQueries({ queryKey: ["copytradeRisk"] });
+      emitIsland({ message: `${updated.name} 已更新`, tone: "success", durationMs: 1400 });
     },
     onError: (err: any) => {
-      emitIsland({ message: err?.message || "保存失败", tone: "error" });
+      emitIsland({ message: err?.message || "操作失败", tone: "error" });
     },
   });
 
-  const enabledCount = plugins.filter((p) => p.enabled).length;
+  const visiblePlugins = plugins.filter((p) => (p.ui_scope || "extension") === "extension");
+  const enabledCount = visiblePlugins.filter((p) => p.enabled).length;
 
-  const openEditor = (p: PluginItem) => {
-    if (editingId === p.id) {
-      setEditingId(null);
-      return;
-    }
-    const next: Record<string, any> = { ...(p.config || {}) };
-    const fields = PLUGIN_FIELD_SCHEMAS[p.id] || [];
-    for (const f of fields) {
-      if (f.type === "string_list") {
-        next[f.key] = Array.isArray(next[f.key]) ? next[f.key].join(", ") : "";
-      }
-    }
-    setDraft(next);
-    setEditingId(p.id);
-  };
+  const grouped = GROUP_ORDER.map((g) => ({
+    ...g,
+    items: visiblePlugins.filter(g.match),
+  })).filter((g) => g.items.length > 0);
 
-  const handleSave = (p: PluginItem) => {
-    const fields = PLUGIN_FIELD_SCHEMAS[p.id] || [];
-    const payload: Record<string, any> = {};
-    for (const f of fields) {
-      const raw = draft[f.key];
-      if (f.type === "number") {
-        const num = Number(raw);
-        if (!Number.isFinite(num)) {
-          emitIsland({ message: `${f.label} 数值无效`, tone: "error" });
-          return;
-        }
-        payload[f.key] = num;
-      } else if (f.type === "boolean") {
-        payload[f.key] = Boolean(raw);
-      } else if (f.type === "string") {
-        payload[f.key] = String(raw ?? "").trim();
-      } else if (f.type === "string_list") {
-        payload[f.key] = String(raw || "")
-          .split(/[,\s]+/)
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean);
-      } else {
-        payload[f.key] = raw;
-      }
-    }
-    updateMutation.mutate({ id: p.id, config: payload });
-  };
+  const ungrouped = visiblePlugins.filter(
+    (p) => !GROUP_ORDER.some((g) => g.match(p))
+  );
+  if (ungrouped.length > 0) {
+    grouped.push({ key: "other", label: "其他", match: () => true, items: ungrouped });
+  }
 
   return (
     <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
@@ -108,9 +75,9 @@ export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
           <h2 className="text-sm font-bold text-gray-900 dark:text-white truncate">扩展模块</h2>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {plugins.length > 0 && (
+          {visiblePlugins.length > 0 && (
             <span className="px-2 py-0.5 rounded-full text-[11px] font-mono bg-surface-subtle border border-surface-border text-gray-600 dark:text-gray-300">
-              {enabledCount}/{plugins.length}
+              {enabledCount}/{visiblePlugins.length}
             </span>
           )}
           <ChevronDown
@@ -122,124 +89,67 @@ export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
       </button>
 
       {open && (
-        <div className="px-4 pb-4 pt-3 border-t border-surface-border space-y-2">
+        <div className="px-4 pb-4 pt-3 border-t border-surface-border space-y-3">
           {isLoading ? (
             <div className="py-4 text-center text-xs text-gray-400">加载中...</div>
           ) : (
-            plugins.map((p) => {
-              const fields = PLUGIN_FIELD_SCHEMAS[p.id] || [];
-              const hasForm = p.configurable && fields.length > 0;
-              const isEditing = editingId === p.id;
-              return (
-                <div
-                  key={p.id}
-                  className="rounded-xl border border-surface-border bg-surface-subtle/60 px-3 py-2.5 space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
-                      {p.name}
-                    </span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {hasForm && (
-                        <button
-                          type="button"
-                          onClick={() => openEditor(p)}
-                          aria-label={`配置 ${p.name}`}
-                          className={`p-1.5 rounded-lg border transition-colors ${
-                            isEditing
-                              ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
-                              : "border-surface-border bg-surface text-gray-600 dark:text-gray-300 hover:bg-surface-hover"
-                          }`}
-                        >
-                          <SlidersHorizontal className="w-3.5 h-3.5" />
-                        </button>
+            grouped.map((g) => (
+              <div key={g.key} className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-gray-400 px-0.5">{g.label}</div>
+                {g.items.map((p) => {
+                  const hasForm =
+                    p.configurable && (PLUGIN_FIELD_SCHEMAS[p.id] || []).length > 0;
+                  const isEditing = editingId === p.id;
+                  return (
+                    <div
+                      key={p.id}
+                      className="rounded-xl border border-surface-border bg-surface-subtle/60 px-3 py-2.5 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                          {p.name}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {hasForm && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingId(isEditing ? null : p.id)}
+                              aria-label={`配置 ${p.name}`}
+                              className={`p-1.5 rounded-lg border transition-colors ${
+                                isEditing
+                                  ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+                                  : "border-surface-border bg-surface text-gray-600 dark:text-gray-300 hover:bg-surface-hover"
+                              }`}
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {!p.core && (
+                            <MachinedToggle
+                              size="sm"
+                              checked={p.enabled}
+                              disabled={toggleMutation.isPending}
+                              onChange={() =>
+                                toggleMutation.mutate({ id: p.id, enabled: !p.enabled })
+                              }
+                              ariaLabel={p.name}
+                            />
+                          )}
+                        </div>
+                      </div>
+                      {isEditing && (
+                        <div className="pt-2 border-t border-surface-border">
+                          <PluginSchemaForm
+                            plugin={p}
+                            onSaved={() => setEditingId(null)}
+                          />
+                        </div>
                       )}
-                      <MachinedToggle
-                        size="sm"
-                        checked={p.enabled}
-                        disabled={updateMutation.isPending}
-                        onChange={() =>
-                          updateMutation.mutate({ id: p.id, enabled: !p.enabled })
-                        }
-                        ariaLabel={p.name}
-                      />
                     </div>
-                  </div>
-
-                  {isEditing && (
-                    <div className="pt-2 border-t border-surface-border space-y-2">
-                      <div className="grid grid-cols-2 gap-2">
-                        {fields.map((f) => (
-                          <div
-                            key={f.key}
-                            className={
-                              f.type === "string_list" || f.type === "string"
-                                ? "col-span-2 space-y-1"
-                                : "space-y-1"
-                            }
-                          >
-                            <label className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                              {f.label}
-                            </label>
-                            {f.type === "select" ? (
-                              <select
-                                value={String(draft[f.key] ?? "")}
-                                onChange={(e) =>
-                                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }))
-                                }
-                                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface text-xs text-gray-900 dark:text-white"
-                              >
-                                {(f.options || []).map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : f.type === "boolean" ? (
-                              <div className="h-8 flex items-center">
-                                <MachinedToggle
-                                  size="sm"
-                                  checked={Boolean(draft[f.key])}
-                                  onChange={() =>
-                                    setDraft((prev) => ({
-                                      ...prev,
-                                      [f.key]: !prev[f.key],
-                                    }))
-                                  }
-                                  ariaLabel={f.label}
-                                />
-                              </div>
-                            ) : (
-                              <input
-                                type={f.type === "number" ? "number" : "text"}
-                                step={f.step}
-                                min={f.min}
-                                max={f.max}
-                                value={String(draft[f.key] ?? "")}
-                                onChange={(e) =>
-                                  setDraft((prev) => ({ ...prev, [f.key]: e.target.value }))
-                                }
-                                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
-                              />
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          disabled={updateMutation.isPending}
-                          onClick={() => handleSave(p)}
-                          className="px-3 py-1.5 rounded-lg bg-black dark:bg-white text-white dark:text-black text-xs font-semibold disabled:opacity-50"
-                        >
-                          {updateMutation.isPending ? "保存中..." : "保存"}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
       )}

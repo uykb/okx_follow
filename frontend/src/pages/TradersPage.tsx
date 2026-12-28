@@ -14,6 +14,7 @@ import {
 import { Trader, TraderCreatePayload } from "@/types";
 import { formatGMT8DateTime } from "@/lib/date";
 import { BottomSheet } from "@/components/BottomSheet";
+import { TraderRuleSheet } from "@/components/copytrade/TraderRuleSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
@@ -23,6 +24,7 @@ export function TradersPage() {
   const appActive = useAppActive();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [pendingDeleteTrader, setPendingDeleteTrader] = useState<Trader | null>(null);
+  const [editingRuleTrader, setEditingRuleTrader] = useState<Trader | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   const [formData, setFormData] = useState<TraderCreatePayload>({
@@ -99,6 +101,19 @@ export function TradersPage() {
     },
     onError: (err: any) => {
       emitIsland({ message: err.message || "同步失败", tone: "error" });
+    },
+  });
+
+  const followMutation = useMutation({
+    mutationFn: (traderId: number) => api.setCopyTradeTarget(traderId, true),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["traders"] });
+      queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] });
+      queryClient.invalidateQueries({ queryKey: ["copytradeRisk"] });
+      emitIsland({ message: "已加入跟单", tone: "success", durationMs: 1400 });
+    },
+    onError: (err: any) => {
+      emitIsland({ message: err?.message || "操作失败", tone: "error" });
     },
   });
 
@@ -239,26 +254,55 @@ export function TradersPage() {
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-surface-border">
-                <button
-                  onClick={() => syncMutation.mutate(t.id)}
-                  disabled={syncMutation.isPending}
-                  title="立即触发单次同步"
-                  aria-label="立即同步"
-                  className="p-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-200 transition-colors"
-                >
-                  <RefreshCw
-                    className={`w-4 h-4 ${syncMutation.isPending ? "animate-spin" : ""}`}
-                  />
-                </button>
-                <button
-                  onClick={() => setPendingDeleteTrader(t)}
-                  title="移除监控"
-                  aria-label="移除监控"
-                  className="p-2 rounded-lg bg-red-50 dark:bg-[#f6465d]/15 hover:bg-red-100 dark:hover:bg-[#f6465d]/25 text-red-600 dark:text-[#f6465d] transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-surface-border">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  {t.is_copy_target ? (
+                    <button
+                      type="button"
+                      onClick={() => setEditingRuleTrader(t)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30 text-[11px] font-semibold transition-colors hover:opacity-90"
+                    >
+                      <span>跟单中</span>
+                      {t.copy_rule?.enabled && t.copy_rule.notional_multiplier != null && (
+                        <span className="font-mono">{t.copy_rule.notional_multiplier}x</span>
+                      )}
+                      {t.copy_rule?.enabled && t.copy_rule.reverse_copy && <span>反向</span>}
+                      {t.copy_rule?.enabled && t.copy_rule.take_profit_pct != null && (
+                        <span className="font-mono">TP{t.copy_rule.take_profit_pct}%</span>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={followMutation.isPending}
+                      onClick={() => followMutation.mutate(t.id)}
+                      className="inline-flex items-center px-2.5 py-1 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-700 dark:text-gray-200 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                    >
+                      跟单
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => syncMutation.mutate(t.id)}
+                    disabled={syncMutation.isPending}
+                    title="立即触发单次同步"
+                    aria-label="立即同步"
+                    className="p-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-200 transition-colors"
+                  >
+                    <RefreshCw
+                      className={`w-4 h-4 ${syncMutation.isPending ? "animate-spin" : ""}`}
+                    />
+                  </button>
+                  <button
+                    onClick={() => setPendingDeleteTrader(t)}
+                    title="移除监控"
+                    aria-label="移除监控"
+                    className="p-2 rounded-lg bg-red-50 dark:bg-[#f6465d]/15 hover:bg-red-100 dark:hover:bg-[#f6465d]/25 text-red-600 dark:text-[#f6465d] transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             </div>
           ))
@@ -425,6 +469,12 @@ export function TradersPage() {
           </div>
         )}
       </BottomSheet>
+
+      <TraderRuleSheet
+        open={Boolean(editingRuleTrader)}
+        onClose={() => setEditingRuleTrader(null)}
+        trader={editingRuleTrader}
+      />
     </div>
   );
 }

@@ -13,6 +13,7 @@ use sqlx::Row;
 
 use crate::{
     api::auth::{extract_client_ip, record_audit_log, AuthSession},
+    config_store::{upsert_pretty_config, CopyTradeStrategyConfig, KEY_COPYTRADE_STRATEGY},
     db::row_to_trader,
     error::AppError,
     models::{
@@ -255,6 +256,14 @@ async fn list_traders(
 
     let runtimes = state.scheduler.get_all_runtimes().await;
     let bn_modes = state.binance_lead.get_ledger_modes().await;
+    let target_codes = state.config.snapshot().binance_target_trader_codes.clone();
+    let rules_map: HashMap<i64, crate::services::rules::TraderCopyRule> = state
+        .rules
+        .list_trader_rules()
+        .await
+        .into_iter()
+        .map(|r| (r.trader_id, r))
+        .collect();
     let items = traders
         .into_iter()
         .map(|t| {
@@ -264,11 +273,17 @@ async fn list_traders(
             } else {
                 None
             };
+            let is_copy_target = target_codes
+                .iter()
+                .any(|c| c.trim().eq_ignore_ascii_case(t.unique_code.trim()));
+            let copy_rule = rules_map.get(&t.id).cloned();
             TraderListItemDTO {
                 active_position_count: *pos_counts.get(&t.id).unwrap_or(&0),
                 poll_tier: rt.map(|r| r.tier.clone()),
                 effective_poll_interval: rt.map(|r| r.effective_interval_sec),
                 source_mode,
+                is_copy_target,
+                copy_rule,
                 id: t.id,
                 slot_no: t.slot_no,
                 exchange: t.exchange,
@@ -415,6 +430,31 @@ async fn delete_trader(
     state.scheduler.remove_trader_job(trader_id).await;
     if del_exchange == "binance_lead" {
         state.binance_lead.clear_ledger(&del_code).await;
+    }
+    let _ = state.rules.delete_trader_rule(trader_id).await;
+    let before_cfg = state.config.snapshot();
+    if before_cfg
+        .binance_target_trader_codes
+        .iter()
+        .any(|c| c.trim().eq_ignore_ascii_case(del_code.trim()))
+    {
+        let mut st = CopyTradeStrategyConfig::from_settings(&before_cfg);
+        st.target_trader_codes
+            .retain(|c| !c.trim().eq_ignore_ascii_case(del_code.trim()));
+        let norm = st.normalized();
+        if upsert_pretty_config(
+            &state.pool,
+            KEY_COPYTRADE_STRATEGY,
+            &norm,
+            false,
+            &session.username,
+        )
+        .await
+        .is_ok()
+        {
+            let _ = state.config.reload_from_db(&state.pool).await;
+            state.emit_state_delta("copytrade", "updated", None);
+        }
     }
 
     let ip = extract_client_ip(&headers);

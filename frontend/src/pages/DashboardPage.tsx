@@ -11,9 +11,8 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import { formatGMT8DateTime, formatGMT8Time } from "@/lib/date";
+import { formatGMT8DateTime } from "@/lib/date";
 import { RollingNumber } from "@/components/motion/RollingNumber";
-import { CopyActionButton } from "@/components/motion/CopyActionButton";
 
 export function DashboardPage() {
   const appActive = useAppActive();
@@ -39,6 +38,12 @@ export function DashboardPage() {
     staleTime: 30_000,
   });
 
+  const { data: martinSlots = [] } = useQuery({
+    queryKey: ["martinSlots"],
+    queryFn: api.getMartinSlots,
+    refetchInterval: appActive ? 5000 : false,
+  });
+
   const traders = tradersData?.items || [];
   const totalTraders = snapshot?.traders.total ?? traders.length;
   const activeTraderCount =
@@ -48,6 +53,12 @@ export function DashboardPage() {
     traders.reduce((acc, cur) => acc + (cur.active_position_count || 0), 0);
   const ctSnap = snapshot?.copytrade;
   const martinSnap = snapshot?.martin;
+  const martinActiveSlots = martinSlots.filter((s) => !s.paused).length;
+  const martinTotalUpl = martinSlots.reduce(
+    (sum, s) => sum + (s.has_position ? s.unrealized_pnl : 0),
+    0
+  );
+  const martinHasPos = martinSlots.some((s) => s.has_position);
   const metricsSnap = snapshot?.metrics;
   const recentEvents = eventsData?.items || [];
 
@@ -177,19 +188,31 @@ export function DashboardPage() {
               </div>
               <div
                 className={`mt-0.5 text-xl sm:text-2xl font-extrabold font-mono leading-tight tracking-tight truncate ${
-                  martinSnap && martinSnap.filled_levels > 0
+                  martinHasPos
+                    ? martinTotalUpl >= 0
+                      ? "text-[#008a52] dark:text-[#00c076]"
+                      : "text-[#f6465d]"
+                    : martinSnap && martinSnap.filled_levels > 0
                     ? martinSnap.unrealized_pnl >= 0
                       ? "text-[#008a52] dark:text-[#00c076]"
                       : "text-[#f6465d]"
                     : "text-gray-900 dark:text-white"
                 }`}
               >
-                {martinSnap && martinSnap.filled_levels > 0 ? (
+                {martinHasPos ? (
+                  <RollingNumber
+                    value={martinTotalUpl}
+                    format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}U`}
+                    flashOnChange
+                  />
+                ) : martinSnap && martinSnap.filled_levels > 0 ? (
                   <RollingNumber
                     value={martinSnap.unrealized_pnl}
                     format={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}U`}
                     flashOnChange
                   />
+                ) : martinSlots.length > 0 ? (
+                  `${martinActiveSlots}/${martinSlots.length}`
                 ) : martinSnap ? (
                   `#${martinSnap.cycle_count}`
                 ) : (
@@ -198,11 +221,15 @@ export function DashboardPage() {
               </div>
             </div>
           </div>
-          {martinSnap && (
+          {martinSlots.length > 0 ? (
+            <span className="px-2 py-0.5 rounded-md bg-surface-subtle border border-surface-border text-[11px] font-mono font-semibold text-gray-500 dark:text-gray-400 shrink-0">
+              {martinActiveSlots}/{martinSlots.length}槽
+            </span>
+          ) : martinSnap ? (
             <span className="px-2 py-0.5 rounded-md bg-surface-subtle border border-surface-border text-[11px] font-mono font-semibold text-gray-500 dark:text-gray-400 shrink-0">
               {martinSnap.filled_levels}/{martinSnap.max_levels}
             </span>
-          )}
+          ) : null}
         </Link>
       </div>
 
@@ -267,114 +294,29 @@ export function DashboardPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-          <div className="p-4 border-b border-surface-border flex items-center justify-between bg-surface-subtle">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-bold text-gray-900 dark:text-white">交易员</h2>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-surface border border-surface-border text-gray-500 dark:text-gray-400">
-                {totalTraders}
-              </span>
-            </div>
-            <Link
-              to="/traders"
-              className="text-xs text-black dark:text-white font-semibold hover:underline"
-            >
-              管理 &rarr;
-            </Link>
+      <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden flex flex-col">
+        <div className="p-4 border-b border-surface-border flex items-center justify-between bg-surface-subtle">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[#00c076] animate-pulse" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white">最新事件</h2>
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-surface border border-surface-border text-gray-500 dark:text-gray-400">
+              {eventsData?.total ?? 0}
+            </span>
           </div>
-
-          <div className="divide-y divide-surface-border">
-            {traders.length === 0 ? (
-              <div className="p-8 text-center text-gray-500 dark:text-gray-400 text-sm">
-                暂未添加监控交易员，请前往「交易员管理」输入 uniqueCode 进行添加。
-              </div>
-            ) : (
-              traders.map((trader) => (
-                <div
-                  key={trader.id}
-                  className="p-3 md:p-4 hover:bg-surface-hover/60 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-gray-900 dark:text-white text-sm">
-                        {trader.nick_name || trader.unique_code}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-surface-hover text-gray-700 dark:text-gray-300 border border-surface-border">
-                        {trader.exchange}
-                      </span>
-                      {trader.is_active ? (
-                        <span
-                          className="inline-block w-2 h-2 rounded-full bg-crypto-long shadow-[0_0_4px_#00c076]"
-                          title="轮询中"
-                        />
-                      ) : (
-                        <span
-                          className="inline-block w-2 h-2 rounded-full bg-gray-400 dark:bg-gray-600"
-                          title="已暂停"
-                        />
-                      )}
-                    </div>
-                    <div className="text-xs text-gray-500 dark:text-gray-400 font-mono flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span className="inline-flex items-center gap-1 break-all">
-                        <span>Code: {trader.unique_code}</span>
-                        <CopyActionButton
-                          text={trader.unique_code}
-                          iconOnly
-                          title="复制交易员代码"
-                          successMessage="已复制交易员代码"
-                        />
-                      </span>
-                      <span>周期: {trader.poll_interval}s</span>
-                      <span>心跳: {formatGMT8Time(trader.last_polled_at, "等待首轮")}</span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between sm:justify-end gap-3 pt-2 sm:pt-0 border-t sm:border-t-0 border-surface-border">
-                    <div className="text-left sm:text-right">
-                      <span className="text-[11px] text-gray-400 block sm:inline sm:mr-1">
-                        持仓
-                      </span>
-                      <span className="text-base font-extrabold font-mono text-gray-900 dark:text-white">
-                        {trader.active_position_count || 0}
-                      </span>
-                    </div>
-                    <Link
-                      to={`/positions?traderId=${trader.id}`}
-                      className="px-3 py-1.5 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-xs font-semibold text-gray-800 dark:text-gray-200 border border-surface-border transition-colors"
-                    >
-                      持仓 &rarr;
-                    </Link>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          <Link
+            to="/logs"
+            className="text-xs text-black dark:text-white font-semibold hover:underline"
+          >
+            全部 &rarr;
+          </Link>
         </div>
 
-        <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden flex flex-col">
-          <div className="p-4 border-b border-surface-border flex items-center justify-between bg-surface-subtle">
-            <div className="flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-[#00c076] animate-pulse" />
-              <h2 className="text-sm font-bold text-gray-900 dark:text-white">最新事件</h2>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-surface border border-surface-border text-gray-500 dark:text-gray-400">
-                {eventsData?.total ?? 0}
-              </span>
+        <div className="p-4 space-y-2.5 flex-1 overflow-y-auto">
+          {recentEvents.length === 0 ? (
+            <div className="p-8 text-center text-gray-500 dark:text-gray-400 text-sm">
+              暂无变动事件
             </div>
-            <Link
-              to="/logs"
-              className="text-xs text-black dark:text-white font-semibold hover:underline"
-            >
-              全部 &rarr;
-            </Link>
-          </div>
-
-          <div className="p-4 space-y-2.5 flex-1 overflow-y-auto">
-            {recentEvents.length === 0 ? (
-              <div className="p-8 text-center text-gray-500 dark:text-gray-400 text-sm">
-                暂无变动事件。当交易员新开仓或平仓时，事件将毫秒级在此呈现。
-              </div>
-            ) : (
+          ) : (
               recentEvents.map((event) => {
                 const isLong = event.pos_side.toLowerCase() === "long";
                 return (
@@ -444,7 +386,6 @@ export function DashboardPage() {
                 );
               })
             )}
-          </div>
         </div>
       </div>
     </div>

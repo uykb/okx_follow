@@ -27,10 +27,12 @@ export function PriceAlertsSheet({
   const [note, setNote] = useState("");
 
   useEffect(() => {
-    if (open && !targetPrice && currentPrice && currentPrice > 0) {
+    if (open && currentPrice && currentPrice > 0) {
       setTargetPrice(String(Number(currentPrice.toPrecision(6))));
+    } else if (open) {
+      setTargetPrice("");
     }
-  }, [open, currentPrice, targetPrice]);
+  }, [open, symbol, currentPrice]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -42,7 +44,7 @@ export function PriceAlertsSheet({
       }),
     onSuccess: () => {
       setNote("");
-      void qc.invalidateQueries({ queryKey: ["priceAlerts", symbol] });
+      void qc.invalidateQueries({ queryKey: ["priceAlerts"] });
       emitIsland({ message: "已添加价格警报", tone: "success", durationMs: 1600 });
     },
     onError: (err: Error) => {
@@ -53,7 +55,7 @@ export function PriceAlertsSheet({
   const deleteMutation = useMutation({
     mutationFn: (id: number) => api.deletePriceAlert(id),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["priceAlerts", symbol] });
+      void qc.invalidateQueries({ queryKey: ["priceAlerts"] });
     },
   });
 

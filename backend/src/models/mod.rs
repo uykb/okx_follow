@@ -65,6 +65,9 @@ pub struct TraderListItemDTO {
     pub effective_poll_interval: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_mode: Option<String>,
+    pub is_copy_target: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_rule: Option<crate::services::rules::TraderCopyRule>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

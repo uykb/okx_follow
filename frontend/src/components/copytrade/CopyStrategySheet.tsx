@@ -1,0 +1,453 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus, SlidersHorizontal, X } from "lucide-react";
+import { api } from "@/lib/api";
+import { CopyRuleConfig, PluginItem, Trader } from "@/types";
+import { BottomSheet } from "@/components/BottomSheet";
+import { TraderRulesPanel } from "@/components/TraderRulesPanel";
+import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
+import { MachinedToggle } from "@/components/motion/MachinedToggle";
+import { emitIsland } from "@/components/motion/DynamicIsland";
+
+interface CopyStrategySheetProps {
+  open: boolean;
+  onClose: () => void;
+  traders: Trader[];
+  copyRules?: CopyRuleConfig;
+}
+
+export function CopyStrategySheet({
+  open,
+  onClose,
+  traders,
+  copyRules,
+}: CopyStrategySheetProps) {
+  const queryClient = useQueryClient();
+  const [tab, setTab] = useState<"params" | "rules" | "venues">("params");
+  const [ruleSub, setRuleSub] = useState<"global" | "trader">("global");
+  const [editingVenuePlugin, setEditingVenuePlugin] = useState<string | null>(null);
+
+  // Strategy params
+  const [multiplier, setMultiplier] = useState("1");
+  const [marginType, setMarginType] = useState("CROSSED");
+  const [leverageCaps, setLeverageCaps] = useState("");
+  const [maxOpenAge, setMaxOpenAge] = useState("60");
+  const [maxAddMult, setMaxAddMult] = useState("3");
+
+  // Global rule chips
+  const [dirFilter, setDirFilter] = useState("BOTH");
+  const [whitelist, setWhitelist] = useState<string[]>([]);
+  const [blacklist, setBlacklist] = useState<string[]>([]);
+  const [whiteInput, setWhiteInput] = useState("");
+  const [blackInput, setBlackInput] = useState("");
+
+  const { data: sysCfg } = useQuery({
+    queryKey: ["systemConfig"],
+    queryFn: api.getSystemConfig,
+    enabled: open && tab === "params",
+  });
+
+  const { data: venuesData } = useQuery({
+    queryKey: ["executionVenues"],
+    queryFn: api.getExecutionVenues,
+    enabled: open && tab === "venues",
+  });
+
+  const { data: plugins = [] } = useQuery({
+    queryKey: ["plugins"],
+    queryFn: api.getPlugins,
+    enabled: open && tab === "venues",
+  });
+
+  useEffect(() => {
+    const st = sysCfg?.copytrade_strategy;
+    if (!st) return;
+    setMultiplier(String(st.notional_multiplier ?? 1));
+    setMarginType(st.margin_type || "CROSSED");
+    setLeverageCaps(
+      Object.entries(st.symbol_leverage_caps || {})
+        .map(([k, v]) => `${k}:${v}`)
+        .join(",")
+    );
+    setMaxOpenAge(String(st.max_open_age_sec ?? 60));
+    setMaxAddMult(String(st.max_add_multiplier ?? 3));
+  }, [sysCfg]);
+
+  useEffect(() => {
+    if (!open || !copyRules) return;
+    setDirFilter(copyRules.direction_filter || "BOTH");
+    setWhitelist(copyRules.symbol_whitelist || []);
+    setBlacklist(copyRules.symbol_blacklist || []);
+  }, [open, copyRules]);
+
+  const saveParamsMutation = useMutation({
+    mutationFn: () =>
+      api.updateSystemConfig({
+        copytrade_strategy: {
+          notional_multiplier: Number(multiplier) || 1,
+          margin_type: marginType,
+          symbol_leverage_caps_text: leverageCaps.trim(),
+          max_open_age_sec: Number(maxOpenAge) || 60,
+          max_add_multiplier: Number(maxAddMult) || 3,
+        },
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] });
+      queryClient.invalidateQueries({ queryKey: ["systemConfig"] });
+      emitIsland({ message: "参数已保存", tone: "success", durationMs: 1400 });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: err.message || "保存失败", tone: "error" });
+    },
+  });
+
+  const saveRulesMutation = useMutation({
+    mutationFn: () =>
+      api.updateCopyTradeRules({
+        direction_filter: dirFilter,
+        symbol_whitelist: whitelist,
+        symbol_blacklist: blacklist,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["copytradeRules"] });
+      queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] });
+      emitIsland({ message: "规则已保存", tone: "success", durationMs: 1400 });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: err.message || "保存失败", tone: "error" });
+    },
+  });
+
+  const togglePluginMutation = useMutation({
+    mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
+      api.updatePlugin(id, { enabled }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<PluginItem[]>(["plugins"], (prev) =>
+        (prev || []).map((p) => (p.id === updated.id ? updated : p))
+      );
+      queryClient.invalidateQueries({ queryKey: ["executionVenues"] });
+      emitIsland({ message: `${updated.name} 已更新`, tone: "success", durationMs: 1400 });
+    },
+  });
+
+  const addChip = (kind: "white" | "black") => {
+    const raw = kind === "white" ? whiteInput : blackInput;
+    const tokens = raw
+      .split(/[\s,，]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (tokens.length === 0) return;
+    if (kind === "white") {
+      setWhitelist((prev) => Array.from(new Set([...prev, ...tokens])));
+      setWhiteInput("");
+    } else {
+      setBlacklist((prev) => Array.from(new Set([...prev, ...tokens])));
+      setBlackInput("");
+    }
+  };
+
+  const venuePlugins = plugins.filter((p) => p.kind === "execution_venue");
+
+  return (
+    <BottomSheet open={open} onClose={onClose} title="跟单配置" maxWidthClass="sm:max-w-md">
+      <div className="space-y-3 text-xs">
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface-subtle border border-surface-border">
+          {(
+            [
+              { id: "params", label: "参数" },
+              { id: "rules", label: "规则" },
+              { id: "venues", label: "通道" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`py-1.5 rounded-lg font-semibold transition-colors ${
+                tab === t.id
+                  ? "bg-black text-white dark:bg-white dark:text-black"
+                  : "text-gray-500 dark:text-gray-400"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {tab === "params" && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-gray-500">名义倍率</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  value={multiplier}
+                  onChange={(e) => setMultiplier(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </label>
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-gray-500">保证金模式</span>
+                <select
+                  value={marginType}
+                  onChange={(e) => setMarginType(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface"
+                >
+                  <option value="CROSSED">全仓 (CROSSED)</option>
+                  <option value="ISOLATED">逐仓 (ISOLATED)</option>
+                </select>
+              </label>
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-gray-500">开仓时效 (s)</span>
+                <input
+                  type="number"
+                  min="5"
+                  value={maxOpenAge}
+                  onChange={(e) => setMaxOpenAge(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </label>
+              <label className="space-y-1 block">
+                <span className="text-[11px] text-gray-500">加仓倍率上限</span>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  value={maxAddMult}
+                  onChange={(e) => setMaxAddMult(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </label>
+              <label className="col-span-2 space-y-1 block">
+                <span className="text-[11px] text-gray-500">币种杠杆上限</span>
+                <input
+                  type="text"
+                  placeholder="BTCUSDT:20, ETHUSDT:15"
+                  value={leverageCaps}
+                  onChange={(e) => setLeverageCaps(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </label>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={saveParamsMutation.isPending}
+                onClick={() => saveParamsMutation.mutate()}
+                className="px-4 py-2 rounded-xl bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
+              >
+                {saveParamsMutation.isPending ? "保存中..." : "保存"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === "rules" && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { id: "global", label: "全局" },
+                  { id: "trader", label: "单交易员" },
+                ] as const
+              ).map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setRuleSub(r.id)}
+                  className={`py-1.5 rounded-lg border font-semibold ${
+                    ruleSub === r.id
+                      ? "bg-surface text-gray-900 dark:text-white border-black dark:border-white"
+                      : "bg-surface-subtle text-gray-500 border-surface-border"
+                  }`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+
+            {ruleSub === "global" ? (
+              <div className="space-y-3">
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: "BOTH", label: "双向" },
+                      { id: "LONG_ONLY", label: "仅多" },
+                      { id: "SHORT_ONLY", label: "仅空" },
+                    ] as const
+                  ).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setDirFilter(d.id)}
+                      className={`py-1.5 rounded-lg border font-semibold ${
+                        dirFilter === d.id
+                          ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                          : "bg-surface-subtle text-gray-600 dark:text-gray-300 border-surface-border"
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-gray-500 block">黑名单</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {blacklist.map((sym) => (
+                      <span
+                        key={sym}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] dark:bg-[#f6465d]/15 dark:text-[#f6465d] font-mono text-[11px]"
+                      >
+                        {sym}
+                        <button
+                          type="button"
+                          onClick={() => setBlacklist((p) => p.filter((x) => x !== sym))}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={blackInput}
+                      onChange={(e) => setBlackInput(e.target.value)}
+                      placeholder="DOGEUSDT"
+                      className="flex-1 h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addChip("black")}
+                      className="px-2.5 rounded-lg border border-surface-border bg-surface"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <span className="text-[11px] text-gray-500 block">白名单</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {whitelist.map((sym) => (
+                      <span
+                        key={sym}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] font-mono text-[11px]"
+                      >
+                        {sym}
+                        <button
+                          type="button"
+                          onClick={() => setWhitelist((p) => p.filter((x) => x !== sym))}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={whiteInput}
+                      onChange={(e) => setWhiteInput(e.target.value)}
+                      placeholder="BTCUSDT"
+                      className="flex-1 h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addChip("white")}
+                      className="px-2.5 rounded-lg border border-surface-border bg-surface"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={saveRulesMutation.isPending}
+                    onClick={() => saveRulesMutation.mutate()}
+                    className="px-4 py-2 rounded-xl bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
+                  >
+                    {saveRulesMutation.isPending ? "保存中..." : "保存"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <TraderRulesPanel traders={traders} />
+            )}
+          </div>
+        )}
+
+        {tab === "venues" && (
+          <div className="space-y-2 max-h-[55vh] overflow-y-auto">
+            {venuesData?.venues && venuesData.venues.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pb-1">
+                {venuesData.venues.map((v) => (
+                  <span
+                    key={v.id}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                      v.enabled
+                        ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
+                        : "bg-surface-subtle text-gray-400 border-surface-border"
+                    }`}
+                  >
+                    {v.id.replace("venue.", "")}
+                  </span>
+                ))}
+              </div>
+            )}
+            {venuePlugins.map((p) => {
+              const isEditing = editingVenuePlugin === p.id;
+              return (
+                <div
+                  key={p.id}
+                  className="rounded-xl border border-surface-border bg-surface-subtle/60 px-3 py-2.5 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-gray-900 dark:text-white truncate">
+                      {p.name}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setEditingVenuePlugin(isEditing ? null : p.id)}
+                        className={`p-1.5 rounded-lg border ${
+                          isEditing
+                            ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+                            : "border-surface-border bg-surface text-gray-600 dark:text-gray-300"
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                      {!p.core && (
+                        <MachinedToggle
+                          size="sm"
+                          checked={p.enabled}
+                          disabled={togglePluginMutation.isPending}
+                          onChange={() =>
+                            togglePluginMutation.mutate({ id: p.id, enabled: !p.enabled })
+                          }
+                          ariaLabel={p.name}
+                        />
+                      )}
+                    </div>
+                  </div>
+                  {isEditing && (
+                    <div className="pt-2 border-t border-surface-border">
+                      <PluginSchemaForm
+                        plugin={p}
+                        onSaved={() => setEditingVenuePlugin(null)}
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </BottomSheet>
+  );
+}

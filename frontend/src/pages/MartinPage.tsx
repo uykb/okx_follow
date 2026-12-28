@@ -25,7 +25,6 @@ import { PriceAlertsSheet } from "@/components/PriceAlertsSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
-import { GlassPopover } from "@/components/motion/GlassPopover";
 import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import {
   AlertTriangle,
@@ -38,7 +37,7 @@ import {
   Plus,
   PowerOff,
   RefreshCw,
-  ShieldCheck,
+  SlidersHorizontal,
 } from "lucide-react";
 
 type MartinConfirmAction = "pause" | "resume" | "emergency_close";
@@ -291,6 +290,7 @@ export function MartinPage() {
   const [activeSlot, setActiveSlot] = useState("default");
   const [showBacktest, setShowBacktest] = useState(false);
   const [showNewSlot, setShowNewSlot] = useState(false);
+  const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [showPriceAlerts, setShowPriceAlerts] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
@@ -374,7 +374,7 @@ export function MartinPage() {
     mutationFn: async () => {
       const auth = await confirmBiometricIfEnabled(
         "紧急平仓马丁策略",
-        "高危操作：请验证身份以撤单并市价全平 HYPEUSDT"
+        `高危操作：请验证身份以撤单并市价全平 ${activeSymbol}`
       );
       if (!auth.authenticated) {
         throw new Error(auth.reason || "身份验证未通过");
@@ -697,10 +697,9 @@ export function MartinPage() {
     },
     emergency_close: {
       title: "高危操作确认：一键平仓并撤单",
-      description:
-        "将立即撤销所有 HYPEUSDT 马丁挂单，并以市价全平当前 HYPEUSDT 持仓，同时自动暂停马丁策略（不影响 OKX 跟单标的）。",
+      description: `将立即撤销所有 ${activeSymbol} 马丁挂单，并以市价全平当前 ${activeSymbol} 持仓，同时自动暂停马丁策略。`,
       confirmLabel: "确认立即平仓撤单",
-      requireCheckbox: "我已知晓风险，确认立即撤销 HYPEUSDT 挂单并市价全平",
+      requireCheckbox: `我已知晓风险，确认立即撤销 ${activeSymbol} 挂单并市价全平`,
       danger: true,
       isPending: emergencyCloseMutation.isPending,
       onConfirm: () => emergencyCloseMutation.mutate(),
@@ -762,21 +761,6 @@ export function MartinPage() {
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 text-xs">
             <button
               type="button"
-              onClick={() => setShowPriceAlerts(true)}
-              title="价格警报"
-              aria-label="价格警报"
-              className="relative inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
-            >
-              <Bell className="w-4 h-4" />
-              {priceAlerts.length > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-500 text-white text-[9px] font-mono font-bold flex items-center justify-center">
-                  {priceAlerts.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
               onClick={() => setShowBacktest(true)}
               title="回测"
               aria-label="回测"
@@ -784,27 +768,6 @@ export function MartinPage() {
             >
               <FlaskConical className="w-4 h-4" />
             </button>
-
-            <GlassPopover
-              align="end"
-              ariaLabel="隔离状态"
-              trigger={
-                <span
-                  title="策略隔离"
-                  className="inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg bg-[#eafaf3] dark:bg-[#00c076]/15 border border-[#a3e9cb] dark:border-[#00c076]/30 text-[#008a52] dark:text-[#00c076] cursor-pointer transition-transform active:scale-95"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                </span>
-              }
-              content={
-                <div className="space-y-1 text-[11px] font-mono text-gray-700 dark:text-gray-200">
-                  <div className="font-sans font-bold text-[#008a52] dark:text-[#00c076]">
-                    {state?.symbol || "HYPEUSDT"} 隔离
-                  </div>
-                  <div>前缀 martin_</div>
-                </div>
-              }
-            />
 
             <button
               type="button"
@@ -877,25 +840,49 @@ export function MartinPage() {
           })}
           <button
             type="button"
-            onClick={() => setShowNewSlot(true)}
+            onClick={() => {
+              setEditingSlotId(null);
+              setShowNewSlot(true);
+            }}
             aria-label="新增槽位"
             className="inline-flex items-center justify-center w-6 h-6 rounded-full border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300 shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
+          {slots.some((s) => s.slot_id === activeSlot) && (
+            <button
+              type="button"
+              onClick={() => setEditingSlotId(activeSlot)}
+              aria-label="编辑当前槽位"
+              title="编辑槽位"
+              className="inline-flex items-center justify-center w-6 h-6 rounded-full border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300 shrink-0"
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+            </button>
+          )}
         </div>
       </div>
 
       <MartinBacktestSheet
         open={showBacktest}
         onClose={() => setShowBacktest(false)}
-        defaultSymbol={state?.symbol || "HYPEUSDT"}
+        defaultSymbol={activeSymbol}
         defaultConfig={state?.config}
       />
       <MartinSlotSheet
-        open={showNewSlot}
-        onClose={() => setShowNewSlot(false)}
+        open={showNewSlot || Boolean(editingSlotId)}
+        onClose={() => {
+          setShowNewSlot(false);
+          setEditingSlotId(null);
+        }}
         onCreated={(id) => setActiveSlot(id)}
+        editingSlot={editingSlotId ? slots.find((s) => s.slot_id === editingSlotId) ?? null : null}
+        canDelete={slots.length > 1}
+        onDeleted={(deletedId) => {
+          if (activeSlot === deletedId) {
+            setActiveSlot("default");
+          }
+        }}
       />
       <PriceAlertsSheet
         open={showPriceAlerts}
@@ -990,7 +977,7 @@ export function MartinPage() {
           </div>
         ) : (
           <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            当前暂无 HYPEUSDT 持仓，系统将在空闲且非冷却状态下自动发起首仓。
+            暂无 {activeSymbol} 持仓
           </div>
         )}
       </div>
@@ -1121,19 +1108,35 @@ export function MartinPage() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={async () => {
-                await refetchKlines();
-                emitIsland({ message: `已刷新 ${interval} K 线`, tone: "info", durationMs: 1500 });
-              }}
-              disabled={fetchingKlines}
-              title="刷新 K 线"
-              aria-label="刷新 K 线"
-              className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowPriceAlerts(true)}
+                title="价格警报"
+                aria-label="价格警报"
+                className="relative inline-flex items-center justify-center w-8 h-8 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                {priceAlerts.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-500 text-white text-[9px] font-mono font-bold flex items-center justify-center">
+                    {priceAlerts.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await refetchKlines();
+                  emitIsland({ message: `已刷新 ${interval} K 线`, tone: "info", durationMs: 1500 });
+                }}
+                disabled={fetchingKlines}
+                title="刷新 K 线"
+                aria-label="刷新 K 线"
+                className="inline-flex items-center justify-center w-8 h-8 shrink-0 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${fetchingKlines ? "animate-spin" : ""}`} />
+              </button>
+            </div>
           </div>
 
           {/* Row 2: Interval selector */}

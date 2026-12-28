@@ -20,6 +20,8 @@ export interface Trader {
   poll_tier?: "burst" | "normal" | "eco" | "fixed" | string;
   effective_poll_interval?: number;
   source_mode?: "positions" | "shadow_ledger" | "drift" | string;
+  is_copy_target?: boolean;
+  copy_rule?: TraderCopyRule | null;
 }
 
 export interface TraderCreatePayload {
@@ -141,6 +143,9 @@ export interface CopyTradePosition {
   sl_pct?: string | null;
   tp_price?: string | null;
   sl_price?: string | null;
+  trader_slot_no?: number | null;
+  trader_nick_name?: string | null;
+  trader_exchange?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -148,6 +153,9 @@ export interface CopyTradePosition {
 export interface CopyTradeOrder {
   id: number;
   trader_id: number;
+  trader_slot_no?: number | null;
+  trader_nick_name?: string | null;
+  trader_exchange?: string | null;
   sub_pos_id: string;
   action: string;
   binance_symbol: string;
@@ -680,6 +688,8 @@ export interface PluginItem {
   version: string;
   enabled: boolean;
   configurable: boolean;
+  core?: boolean;
+  ui_scope?: string;
   config: Record<string, any>;
 }
 

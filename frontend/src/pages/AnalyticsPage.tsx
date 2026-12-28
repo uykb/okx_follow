@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { DailyPnlPoint, TraderDimensionScores } from "@/types";
 
@@ -105,16 +104,6 @@ export function AnalyticsPage() {
     queryFn: () => api.getTraderScores(days),
   });
 
-  const {
-    data: funding,
-    isFetching: fetchingFunding,
-    refetch: refetchFunding,
-  } = useQuery({
-    queryKey: ["fundingRates"],
-    queryFn: () => api.getFundingRates(10),
-    staleTime: 30_000,
-  });
-
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-end gap-1.5">
@@ -216,61 +205,45 @@ export function AnalyticsPage() {
         ))}
       </div>
 
-      <div className="bg-surface rounded-xl border border-surface-border p-4 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-gray-900 dark:text-white">
-            <span>资金费率哨兵</span>
-            {funding && funding.extreme_count > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15">
-                {funding.extreme_count}
+      {overview?.symbol_breakdown && overview.symbol_breakdown.length > 0 && (
+        <div className="bg-surface rounded-xl border border-surface-border p-4 space-y-2">
+          <div className="flex items-center justify-between text-xs font-semibold text-gray-900 dark:text-white">
+            <span>标的归因</span>
+            {overview.latency_p50_ms != null && overview.latency_p95_ms != null && (
+              <span className="font-mono text-[11px] text-gray-400">
+                P50 {Math.round(overview.latency_p50_ms)}ms / P95 {Math.round(overview.latency_p95_ms)}ms
               </span>
             )}
           </div>
-          <button
-            type="button"
-            disabled={fetchingFunding}
-            onClick={() => void refetchFunding()}
-            aria-label="刷新资金费率"
-            className="p-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${fetchingFunding ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-
-        <div className="divide-y divide-surface-border">
-          {(funding?.items || []).map((it) => (
-            <div
-              key={it.symbol}
-              className="py-1.5 flex items-center justify-between gap-2 text-xs font-mono"
-            >
-              <span className="font-semibold text-gray-900 dark:text-white">
-                {it.symbol}
-              </span>
-              <div className="flex items-center gap-3">
-                <span
-                  className={
-                    it.is_extreme
-                      ? it.rate_pct >= 0
-                        ? "font-bold text-[#f6465d]"
-                        : "font-bold text-[#008a52] dark:text-[#00c076]"
-                      : "text-gray-600 dark:text-gray-300"
-                  }
-                >
-                  {it.rate_pct >= 0 ? "+" : ""}
-                  {it.rate_pct.toFixed(4)}%
+          <div className="divide-y divide-surface-border">
+            {overview.symbol_breakdown.slice(0, 6).map((sb) => (
+              <div
+                key={sb.symbol}
+                className="py-1.5 flex items-center justify-between gap-2 text-xs font-mono"
+              >
+                <span className="font-semibold text-gray-900 dark:text-white">
+                  {sb.symbol}
                 </span>
-                <span className="w-16 text-right text-[11px] text-gray-400">
-                  {it.annualized_pct >= 0 ? "+" : ""}
-                  {it.annualized_pct.toFixed(0)}%
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] text-gray-400">
+                    {sb.trades}笔 · {sb.win_rate_pct.toFixed(0)}%
+                  </span>
+                  <span
+                    className={
+                      sb.realized_pnl >= 0
+                        ? "font-bold text-[#008a52] dark:text-[#00c076]"
+                        : "font-bold text-[#f6465d]"
+                    }
+                  >
+                    {sb.realized_pnl >= 0 ? "+" : ""}
+                    {sb.realized_pnl.toFixed(2)}U
+                  </span>
+                </div>
               </div>
-            </div>
-          ))}
-          {(!funding || funding.items.length === 0) && (
-            <div className="py-4 text-center text-xs text-gray-400">暂无数据</div>
-          )}
+            ))}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

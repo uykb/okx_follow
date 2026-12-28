@@ -619,6 +619,21 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  setCopyTradeTarget: (traderId: number, enabled: boolean, autoEnableEngine?: boolean) =>
+    request<{
+      trader_id: number;
+      unique_code: string;
+      enabled: boolean;
+      copytrade_enabled: boolean;
+      target_trader_codes: string[];
+    }>(`/api/v1/copytrade/targets/${traderId}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled,
+        ...(autoEnableEngine !== undefined ? { auto_enable_engine: autoEnableEngine } : {}),
+      }),
+    }),
+
   getTraderCopyRules: () => request<TraderCopyRule[]>("/api/v1/copytrade/trader-rules"),
 
   upsertTraderCopyRule: (traderId: number, payload: TraderCopyRule) =>

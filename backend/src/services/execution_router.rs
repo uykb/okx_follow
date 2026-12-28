@@ -158,18 +158,12 @@ impl OkxSwapVenue {
     }
 
     pub fn symbol_to_swap_inst(symbol: &str, inst_id: &str) -> String {
-        let up_inst = inst_id.trim().to_uppercase();
-        if up_inst.ends_with("-SWAP") {
-            return up_inst;
-        }
-        let up_sym = symbol.trim().to_uppercase();
-        if let Some(base) = up_sym.strip_suffix("USDT") {
-            format!("{base}-USDT-SWAP")
-        } else if let Some(base) = up_sym.strip_suffix("USDC") {
-            format!("{base}-USDC-SWAP")
+        let src = if !inst_id.trim().is_empty() {
+            inst_id
         } else {
-            up_sym
-        }
+            symbol
+        };
+        crate::services::symbols::to_okx_swap_inst(src)
     }
 }
 
@@ -257,12 +251,7 @@ impl HyperliquidVenue {
     }
 
     pub fn symbol_to_coin(symbol: &str) -> String {
-        let up = symbol.trim().to_uppercase();
-        up.strip_suffix("USDT")
-            .or_else(|| up.strip_suffix("USDC"))
-            .or_else(|| up.strip_suffix("USD"))
-            .unwrap_or(&up)
-            .to_string()
+        crate::services::symbols::to_hyperliquid_coin(symbol)
     }
 }
 
@@ -430,6 +419,9 @@ impl ExecutionRouter {
     }
 
     pub async fn resolve_venue_id(&self, symbol: &str, source_exchange: &str) -> String {
+        if !self.plugins.is_enabled(VENUE_ROUTER) {
+            return VENUE_BINANCE_FUTURES.to_string();
+        }
         let router_cfg = self.plugins.get_config(VENUE_ROUTER);
         let venues = self.venues.read().await;
         let sym_up = symbol.trim().to_uppercase();

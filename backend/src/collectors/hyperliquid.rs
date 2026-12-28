@@ -77,6 +77,14 @@ pub fn parse_clearinghouse_positions(val: &Value) -> Vec<StandardPositionDTO> {
             .unwrap_or("cross")
             .to_ascii_lowercase();
 
+        let mut raw_data = entry.clone();
+        if let Some(obj) = raw_data.as_object_mut() {
+            obj.insert(
+                "pos".to_string(),
+                Value::String(szi.abs().normalize().to_string()),
+            );
+        }
+
         out.push(StandardPositionDTO {
             sub_pos_id: format!("hl_{coin}_{pos_side}"),
             inst_id: format!("{coin}-USDT-SWAP"),
@@ -89,7 +97,7 @@ pub fn parse_clearinghouse_positions(val: &Value) -> Vec<StandardPositionDTO> {
             mark_px: None,
             unrealized_pnl,
             pos_size: Some(szi.abs()),
-            raw_data: entry.clone(),
+            raw_data,
         });
     }
 

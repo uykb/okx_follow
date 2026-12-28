@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
@@ -7,8 +6,6 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
-  Bell,
-  ChevronRight,
   Clock,
   Flag,
   RefreshCw,
@@ -130,15 +127,6 @@ export function LogsPage() {
             </button>
           ))}
         </div>
-
-        <Link
-          to="/alerts"
-          className="inline-flex items-center justify-center space-x-1.5 px-3 py-2 bg-surface hover:bg-surface-hover text-gray-800 dark:text-gray-100 border border-surface-border rounded-xl text-xs font-semibold shadow-sm transition-all active:scale-95"
-        >
-          <Bell className="w-3.5 h-3.5" />
-          <span>应用提醒中心</span>
-          <ChevronRight className="w-3.5 h-3.5 text-gray-400" />
-        </Link>
       </div>
 
       {/* Unified Responsive Cards */}
@@ -149,7 +137,7 @@ export function LogsPage() {
           </div>
         ) : events.length === 0 ? (
           <div className="md:col-span-2 bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
-            暂无变动推送记录。当检测到持仓变动时将自动记录并推送。
+            暂无推送记录
           </div>
         ) : (
           events.map((ev) => (
