@@ -89,6 +89,7 @@ interface AlertBridgePlugin {
     apkUrl: string;
     expectedSha256?: string;
     authToken?: string;
+    expectedSizeBytes?: number;
   }): Promise<ApkInstallResult>;
   openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
   readClipboard(): Promise<{ text: string }>;
@@ -598,6 +599,7 @@ export async function downloadAndInstallApk(options: {
   apkUrl: string;
   expectedSha256?: string;
   authToken?: string;
+  expectedSizeBytes?: number;
 }): Promise<ApkInstallResult> {
   if (!isNativeApp()) {
     return { started: false, error: "仅 Android App 支持应用内下载安装" };

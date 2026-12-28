@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -193,9 +193,11 @@ export function SettingsPage() {
   const [diagSummary, setDiagSummary] = useState<DiagnosticsSummaryResult | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [updatingApk, setUpdatingApk] = useState(false);
+  const [manualCheckingUpdate, setManualCheckingUpdate] = useState(false);
   const [autoCheckUpdate, setAutoCheckUpdate] = useState(true);
   const [updateStatusText, setUpdateStatusText] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState<ApkDownloadProgress | null>(null);
+  const latestAssetSizeRef = useRef<number>(0);
   const [confirmLogoutOthers, setConfirmLogoutOthers] = useState(false);
   const [confirmForceOverwriteR2, setConfirmForceOverwriteR2] = useState(false);
 
@@ -248,15 +250,32 @@ export function SettingsPage() {
   useEffect(() => {
     if (!native) return;
     return onApkDownloadProgress((p) => {
-      setDownloadProgress(p);
+      const effectiveTotal = p.totalBytes > 0 ? p.totalBytes : latestAssetSizeRef.current;
+      let effectivePercent = 0;
+      if (p.stage === "verifying" || p.stage === "installing") {
+        effectivePercent = 100;
+      } else if (p.stage === "downloading") {
+        if (p.percent > 0) {
+          effectivePercent = Math.min(100, p.percent);
+        } else if (effectiveTotal > 0 && p.downloadedBytes > 0) {
+          effectivePercent = Math.min(99, Math.round((p.downloadedBytes / effectiveTotal) * 100));
+        }
+      }
+      setDownloadProgress({
+        ...p,
+        totalBytes: effectiveTotal,
+        percent: effectivePercent,
+      });
       if (p.stage === "downloading") {
         const dl = (p.downloadedBytes / (1024 * 1024)).toFixed(1);
-        const tot = p.totalBytes > 0 ? (p.totalBytes / (1024 * 1024)).toFixed(1) : "?";
-        setUpdateStatusText(
-          p.totalBytes > 0
-            ? `正在下载 ${dl} / ${tot} MiB · ${p.percent}%`
-            : p.message || `正在下载 ${dl} MiB...`
-        );
+        const tot = effectiveTotal > 0 ? (effectiveTotal / (1024 * 1024)).toFixed(1) : "?";
+        if (effectiveTotal > 0 && p.downloadedBytes > 0) {
+          setUpdateStatusText(`正在下载 ${dl} / ${tot} MiB · ${effectivePercent}%`);
+        } else if (p.downloadedBytes > 0) {
+          setUpdateStatusText(`正在下载 ${dl} MiB...`);
+        } else {
+          setUpdateStatusText(p.message || "正在连接下载源...");
+        }
       } else if (p.stage === "verifying") {
         setUpdateStatusText(p.message || "正在校验安装包 SHA-256...");
       } else if (p.stage === "installing") {
@@ -314,6 +333,10 @@ export function SettingsPage() {
     enabled: Boolean(openSections.version),
     retry: false,
   });
+
+  useEffect(() => {
+    latestAssetSizeRef.current = appUpdateInfo?.asset_size_bytes || 0;
+  }, [appUpdateInfo?.asset_size_bytes]);
 
   const { data: systemConfig, refetch: refetchSystemConfig } = useQuery({
     queryKey: ["systemConfig"],
@@ -601,6 +624,8 @@ export function SettingsPage() {
   };
 
   const handleManualCheckUpdate = async () => {
+    if (manualCheckingUpdate || updatingApk) return;
+    setManualCheckingUpdate(true);
     setUpdateStatusText("正在检查更新...");
     setDownloadProgress(null);
     try {
@@ -608,7 +633,11 @@ export function SettingsPage() {
       queryClient.setQueryData(["appUpdate"], fresh);
       const hasNew = Boolean(fresh.version && compareSemver(fresh.version, localVersion) > 0);
       if (hasNew) {
-        setUpdateStatusText(`发现新版本 v${fresh.version}`);
+        const sizeLabel =
+          fresh.asset_size_bytes > 0
+            ? ` · ${(fresh.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB`
+            : "";
+        setUpdateStatusText(`发现新版本 v${fresh.version}${sizeLabel}`);
         emitIsland({ message: `发现新版本 v${fresh.version}`, tone: "success" });
       } else {
         setUpdateStatusText(`当前已是最新版本 v${localVersion}`);
@@ -617,6 +646,8 @@ export function SettingsPage() {
     } catch (err: any) {
       setUpdateStatusText(err?.message ? `检查失败：${err.message}` : "检查更新失败");
       emitIsland({ message: `检查更新失败: ${err?.message || "网络异常"}`, tone: "error" });
+    } finally {
+      setManualCheckingUpdate(false);
     }
   };
 
@@ -630,18 +661,26 @@ export function SettingsPage() {
     const isDirectApk = isProxy || /\.apk(\?.*)?$/i.test(targetUrl.trim());
     if (native && isDirectApk) {
       setUpdatingApk(true);
-      setDownloadProgress(null);
+      setDownloadProgress({
+        stage: "downloading",
+        downloadedBytes: 0,
+        totalBytes: appUpdateInfo?.asset_size_bytes || 0,
+        percent: 0,
+        message: "正在连接下载源...",
+      });
       setUpdateStatusText("正在启动应用内下载...");
       try {
         const res = await downloadAndInstallApk({
           apkUrl: targetUrl,
           expectedSha256: appUpdateInfo?.sha256 || undefined,
           authToken: isProxy ? getStoredAuthToken() || undefined : undefined,
+          expectedSizeBytes: appUpdateInfo?.asset_size_bytes || undefined,
         });
         if (res.started) {
           setUpdateStatusText("系统安装程序已启动。");
           emitIsland({ message: "系统安装程序已启动", tone: "success" });
         } else if (res.needsInstallPermission) {
+          setDownloadProgress(null);
           setUpdateStatusText("请先在系统设置中允许安装未知来源应用，然后再次点击下载并安装。");
           emitIsland({
             message: "请先允许安装未知来源应用后重试",
@@ -650,6 +689,17 @@ export function SettingsPage() {
           });
         } else {
           const errText = res.error || "下载更新失败";
+          setDownloadProgress((prev) =>
+            prev?.stage === "error"
+              ? prev
+              : {
+                  stage: "error",
+                  downloadedBytes: 0,
+                  totalBytes: 0,
+                  percent: 0,
+                  message: errText,
+                }
+          );
           setUpdateStatusText(`更新失败：${errText}`);
           emitIsland({ message: `${errText}，可点击打开发布页面手动下载`, tone: "warning", durationMs: 3600 });
         }
@@ -713,6 +763,32 @@ export function SettingsPage() {
     appUpdateInfo?.asset_size_bytes && appUpdateInfo.asset_size_bytes > 0
       ? `${(appUpdateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB`
       : null;
+  const isCheckingUpdate = checkingUpdate || manualCheckingUpdate;
+  const canDownloadAction = Boolean(releaseUrl || canInAppDownload);
+  const showDownloadAction = hasUpdate && canDownloadAction;
+  const showProgressBar = Boolean(
+    updatingApk ||
+      (downloadProgress &&
+        (downloadProgress.stage === "downloading" || downloadProgress.stage === "verifying"))
+  );
+  const hasDeterminateProgress = Boolean(
+    downloadProgress &&
+      (downloadProgress.totalBytes > 0 ||
+        downloadProgress.stage === "verifying" ||
+        downloadProgress.stage === "installing")
+  );
+  const isUpdateError = Boolean(
+    downloadProgress?.stage === "error" ||
+      updateStatusText.startsWith("检查失败") ||
+      updateStatusText.startsWith("更新失败")
+  );
+  const versionSubtitle = isCheckingUpdate
+    ? "正在检查更新..."
+    : updateStatusText
+    ? updateStatusText
+    : hasUpdate
+    ? `发现新版本 v${latestAppVersion}${assetSizeMiB ? ` · ${assetSizeMiB}` : ""}`
+    : `当前已是最新版本 v${localVersion}`;
 
   return (
     <div className="space-y-4 md:space-y-5 max-w-3xl mx-auto">
@@ -1525,7 +1601,7 @@ export function SettingsPage() {
         }
       >
         {/* Auto-check toggle modeled after native updater */}
-        <div className="flex items-center justify-between gap-3 pb-2 border-b border-surface-border">
+        <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-xs font-bold text-gray-900 dark:text-white">自动检查更新</div>
           </div>
@@ -1537,96 +1613,86 @@ export function SettingsPage() {
           />
         </div>
 
-        {/* Release metadata summary line */}
-        <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1.5 font-mono font-bold text-gray-900 dark:text-white min-w-0">
-              <Package className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="truncate">
-                v{hasUpdate ? latestAppVersion : localVersion} • {deviceAbi}
-                {assetSizeMiB && hasUpdate ? ` • ${assetSizeMiB}` : ""}
-              </span>
+        {/* Compact unified version & action card */}
+        <div className="rounded-xl bg-surface-subtle border border-surface-border px-3.5 py-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-gray-900 dark:text-white min-w-0 max-w-full">
+                <Package className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  v{hasUpdate ? latestAppVersion : localVersion} • {deviceAbi}
+                </span>
+              </div>
+              <div
+                className={`text-[11px] leading-snug ${
+                  isUpdateError
+                    ? "text-[#e11d48] dark:text-[#f6465d]"
+                    : "text-gray-500 dark:text-gray-400"
+                }`}
+              >
+                {versionSubtitle}
+              </div>
             </div>
-            {appUpdateInfo?.sha256 && hasUpdate && (
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] shrink-0">
-                SHA256
-              </span>
+
+            {showDownloadAction ? (
+              <button
+                type="button"
+                disabled={updatingApk}
+                onClick={() => void handleAppUpdate(releaseUrl)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gray-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold shadow-2xs transition-all disabled:opacity-60 shrink-0"
+              >
+                <Download className={`w-3.5 h-3.5 ${updatingApk ? "animate-bounce" : ""}`} />
+                <span>
+                  {updatingApk
+                    ? downloadProgress?.stage === "verifying"
+                      ? "校验中..."
+                      : "下载中..."
+                    : canInAppDownload
+                    ? "下载安装"
+                    : "下载更新"}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isCheckingUpdate || updatingApk}
+                onClick={() => void handleManualCheckUpdate()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface hover:bg-surface-hover text-xs font-semibold text-gray-900 dark:text-gray-100 shadow-2xs transition-all disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? "animate-spin" : ""}`} />
+                <span>{isCheckingUpdate ? "检查中..." : "立即检查"}</span>
+              </button>
             )}
           </div>
 
-          {updateStatusText && (
-            <div className="text-[11px] text-gray-600 dark:text-gray-300 font-medium">
-              {updateStatusText}
+          {showProgressBar && (
+            <div className="w-full h-1.5 rounded-full bg-surface-border/90 overflow-hidden">
+              {hasDeterminateProgress ? (
+                <div
+                  className="h-full rounded-full bg-gray-900 dark:bg-white transition-[width] duration-150 ease-out"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, downloadProgress?.percent ?? 0))}%`,
+                  }}
+                />
+              ) : (
+                <div className="h-full w-2/5 rounded-full bg-gray-900 dark:bg-white animate-progress-indeterminate" />
+              )}
             </div>
           )}
 
-          {updatingApk && downloadProgress?.stage === "downloading" && (
-            <div className="w-full h-1.5 rounded-full bg-surface-border overflow-hidden">
-              <div
-                className="h-full bg-black dark:bg-white transition-all duration-150"
-                style={{
-                  width: `${Math.max(4, Math.min(100, downloadProgress.percent || 4))}%`,
-                }}
-              />
-            </div>
-          )}
-
-          <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-gray-500 dark:text-gray-400 font-mono">
-            <span>
-              当前 v{localVersion}
-              {appInfo?.versionCode ? ` (${appInfo.versionCode})` : ""}
-            </span>
-            <span>
-              服务端 {health?.server_version ? `v${health.server_version}` : "-"}
-            </span>
-          </div>
-        </div>
-
-        {/* Action buttons */}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <button
-            type="button"
-            disabled={checkingUpdate || updatingApk}
-            onClick={() => void handleManualCheckUpdate()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-            <span>{checkingUpdate ? "检查中..." : "立即检查"}</span>
-          </button>
-
-          {releaseUrl && (
+          {downloadProgress?.stage === "error" && releaseUrl && (
             <button
               type="button"
               onClick={() => void openExternalUrl(releaseUrl)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white underline underline-offset-2"
             >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>打开发布页面</span>
-            </button>
-          )}
-
-          {(hasUpdate || canInAppDownload) && releaseUrl && (
-            <button
-              type="button"
-              disabled={updatingApk}
-              onClick={() => void handleAppUpdate(releaseUrl)}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-bold transition-colors disabled:opacity-50"
-            >
-              <Download className={`w-3.5 h-3.5 ${updatingApk ? "animate-bounce" : ""}`} />
-              <span>
-                {updatingApk
-                  ? "正在下载安装..."
-                  : canInAppDownload
-                  ? hasUpdate
-                    ? `下载并安装 v${latestAppVersion}`
-                    : "重新下载并安装"
-                  : "前往下载更新"}
-              </span>
+              <ExternalLink className="w-3 h-3" />
+              <span>打开发布页面手动下载</span>
             </button>
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 pt-2 border-t border-surface-border text-[11px]">
+        <div className="grid grid-cols-2 gap-2.5 pt-1 text-[11px]">
           <div>
             <span className="text-gray-400 block">设备 ID</span>
             <span className="font-mono text-gray-600 dark:text-gray-300">

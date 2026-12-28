@@ -635,6 +635,18 @@ public class AlertBridgePlugin extends Plugin {
         String expectedSha256 = rawSha256 != null ? rawSha256.trim().toLowerCase(Locale.US) : "";
         String rawToken = call.getString("authToken", "");
         String authToken = rawToken != null ? rawToken.trim() : "";
+        long rawExpectedSize = 0L;
+        Object expectedSizeObj = call.getData().opt("expectedSizeBytes");
+        if (expectedSizeObj instanceof Number) {
+            rawExpectedSize = ((Number) expectedSizeObj).longValue();
+        } else if (expectedSizeObj instanceof String) {
+            try {
+                rawExpectedSize = Long.parseLong(((String) expectedSizeObj).trim());
+            } catch (NumberFormatException ignored) {
+                rawExpectedSize = 0L;
+            }
+        }
+        final long expectedSizeBytes = Math.max(0L, rawExpectedSize);
 
         if (apkUrl.isEmpty()) {
             resolveApkResult(call, false, false, "apkUrl is required");
@@ -697,8 +709,8 @@ public class AlertBridgePlugin extends Plugin {
                 }
 
                 NativeLogBuffer.log(ctx, "ApkUpdater", "Downloading APK update");
-                emitApkProgress("downloading", 0L, 0L, 0, "正在连接下载源...");
-                String actualSha256 = downloadApkFile(apkUrl, tempFile, isDebuggable, authToken);
+                emitApkProgress("downloading", 0L, expectedSizeBytes, 0, "正在连接下载源...");
+                String actualSha256 = downloadApkFile(apkUrl, tempFile, isDebuggable, authToken, expectedSizeBytes);
                 emitApkProgress("verifying", tempFile.length(), tempFile.length(), 100, "正在校验安装包 SHA-256...");
                 if (!expectedSha256.isEmpty() && !expectedSha256.equals(actualSha256)) {
                     //noinspection ResultOfMethodCallIgnored
@@ -808,11 +820,39 @@ public class AlertBridgePlugin extends Plugin {
         notifyListeners("apkDownloadProgress", data);
     }
 
+    static long resolveEffectiveTotalBytes(long contentLength, String headerApkSize, long expectedSizeBytes) {
+        if (contentLength > 0L) {
+            return contentLength;
+        }
+        if (headerApkSize != null && !headerApkSize.trim().isEmpty()) {
+            try {
+                long parsed = Long.parseLong(headerApkSize.trim());
+                if (parsed > 0L) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // fall through to expectedSizeBytes
+            }
+        }
+        return Math.max(0L, expectedSizeBytes);
+    }
+
+    static int computeDownloadPercent(long downloadedBytes, long effectiveTotalBytes, boolean finished) {
+        if (finished) {
+            return 100;
+        }
+        if (effectiveTotalBytes <= 0L || downloadedBytes <= 0L) {
+            return 0;
+        }
+        return (int) Math.min(99L, (downloadedBytes * 100L) / effectiveTotalBytes);
+    }
+
     private String downloadApkFile(
             String initialUrl,
             File outFile,
             boolean isDebuggable,
-            String authToken
+            String authToken,
+            long expectedSizeBytes
     ) throws Exception {
         String initialHost = new URL(initialUrl).getHost();
         String currentUrl = initialUrl;
@@ -829,6 +869,7 @@ public class AlertBridgePlugin extends Plugin {
                 conn.setInstanceFollowRedirects(false);
                 conn.setUseCaches(false);
                 conn.setDoInput(true);
+                conn.setRequestProperty("Accept-Encoding", "identity");
                 // Attach Bearer token ONLY on the initial host (never leak across redirects to GitHub/CDN)
                 if (authToken != null && !authToken.isEmpty()
                         && initialHost != null && initialHost.equalsIgnoreCase(parsedUrl.getHost())) {
@@ -855,6 +896,14 @@ public class AlertBridgePlugin extends Plugin {
                 long contentLength = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
                         ? conn.getContentLengthLong()
                         : conn.getContentLength();
+                long effectiveTotal = resolveEffectiveTotalBytes(
+                        contentLength,
+                        conn.getHeaderField("X-APK-Size"),
+                        expectedSizeBytes
+                );
+                if (effectiveTotal > 0L) {
+                    emitApkProgress("downloading", 0L, effectiveTotal, 0, null);
+                }
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
                 long totalBytes = 0L;
                 long lastEmitMs = 0L;
@@ -869,13 +918,14 @@ public class AlertBridgePlugin extends Plugin {
                         totalBytes += read;
 
                         long now = System.currentTimeMillis();
-                        int pct = contentLength > 0
-                                ? (int) Math.min(100L, (totalBytes * 100L) / contentLength)
-                                : 0;
-                        if (now - lastEmitMs >= 150L || (contentLength > 0 && pct >= lastEmitPct + 2)) {
+                        int pct = computeDownloadPercent(totalBytes, effectiveTotal, false);
+                        if (lastEmitMs == 0L
+                                || now - lastEmitMs >= 100L
+                                || (effectiveTotal > 0L && pct >= lastEmitPct + 1 && now - lastEmitMs >= 35L)) {
                             lastEmitMs = now;
                             lastEmitPct = pct;
-                            emitApkProgress("downloading", totalBytes, Math.max(contentLength, 0L), pct, null);
+                            long reportedTotal = effectiveTotal > 0L ? Math.max(effectiveTotal, totalBytes) : 0L;
+                            emitApkProgress("downloading", totalBytes, reportedTotal, pct, null);
                         }
                     }
                     out.flush();
@@ -883,7 +933,7 @@ public class AlertBridgePlugin extends Plugin {
                 if (totalBytes <= 0L) {
                     throw new IOException("Downloaded APK is empty");
                 }
-                emitApkProgress("downloading", totalBytes, Math.max(contentLength, totalBytes), 100, null);
+                emitApkProgress("downloading", totalBytes, Math.max(effectiveTotal, totalBytes), 100, null);
                 return bytesToHex(digest.digest());
             } finally {
                 conn.disconnect();

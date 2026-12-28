@@ -1450,7 +1450,11 @@ async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Resp
         ));
     }
 
-    let content_length = resp.content_length();
+    let fallback_size = info
+        .get("asset_size_bytes")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0);
+    let content_length = resp.content_length().filter(|&n| n > 0).or(fallback_size);
     let body = Body::from_stream(resp.bytes_stream());
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -1459,10 +1463,12 @@ async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Resp
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{filename}\""),
         )
-        .header(header::CACHE_CONTROL, "no-store");
+        .header(header::CACHE_CONTROL, "no-store, no-transform");
     if let Some(len) = content_length {
         if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-            builder = builder.header(header::CONTENT_LENGTH, hv);
+            builder = builder
+                .header(header::CONTENT_LENGTH, hv.clone())
+                .header("X-APK-Size", hv);
         }
     }
     builder

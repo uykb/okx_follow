@@ -397,13 +397,28 @@ html.dark .glass-login-grid {
   transition: transform 280ms cubic-bezier(0.34, 1.38, 0.64, 1);
 }
 
+@keyframes progressIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.animate-progress-indeterminate {
+  animation: progressIndeterminate 1.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .motion-shimmer-pill,
   .motion-shimmer-pill-neutral,
   .martin-burn-fill,
   .martin-cyber-scan,
   .martin-flame-tip,
-  .martin-spark {
+  .martin-spark,
+  .animate-progress-indeterminate {
     animation: none !important;
   }
   .animate-fade-in,

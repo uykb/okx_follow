@@ -201,11 +201,19 @@ fn build_cors_layer(config: Arc<ConfigStore>) -> CorsLayer {
         .allow_headers(allow_headers)
 }
 
+fn app_compression_layer() -> CompressionLayer<impl tower_http::compression::Predicate> {
+    CompressionLayer::new().compress_when(
+        DefaultPredicate::new()
+            .and(NotForContentType::const_new("text/event-stream"))
+            .and(NotForContentType::const_new(
+                "application/vnd.android.package-archive",
+            )),
+    )
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(state.config.clone());
-    let compression = CompressionLayer::new().compress_when(
-        DefaultPredicate::new().and(NotForContentType::const_new("text/event-stream")),
-    );
+    let compression = app_compression_layer();
     let protected_v1 = Router::new()
         .merge(traders::router())
         .merge(positions::router())
@@ -231,4 +239,54 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_compression_layer;
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+        response::Response,
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn apk_response_skips_gzip_and_preserves_content_length() {
+        let payload = vec![b'A'; 4096];
+        let expected_len = payload.len().to_string();
+        let app = Router::new()
+            .route(
+                "/test.apk",
+                get({
+                    let payload = payload.clone();
+                    move || async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/vnd.android.package-archive")
+                            .header(header::CONTENT_LENGTH, payload.len())
+                            .body(Body::from(payload))
+                            .unwrap()
+                    }
+                }),
+            )
+            .layer(app_compression_layer());
+
+        let req = Request::builder()
+            .uri("/test.apk")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            res.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_len.as_str())
+        );
+    }
 }
