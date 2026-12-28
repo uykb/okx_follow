@@ -1,0 +1,484 @@
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+
+pub const BASELINE_VERSION: i64 = 1;
+pub const BASELINE_NAME: &str = "0001_initial_baseline";
+pub const BASELINE_SQL: &str = "-- v1 baseline managed idempotently by db::init_schema";
+
+/// Registered incremental schema migrations (`version > 1`), executed in ascending version order.
+///
+/// The v1 baseline schema itself remains managed idempotently by `db::init_schema` so legacy
+/// production `app.db` files and Cloudflare R2 snapshots without `schema_migrations` bootstrap
+/// with zero errors.
+pub const MIGRATIONS: &[Migration] = &[];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: i64,
+    pub name: String,
+    pub checksum: String,
+    pub applied_at: String,
+}
+
+/// Deterministic SHA-256 checksum for migration SQL (normalizing CRLF -> LF for cross-OS stability).
+pub fn compute_migration_checksum(sql: &str) -> String {
+    let mut hasher = Sha256::new();
+    let normalized = sql.replace("\r\n", "\n");
+    hasher.update(normalized.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+async fn ensure_schema_migrations_table(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Ensures `schema_migrations` exists, records the v1 baseline idempotently (`INSERT OR IGNORE`),
+/// and applies all registered incremental migrations (`version > 1`) atomically.
+pub async fn ensure_baseline_and_migrate(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    apply_migrations(pool, MIGRATIONS).await
+}
+
+/// Bootstraps `schema_migrations` with baseline v1 and applies the given migrations atomically,
+/// verifying SHA-256 checksums of already-applied migrations.
+pub async fn apply_migrations(
+    pool: &SqlitePool,
+    migrations: &[Migration],
+) -> Result<i64, sqlx::Error> {
+    ensure_schema_migrations_table(pool).await?;
+
+    let baseline_checksum = compute_migration_checksum(BASELINE_SQL);
+    let baseline_applied_at = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at)
+        VALUES (?1, ?2, ?3, ?4)
+        "#,
+    )
+    .bind(BASELINE_VERSION)
+    .bind(BASELINE_NAME)
+    .bind(&baseline_checksum)
+    .bind(&baseline_applied_at)
+    .execute(pool)
+    .await?;
+
+    let mut ordered: Vec<&Migration> = Vec::with_capacity(migrations.len());
+    let mut seen_versions = HashSet::with_capacity(migrations.len());
+    for migration in migrations {
+        if migration.version <= BASELINE_VERSION {
+            return Err(sqlx::Error::Protocol(format!(
+                "invalid migration version {} ({}): incremental migrations must have version > {}",
+                migration.version, migration.name, BASELINE_VERSION
+            )));
+        }
+        if !seen_versions.insert(migration.version) {
+            return Err(sqlx::Error::Protocol(format!(
+                "duplicate migration version {} ({})",
+                migration.version, migration.name
+            )));
+        }
+        ordered.push(migration);
+    }
+    ordered.sort_by_key(|m| m.version);
+
+    let applied_map: BTreeMap<i64, AppliedMigration> = list_applied_migrations(pool)
+        .await?
+        .into_iter()
+        .map(|m| (m.version, m))
+        .collect();
+
+    for migration in ordered {
+        let expected_checksum = compute_migration_checksum(migration.sql);
+
+        if let Some(existing) = applied_map.get(&migration.version) {
+            if existing.checksum != expected_checksum {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration checksum mismatch for v{} ({}): expected {}, found {}",
+                    migration.version, migration.name, expected_checksum, existing.checksum
+                )));
+            }
+            continue;
+        }
+
+        let mut conn = pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        let apply_result: Result<(), sqlx::Error> = async {
+            let trimmed = migration.sql.trim();
+            if !trimmed.is_empty() {
+                sqlx::raw_sql(trimmed).execute(&mut *conn).await?;
+            }
+            let applied_at = Utc::now().to_rfc3339();
+            sqlx::query(
+                r#"
+                INSERT INTO schema_migrations (version, name, checksum, applied_at)
+                VALUES (?1, ?2, ?3, ?4)
+                "#,
+            )
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(&expected_checksum)
+            .bind(&applied_at)
+            .execute(&mut *conn)
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        match apply_result {
+            Ok(()) => {
+                if let Err(commit_err) = sqlx::query("COMMIT").execute(&mut *conn).await {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    tracing::error!(
+                        version = migration.version,
+                        name = migration.name,
+                        error = %commit_err,
+                        "Failed to commit SQLite schema migration; rolled back"
+                    );
+                    return Err(commit_err);
+                }
+                tracing::info!(
+                    version = migration.version,
+                    name = migration.name,
+                    "Applied SQLite schema migration"
+                );
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                tracing::error!(
+                    version = migration.version,
+                    name = migration.name,
+                    error = %err,
+                    "SQLite schema migration failed; rolled back"
+                );
+                return Err(err);
+            }
+        }
+    }
+
+    get_schema_version(pool).await
+}
+
+/// Returns the highest applied schema version, or `0` if none are recorded.
+pub async fn get_schema_version(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
+    let row = sqlx::query("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations")
+        .fetch_one(pool)
+        .await?;
+    row.try_get::<i64, _>("version")
+}
+
+/// Returns all applied schema migrations ordered by ascending version.
+pub async fn list_applied_migrations(pool: &SqlitePool) -> Result<Vec<AppliedMigration>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"
+        SELECT version, name, checksum, applied_at
+        FROM schema_migrations
+        ORDER BY version ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(AppliedMigration {
+            version: row.try_get("version")?,
+            name: row.try_get("name")?,
+            checksum: row.try_get("checksum")?,
+            applied_at: row.try_get("applied_at")?,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{create_pool, init_schema};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use tempfile::TempDir;
+
+    fn temp_db_path(dir: &TempDir, name: &str) -> String {
+        dir.path().join(name).to_string_lossy().into_owned()
+    }
+
+    async fn open_raw_pool(path: &str) -> SqlitePool {
+        let opts = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .expect("open raw sqlite pool")
+    }
+
+    async fn table_exists(pool: &SqlitePool, table: &str) -> bool {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .expect("query sqlite_master");
+        row.get::<i64, _>("cnt") > 0
+    }
+
+    async fn column_exists(pool: &SqlitePool, table: &str, col: &str) -> bool {
+        let pragma = format!("PRAGMA table_info({table})");
+        let rows = sqlx::query(&pragma)
+            .fetch_all(pool)
+            .await
+            .expect("pragma table_info");
+        rows.iter().any(|r| {
+            r.try_get::<String, _>("name")
+                .map(|n| n.eq_ignore_ascii_case(col))
+                .unwrap_or(false)
+        })
+    }
+
+    #[tokio::test]
+    async fn fresh_db_records_baseline_and_is_idempotent() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = temp_db_path(&dir, "fresh.db");
+        let pool = create_pool(&db_path).await.expect("create_pool");
+
+        let version = get_schema_version(&pool).await.expect("version");
+        assert_eq!(version, BASELINE_VERSION);
+
+        let first = list_applied_migrations(&pool).await.expect("list first");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].version, BASELINE_VERSION);
+        assert_eq!(first[0].name, BASELINE_NAME);
+        assert_eq!(first[0].checksum, compute_migration_checksum(BASELINE_SQL));
+
+        // Repeated init_schema must be completely idempotent and preserve baseline metadata.
+        init_schema(&pool).await.expect("second init_schema");
+        assert_eq!(get_schema_version(&pool).await.expect("version 2"), 1);
+        let second = list_applied_migrations(&pool).await.expect("list second");
+        assert_eq!(second, first);
+    }
+
+    #[tokio::test]
+    async fn legacy_db_without_schema_migrations_upgrades_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = temp_db_path(&dir, "legacy.db");
+
+        // Create a minimal legacy DB without schema_migrations or newer columns (e.g. slot_no, tp_pct).
+        let raw_pool = open_raw_pool(&db_path).await;
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE monitored_traders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id VARCHAR(64) NOT NULL DEFAULT 'default',
+                exchange VARCHAR(32) NOT NULL DEFAULT 'okx',
+                unique_code VARCHAR(64) NOT NULL,
+                nick_name VARCHAR(128) NOT NULL DEFAULT '',
+                is_active BOOLEAN NOT NULL DEFAULT 1,
+                poll_interval INTEGER NOT NULL DEFAULT 3,
+                last_polled_at DATETIME NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                is_deleted BOOLEAN NOT NULL DEFAULT 0
+            );
+            CREATE TABLE copy_trade_positions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id VARCHAR(64) NOT NULL DEFAULT 'default',
+                trader_id INTEGER NOT NULL REFERENCES monitored_traders(id) ON DELETE CASCADE,
+                sub_pos_id VARCHAR(64) NOT NULL,
+                inst_id VARCHAR(32) NOT NULL,
+                binance_symbol VARCHAR(32) NOT NULL,
+                side VARCHAR(16) NOT NULL,
+                binance_qty NUMERIC(24, 8) NOT NULL,
+                open_price NUMERIC(24, 8) NOT NULL,
+                close_price NUMERIC(24, 8) NULL,
+                leverage INTEGER NOT NULL DEFAULT 20,
+                notional_usd NUMERIC(24, 8) NOT NULL DEFAULT '0',
+                status VARCHAR(16) NOT NULL DEFAULT 'open',
+                realized_pnl NUMERIC(24, 8) NULL,
+                closed_at DATETIME NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                is_deleted BOOLEAN NOT NULL DEFAULT 0
+            );
+            INSERT INTO monitored_traders (id, unique_code, nick_name)
+            VALUES (1, 'LEGACY_CODE_1', 'LegacyTrader');
+            INSERT INTO copy_trade_positions (
+                id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status
+            ) VALUES (
+                1, 1, 'sub-legacy-1', 'BTC-USDT-SWAP', 'BTCUSDT', 'long', '0.1', '50000', 10, '5000', 'open'
+            );
+            "#,
+        )
+        .execute(&raw_pool)
+        .await
+        .expect("seed legacy db");
+
+        assert!(!table_exists(&raw_pool, "schema_migrations").await);
+        assert!(!column_exists(&raw_pool, "monitored_traders", "slot_no").await);
+        assert!(!column_exists(&raw_pool, "copy_trade_positions", "tp_pct").await);
+
+        // Upgrade via normal init_schema.
+        init_schema(&raw_pool).await.expect("upgrade legacy db");
+
+        assert!(table_exists(&raw_pool, "schema_migrations").await);
+        assert!(column_exists(&raw_pool, "monitored_traders", "slot_no").await);
+        assert!(column_exists(&raw_pool, "copy_trade_positions", "tp_pct").await);
+        assert!(column_exists(&raw_pool, "copy_trade_positions", "sl_pct").await);
+        assert_eq!(get_schema_version(&raw_pool).await.expect("version"), 1);
+
+        let trader_row = sqlx::query(
+            "SELECT unique_code, nick_name, slot_no, consecutive_errors FROM monitored_traders WHERE id = 1",
+        )
+        .fetch_one(&raw_pool)
+        .await
+        .expect("legacy trader retained");
+        assert_eq!(trader_row.get::<String, _>("unique_code"), "LEGACY_CODE_1");
+        assert_eq!(trader_row.get::<String, _>("nick_name"), "LegacyTrader");
+        assert_eq!(trader_row.get::<Option<i64>, _>("slot_no"), Some(1));
+        assert_eq!(trader_row.get::<i64, _>("consecutive_errors"), 0);
+
+        let pos_row = sqlx::query(
+            "SELECT sub_pos_id, binance_symbol, binance_qty, tp_pct FROM copy_trade_positions WHERE id = 1",
+        )
+        .fetch_one(&raw_pool)
+        .await
+        .expect("legacy position retained");
+        assert_eq!(pos_row.get::<String, _>("sub_pos_id"), "sub-legacy-1");
+        assert_eq!(pos_row.get::<String, _>("binance_symbol"), "BTCUSDT");
+        assert_eq!(pos_row.get::<Option<String>, _>("tp_pct"), None);
+    }
+
+    #[tokio::test]
+    async fn tier1_fingerprint_invariant_across_migrations() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = temp_db_path(&dir, "r2_fp.db");
+        let pool = create_pool(&db_path).await.expect("create_pool");
+
+        // Populate representative Tier-1 data and drop schema_migrations to mimic a pre-migration DB.
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO monitored_traders (id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted)
+            VALUES (1, 'okx', 'FP_TRADER', 'Alpha', 1, 3, 0);
+            INSERT INTO trader_positions (id, trader_id, sub_pos_id, inst_id, pos_side, open_avg_px, open_time, sub_pos_status, leverage)
+            VALUES (1, 1, 'sub-fp-1', 'ETH-USDT-SWAP', 'long', '3000', 1700000000, 'open', '5');
+            INSERT INTO copy_trade_positions (id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, status)
+            VALUES (1, 1, 'sub-fp-1', 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '1.0', '3000', 'open');
+            DROP TABLE schema_migrations;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("seed fp data");
+
+        let fp_before = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
+            .await
+            .expect("fp before");
+
+        let version = ensure_baseline_and_migrate(&pool)
+            .await
+            .expect("ensure_baseline_and_migrate");
+        assert_eq!(version, 1);
+
+        let fp_after_v1 = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
+            .await
+            .expect("fp after v1");
+        assert_eq!(fp_before, fp_after_v1);
+
+        // Recording an incremental migration touching a non-Tier-1 table also preserves the fingerprint.
+        const V2: &[Migration] = &[Migration {
+            version: 2,
+            name: "0002_aux_meta",
+            sql: "CREATE TABLE migration_aux_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        }];
+        assert_eq!(apply_migrations(&pool, V2).await.expect("apply v2"), 2);
+        let fp_after_v2 = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
+            .await
+            .expect("fp after v2");
+        assert_eq!(fp_before, fp_after_v2);
+    }
+
+    #[tokio::test]
+    async fn incremental_v2_and_atomic_rollback_on_failing_v3() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = temp_db_path(&dir, "incremental.db");
+        let pool = create_pool(&db_path).await.expect("create_pool");
+
+        assert_eq!(get_schema_version(&pool).await.expect("v1"), 1);
+
+        const V2: Migration = Migration {
+            version: 2,
+            name: "0002_create_probe",
+            sql: r#"
+                CREATE TABLE v2_probe (
+                    id INTEGER PRIMARY KEY,
+                    note TEXT NOT NULL
+                );
+                INSERT INTO v2_probe (id, note) VALUES (1, 'applied');
+            "#,
+        };
+
+        let ver = apply_migrations(&pool, &[V2]).await.expect("apply v2");
+        assert_eq!(ver, 2);
+        assert_eq!(get_schema_version(&pool).await.expect("check v2"), 2);
+        let note: String = sqlx::query_scalar("SELECT note FROM v2_probe WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("read v2_probe");
+        assert_eq!(note, "applied");
+
+        // Re-running v2 must be idempotent.
+        assert_eq!(apply_migrations(&pool, &[V2]).await.expect("reapply v2"), 2);
+
+        // Mutating an already-applied migration's SQL must fail checksum verification.
+        const V2_TAMPERED: Migration = Migration {
+            version: 2,
+            name: "0002_create_probe",
+            sql: "CREATE TABLE v2_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL, extra INT);",
+        };
+        assert!(apply_migrations(&pool, &[V2_TAMPERED]).await.is_err());
+
+        // A failing v3 migration must roll back completely (including DDL) without advancing schema_migrations.
+        const V3_FAIL: Migration = Migration {
+            version: 3,
+            name: "0003_broken",
+            sql: r#"
+                CREATE TABLE v3_should_rollback (id INTEGER PRIMARY KEY);
+                INSERT INTO nonexistent_table_for_rollback_test (id) VALUES (1);
+            "#,
+        };
+
+        let res = apply_migrations(&pool, &[V2, V3_FAIL]).await;
+        assert!(res.is_err(), "failing v3 must return error");
+        assert_eq!(get_schema_version(&pool).await.expect("still v2"), 2);
+        assert!(
+            !table_exists(&pool, "v3_should_rollback").await,
+            "DDL from failed v3 must be rolled back"
+        );
+
+        let applied = list_applied_migrations(&pool).await.expect("applied list");
+        let versions: Vec<i64> = applied.into_iter().map(|m| m.version).collect();
+        assert_eq!(versions, vec![1, 2]);
+    }
+}

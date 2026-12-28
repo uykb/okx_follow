@@ -1,5 +1,7 @@
 use std::{path::Path, str::FromStr, time::Duration};
 
+pub mod migrations;
+
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -721,6 +723,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+
+    migrations::ensure_baseline_and_migrate(pool).await?;
 
     prune_historical_tables(pool).await;
 
