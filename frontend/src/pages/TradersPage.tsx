@@ -14,6 +14,7 @@ import {
 import { Trader, TraderCreatePayload } from "@/types";
 import { formatGMT8DateTime } from "@/lib/date";
 import { BottomSheet } from "@/components/BottomSheet";
+import { ConfirmSheet } from "@/components/ConfirmSheet";
 import { TraderRuleSheet } from "@/components/copytrade/TraderRuleSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
@@ -418,60 +419,40 @@ export function TradersPage() {
         </div>
       </BottomSheet>
 
-      <BottomSheet
+      <ConfirmSheet
         open={Boolean(pendingDeleteTrader)}
         onClose={() => setPendingDeleteTrader(null)}
         title="确认移除交易员"
-        disabled={deleteMutation.isPending}
+        icon={<Trash2 className="w-5 h-5" />}
+        danger
+        confirmLabel="确认移除"
+        pendingLabel="移除中..."
+        isPending={deleteMutation.isPending}
+        error={
+          deleteMutation.isError
+            ? (deleteMutation.error as Error)?.message || "移除失败，请重试"
+            : null
+        }
         maxWidthClass="sm:max-w-sm"
-      >
-        {pendingDeleteTrader && (
-          <div className="space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-red-50 dark:bg-[#f6465d]/15 text-red-600 dark:text-[#f6465d] flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed break-words">
-                确定移除{" "}
-                <span className="font-mono font-semibold text-gray-900 dark:text-white">
-                  {pendingDeleteTrader.nick_name || pendingDeleteTrader.unique_code}
-                </span>{" "}
-                吗？移除后将立即停止对其{" "}
-                {pendingDeleteTrader.exchange === "binance_lead"
-                  ? "BINANCE"
-                  : pendingDeleteTrader.exchange.toUpperCase()}{" "}
-                仓位的轮询监控。
-              </p>
-            </div>
-
-            {deleteMutation.isError && (
-              <div className="p-2.5 bg-[#fef1f2] dark:bg-[#f6465d]/15 border border-[#fed4d8] dark:border-[#f6465d]/30 rounded-lg text-[#e11d48] dark:text-[#f6465d] text-xs flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>{(deleteMutation.error as Error)?.message || "移除失败，请重试"}</span>
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-surface-border">
-              <button
-                type="button"
-                disabled={deleteMutation.isPending}
-                onClick={() => setPendingDeleteTrader(null)}
-                className="px-4 py-2 rounded-lg bg-surface-hover hover:bg-gray-200 dark:hover:bg-[#2a303c] text-gray-700 dark:text-gray-300 font-medium text-xs transition-colors disabled:opacity-50"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={deleteMutation.isPending}
-                onClick={() => deleteMutation.mutate(pendingDeleteTrader.id)}
-                className="px-4 py-2 rounded-lg bg-[#e11d48] hover:bg-[#be123c] dark:bg-[#f6465d] dark:hover:bg-[#e11d48] text-white font-semibold text-xs shadow-sm transition-colors disabled:opacity-50"
-              >
-                {deleteMutation.isPending ? "移除中..." : "确认移除"}
-              </button>
-            </div>
-          </div>
-        )}
-      </BottomSheet>
+        description={
+          pendingDeleteTrader && (
+            <>
+              确定移除{" "}
+              <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                {pendingDeleteTrader.nick_name || pendingDeleteTrader.unique_code}
+              </span>{" "}
+              吗？移除后将立即停止对其{" "}
+              {pendingDeleteTrader.exchange === "binance_lead"
+                ? "BINANCE"
+                : pendingDeleteTrader.exchange.toUpperCase()}{" "}
+              仓位的轮询监控。
+            </>
+          )
+        }
+        onConfirm={() => {
+          if (pendingDeleteTrader) deleteMutation.mutate(pendingDeleteTrader.id);
+        }}
+      />
 
       <TraderRuleSheet
         open={Boolean(editingRuleTrader)}

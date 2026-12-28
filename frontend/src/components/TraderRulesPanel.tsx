@@ -4,6 +4,7 @@ import { api } from "@/lib/api";
 import { Trader, TraderCopyRule } from "@/types";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassSelect } from "@/components/motion/GlassSelect";
 
 interface TraderRulesPanelProps {
   traders: Trader[];
@@ -109,17 +110,18 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
   return (
     <div className="space-y-3 text-xs">
       <div className="flex items-center gap-2">
-        <select
+        <GlassSelect
+          size="sm"
+          triggerClassName="h-9"
+          className="flex-1 min-w-0"
           value={selectedId}
-          onChange={(e) => setSelectedId(Number(e.target.value))}
-          className="flex-1 h-9 px-2.5 rounded-lg border border-surface-border bg-surface text-xs"
-        >
-          {traders.map((t) => (
-            <option key={t.id} value={t.id}>
-              #{t.slot_no ?? t.id} {t.nick_name || t.unique_code.slice(-6)}
-            </option>
-          ))}
-        </select>
+          options={traders.map((t) => ({
+            value: t.id,
+            label: `#${t.slot_no ?? t.id} ${t.nick_name || t.unique_code.slice(-6)}`,
+          }))}
+          onChange={(val) => setSelectedId(Number(val))}
+          ariaLabel="选择交易员"
+        />
         <MachinedToggle
           size="sm"
           checked={enabled}
@@ -142,16 +144,18 @@ export function TraderRulesPanel({ traders }: TraderRulesPanelProps) {
         </div>
         <div className="space-y-1">
           <label className="text-[11px] text-gray-500">方向</label>
-          <select
+          <GlassSelect
+            size="sm"
             value={dirInput}
-            onChange={(e) => setDirInput(e.target.value)}
-            className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface"
-          >
-            <option value="">全局默认</option>
-            <option value="BOTH">双向</option>
-            <option value="LONG_ONLY">仅多</option>
-            <option value="SHORT_ONLY">仅空</option>
-          </select>
+            options={[
+              { value: "", label: "全局默认" },
+              { value: "BOTH", label: "双向" },
+              { value: "LONG_ONLY", label: "仅多" },
+              { value: "SHORT_ONLY", label: "仅空" },
+            ]}
+            onChange={(val) => setDirInput(val)}
+            ariaLabel="方向过滤"
+          />
         </div>
         <div className="space-y-1">
           <label className="text-[11px] text-gray-500">本地止盈 (%)</label>

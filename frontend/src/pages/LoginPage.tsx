@@ -9,6 +9,7 @@ import {
   normalizeApiBase,
   setStoredApiBase,
 } from "@/lib/native";
+import { BottomSheet } from "@/components/BottomSheet";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import appIconUrl from "@/assets/app-icon.png";
 import {
@@ -226,40 +227,6 @@ export function LoginPage() {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {showServerConfig && (
-            <div className="space-y-1.5 animate-fade-in">
-              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
-                后端服务地址{nativeMode ? " *" : "（可选）"}
-              </label>
-              <div className="flex gap-2">
-                <div className="relative flex-1">
-                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-400">
-                    <Server className="w-4 h-4" />
-                  </div>
-                  <input
-                    type="url"
-                    value={apiBase}
-                    onChange={(e) => setApiBase(e.target.value)}
-                    onBlur={() => void probeServerMode(apiBase)}
-                    placeholder="https://your-app.koyeb.app"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    className="w-full pl-10 pr-3 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-xs text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 transition-all font-mono"
-                  />
-                </div>
-                <button
-                  type="button"
-                  disabled={checkingServer}
-                  onClick={() => void probeServerMode(apiBase)}
-                  className="px-3 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-[11px] font-semibold text-gray-600 dark:text-gray-300 shrink-0 disabled:opacity-50"
-                >
-                  {checkingServer ? "检测中" : "检测"}
-                </button>
-              </div>
-            </div>
-          )}
-
           {setupRequired ? (
             <div className="space-y-3">
               <div className="space-y-1">
@@ -347,6 +314,58 @@ export function LoginPage() {
           </button>
         </form>
       </div>
+
+      <BottomSheet
+        open={showServerConfig}
+        onClose={() => setShowServerConfig(false)}
+        title="后端服务地址"
+        subtitle={nativeMode ? "填写 Koyeb 或自托管服务地址" : "Web 同域部署可留空"}
+        maxWidthClass="sm:max-w-sm"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={checkingServer}
+              onClick={() => void probeServerMode(apiBase)}
+              className="px-3.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
+            >
+              {checkingServer ? "检测中..." : "检测连接"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void probeServerMode(apiBase);
+                setShowServerConfig(false);
+              }}
+              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 text-white text-xs font-bold"
+            >
+              完成
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-2">
+          <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
+            服务地址{nativeMode ? " *" : "（可选）"}
+          </label>
+          <div className="relative">
+            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-400">
+              <Server className="w-4 h-4" />
+            </div>
+            <input
+              type="url"
+              value={apiBase}
+              onChange={(e) => setApiBase(e.target.value)}
+              onBlur={() => void probeServerMode(apiBase)}
+              placeholder="https://your-app.koyeb.app"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              className="w-full pl-10 pr-3 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-xs text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 transition-all font-mono"
+            />
+          </div>
+        </div>
+      </BottomSheet>
     </div>
   );
 }

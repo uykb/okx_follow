@@ -24,7 +24,7 @@ import {
   toRollingList,
 } from "@/lib/rollingList";
 import { useTheme } from "@/lib/theme";
-import { BottomSheet } from "@/components/BottomSheet";
+import { ConfirmSheet } from "@/components/ConfirmSheet";
 import { MartinBacktestSheet } from "@/components/MartinBacktestSheet";
 import { MartinSlotSheet } from "@/components/MartinSlotSheet";
 import { PriceAlertsSheet } from "@/components/PriceAlertsSheet";
@@ -32,9 +32,7 @@ import { emitIsland } from "@/components/motion/DynamicIsland";
 import { GlassAccordion } from "@/components/motion/GlassAccordion";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
-import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import {
-  AlertTriangle,
   Bell,
   CandlestickChart,
   ChevronDown,
@@ -301,7 +299,6 @@ export function MartinPage() {
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [showPriceAlerts, setShowPriceAlerts] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
-  const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
   const [activityOpen, setActivityOpen] = useState(true);
   const [livePrice, setLivePrice] = useState<number | null>(null);
@@ -406,18 +403,15 @@ export function MartinPage() {
         durationMs: 3200,
       });
       setPendingConfirm(null);
-      setConfirmAckChecked(false);
       await invalidateAll();
     },
     onError: (err: Error) => {
       emitIsland({ message: `紧急平仓失败: ${err.message}`, tone: "error", durationMs: 3200 });
       setPendingConfirm(null);
-      setConfirmAckChecked(false);
     },
   });
 
   const openConfirmModal = (action: MartinConfirmAction) => {
-    setConfirmAckChecked(false);
     setPendingConfirm(action);
   };
 
@@ -1407,101 +1401,23 @@ export function MartinPage() {
       </div>
 
       {/* Confirmation Sheet */}
-      <BottomSheet
+      <ConfirmSheet
         open={!!pendingConfirm}
-        onClose={() => {
-          if (pendingConfirm && !confirmMeta[pendingConfirm].isPending) {
-            setPendingConfirm(null);
-          }
-        }}
+        onClose={() => setPendingConfirm(null)}
         title={pendingConfirm ? confirmMeta[pendingConfirm].title : ""}
-        disabled={pendingConfirm ? confirmMeta[pendingConfirm].isPending : false}
-        maxWidthClass="sm:max-w-md"
-      >
-        {pendingConfirm && (
-          <div className="space-y-4">
-            <div className="flex items-start gap-3">
-              <div
-                className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${
-                  confirmMeta[pendingConfirm].danger
-                    ? "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
-                    : "bg-amber-50 text-amber-500 dark:bg-amber-500/15"
-                }`}
-              >
-                <AlertTriangle className="w-4 h-4" />
-              </div>
-              <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 pt-0.5">
-                {confirmMeta[pendingConfirm].description}
-              </p>
-            </div>
-
-            {confirmMeta[pendingConfirm].requireCheckbox && (
-              <label className="flex items-start gap-2 rounded-lg border border-[#fed4d8] bg-[#fef1f2] dark:bg-[#f6465d]/10 dark:border-[#f6465d]/30 p-3 text-xs text-[#e11d48] dark:text-[#f6465d] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={confirmAckChecked}
-                  onChange={(e) => setConfirmAckChecked(e.target.checked)}
-                  className="mt-0.5 rounded border-[#f6465d]"
-                />
-                <span className="font-medium select-none">
-                  {confirmMeta[pendingConfirm].requireCheckbox}
-                </span>
-              </label>
-            )}
-
-            {confirmMeta[pendingConfirm].danger ? (
-              <div className="space-y-2.5 pt-1">
-                <SlideToConfirm
-                  danger
-                  label="向右滑动确认平仓撤单"
-                  confirmedLabel="正在平仓撤单..."
-                  disabled={
-                    confirmMeta[pendingConfirm].isPending ||
-                    (Boolean(confirmMeta[pendingConfirm].requireCheckbox) && !confirmAckChecked)
-                  }
-                  isPending={confirmMeta[pendingConfirm].isPending}
-                  resetKey={pendingConfirm}
-                  onConfirm={() => confirmMeta[pendingConfirm].onConfirm()}
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={confirmMeta[pendingConfirm].isPending}
-                    onClick={() => setPendingConfirm(null)}
-                    className="px-3.5 py-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
-                  >
-                    取消
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={confirmMeta[pendingConfirm].isPending}
-                  onClick={() => setPendingConfirm(null)}
-                  className="px-3.5 py-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    confirmMeta[pendingConfirm].isPending ||
-                    (Boolean(confirmMeta[pendingConfirm].requireCheckbox) && !confirmAckChecked)
-                  }
-                  onClick={() => confirmMeta[pendingConfirm].onConfirm()}
-                  className="px-4 py-1.5 rounded-lg text-xs font-bold text-white transition-colors disabled:opacity-50 bg-black hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200"
-                >
-                  {confirmMeta[pendingConfirm].isPending
-                    ? "执行中..."
-                    : confirmMeta[pendingConfirm].confirmLabel}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </BottomSheet>
+        description={pendingConfirm ? confirmMeta[pendingConfirm].description : undefined}
+        danger={pendingConfirm ? confirmMeta[pendingConfirm].danger : false}
+        requireCheckbox={pendingConfirm ? confirmMeta[pendingConfirm].requireCheckbox : undefined}
+        useSlideToConfirm={pendingConfirm ? confirmMeta[pendingConfirm].danger : false}
+        slideLabel="向右滑动确认平仓撤单"
+        slideConfirmedLabel="正在平仓撤单..."
+        confirmLabel={pendingConfirm ? confirmMeta[pendingConfirm].confirmLabel : "确认"}
+        resetKey={pendingConfirm ?? "closed"}
+        isPending={pendingConfirm ? confirmMeta[pendingConfirm].isPending : false}
+        onConfirm={() => {
+          if (pendingConfirm) confirmMeta[pendingConfirm].onConfirm();
+        }}
+      />
     </div>
   );
 }

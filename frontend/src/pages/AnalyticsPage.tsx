@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { DailyPnlPoint, TraderDimensionScores } from "@/types";
+import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 
 const RADAR_LABELS = ["胜率", "盈亏比", "稳健", "滑点", "节奏", "活跃"];
 
@@ -93,6 +94,7 @@ function DailyPnlBars({ points }: { points: DailyPnlPoint[] }) {
 
 export function AnalyticsPage() {
   const [days, setDays] = useState<number>(30);
+  const daysSpring = useSpringIndicator<HTMLDivElement>(days);
 
   const { data: overview } = useQuery({
     queryKey: ["analyticsOverview", days],
@@ -106,21 +108,40 @@ export function AnalyticsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-end gap-1.5">
-        {[7, 30, 90].map((d) => (
-          <button
-            key={d}
-            type="button"
-            onClick={() => setDays(d)}
-            className={`px-3 py-1 rounded-full text-xs font-mono font-semibold border transition-colors ${
-              days === d
-                ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                : "bg-surface text-gray-600 dark:text-gray-300 border-surface-border"
-            }`}
-          >
-            {d}D
-          </button>
-        ))}
+      <div className="flex items-center justify-end">
+        <div
+          ref={daysSpring.containerRef}
+          role="tablist"
+          aria-label="归因时间窗口"
+          className="relative inline-flex items-center gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs"
+        >
+          {daysSpring.ready && (
+            <span
+              aria-hidden="true"
+              style={daysSpring.indicatorStyle}
+              className={`pointer-events-none absolute top-0 left-0 rounded-lg bg-black dark:bg-white shadow-sm ${
+                daysSpring.animate ? "motion-spring-pill" : ""
+              }`}
+            />
+          )}
+          {[7, 30, 90].map((d) => (
+            <button
+              key={d}
+              ref={daysSpring.registerItem(d)}
+              type="button"
+              role="tab"
+              aria-selected={days === d}
+              onClick={() => setDays(d)}
+              className={`relative z-10 px-3 py-1 rounded-lg font-mono font-semibold transition-colors ${
+                days === d
+                  ? "text-white dark:text-black"
+                  : "text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white"
+              }`}
+            >
+              {d}D
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">

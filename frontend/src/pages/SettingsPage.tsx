@@ -1,37 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
-  AlertTriangle,
-  BatteryWarning,
   Bell,
-  CheckCircle2,
-  ChevronDown,
-  CloudUpload,
   Database,
   Download,
   ExternalLink,
   EyeOff,
-  FileDown,
   Fingerprint,
   Info,
   KeyRound,
   LogOut,
   Package,
+  Puzzle,
   RefreshCw,
   Server,
-  Shield,
   Smartphone,
-  Trash2,
   Wifi,
-  XCircle,
 } from "lucide-react";
 import { api, buildApiUrl } from "@/lib/api";
-import { DiagnosticsSection } from "@/components/settings/DiagnosticsSection";
-import { SessionsSection } from "@/components/settings/SessionsSection";
-import { PluginsSection } from "@/plugins/PluginsSection";
-import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsToggleRow,
+} from "@/components/settings/SettingsList";
+import {
+  ServerConnectionSheet,
+  ServerPingResult,
+} from "@/components/settings/ServerConnectionSheet";
+import { CredentialsSheet } from "@/components/settings/CredentialsSheet";
+import { AlertsConfigSheet } from "@/components/settings/AlertsConfigSheet";
+import { DiagnosticsSheet } from "@/components/settings/DiagnosticsSheet";
+import { SessionsSheet } from "@/components/settings/SessionsSheet";
+import { PluginsSheet } from "@/components/settings/PluginsSheet";
 import { useAppActive } from "@/lib/appVisibility";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { formatGMT8DateTime } from "@/lib/date";
@@ -69,104 +71,32 @@ import {
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { compareSemver } from "@/lib/semver";
-import { AlertPreferences, ExchangeTestResponse } from "@/types";
-import { BottomSheet } from "@/components/BottomSheet";
-import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 
-const ALERT_CATEGORIES: Array<{ key: string; label: string }> = [
-  { key: "martin", label: "马丁" },
-  { key: "risk", label: "风控" },
-  { key: "copytrade", label: "跟单" },
-  { key: "signal", label: "信号" },
-  { key: "system", label: "系统" },
-];
-
-function formatUptime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return "-";
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d}d ${h}h ${m}m`;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
-}
-
-function formatBytes(bytes: number | null | undefined): string {
-  if (!bytes || bytes <= 0) return "-";
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
-function SettingsSection({
-  icon,
-  title,
-  badge,
-  open,
-  onToggle,
-  children,
-}: {
-  icon: React.ReactNode;
-  title: string;
-  badge?: React.ReactNode;
-  open: boolean;
-  onToggle: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={onToggle}
-        className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-2.5 text-left hover:bg-surface-hover/50 active:bg-surface-hover transition-colors"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-gray-700 dark:text-gray-300 shrink-0">{icon}</span>
-          <h2 className="text-sm font-bold text-gray-900 dark:text-white truncate">{title}</h2>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {badge}
-          <ChevronDown
-            className={`w-4 h-4 text-gray-400 transition-transform duration-200 ${
-              open ? "rotate-180" : ""
-            }`}
-          />
-        </div>
-      </button>
-      {open && (
-        <div className="px-4 pb-4 pt-3.5 border-t border-surface-border space-y-3.5">
-          {children}
-        </div>
-      )}
-    </section>
-  );
-}
+type SettingsSheetKey =
+  | "server"
+  | "credentials"
+  | "alerts"
+  | "diagnostics"
+  | "sessions"
+  | "plugins"
+  | null;
 
 export function SettingsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const native = isNativeApp();
   const appActive = useAppActive();
-  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
-  const toggleSection = (key: string) =>
-    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  const [activeSheet, setActiveSheet] = useState<SettingsSheetKey>(null);
 
   // Server URL editor & latency test
   const [serverUrl, setServerUrl] = useState(() => getStoredApiBase());
   const [savingServer, setSavingServer] = useState(false);
-  const [pingResult, setPingResult] = useState<{
-    ok: boolean;
-    latencyMs: number;
-    serverVersion?: string;
-    publicIp?: string | null;
-    error?: string;
-  } | null>(null);
+  const [pingResult, setPingResult] = useState<ServerPingResult | null>(null);
   const [pinging, setPinging] = useState(false);
 
-  // Native diagnostics & security
+  // Native diagnostics, security & updater
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [alertStatus, setAlertStatus] = useState<AlertServiceStatus | null>(null);
   const [securityPrefs, setSecurityPrefs] = useState<SecurityPrefs>({
@@ -183,31 +113,6 @@ export function SettingsPage() {
   const [updateStatusText, setUpdateStatusText] = useState<string>("");
   const [downloadProgress, setDownloadProgress] = useState<ApkDownloadProgress | null>(null);
   const latestAssetSizeRef = useRef<number>(0);
-  const [confirmLogoutOthers, setConfirmLogoutOthers] = useState(false);
-  const [confirmForceOverwriteR2, setConfirmForceOverwriteR2] = useState(false);
-
-  // Runtime config (Level 0 SQLite-backed exchange APIs, strategy & password)
-  const [okxApiKeyInput, setOkxApiKeyInput] = useState("");
-  const [okxSecretInput, setOkxSecretInput] = useState("");
-  const [okxPassphraseInput, setOkxPassphraseInput] = useState("");
-  const [binanceApiKeyInput, setBinanceApiKeyInput] = useState("");
-  const [binanceSecretInput, setBinanceSecretInput] = useState("");
-  const [currentPwdInput, setCurrentPwdInput] = useState("");
-  const [newAdminPwdInput, setNewAdminPwdInput] = useState("");
-  const [showOkxCreds, setShowOkxCreds] = useState(false);
-  const [showBinanceCreds, setShowBinanceCreds] = useState(false);
-  const [showPasswordEdit, setShowPasswordEdit] = useState(false);
-  const [exchangeTestResult, setExchangeTestResult] = useState<ExchangeTestResponse | null>(null);
-
-  // Alert preferences form
-  const [alertPrefsForm, setAlertPrefsForm] = useState<AlertPreferences>({
-    muted_categories: [],
-    min_severity: "info",
-    quiet_hours_enabled: false,
-    quiet_start_hour: 23,
-    quiet_end_hour: 7,
-    quiet_allow_critical: true,
-  });
 
   const loadNativeState = useCallback(async () => {
     const [info, autoCheck] = await Promise.all([getAppInfo(), getAutoCheckUpdateEnabled()]);
@@ -283,198 +188,17 @@ export function SettingsPage() {
     retry: false,
   });
 
-  const { data: runtimeSettings, refetch: refetchRuntimeSettings } = useQuery({
-    queryKey: ["runtimeSettings"],
-    queryFn: api.getRuntimeSettings,
-    enabled: Boolean(openSections.alertRules),
-    retry: false,
-  });
-
-  useEffect(() => {
-    if (!runtimeSettings?.alerts) return;
-    setAlertPrefsForm({
-      muted_categories: runtimeSettings.alerts.muted_categories || [],
-      min_severity: runtimeSettings.alerts.min_severity || "info",
-      quiet_hours_enabled: Boolean(runtimeSettings.alerts.quiet_hours_enabled),
-      quiet_start_hour: Number(runtimeSettings.alerts.quiet_start_hour ?? 23),
-      quiet_end_hour: Number(runtimeSettings.alerts.quiet_end_hour ?? 7),
-      quiet_allow_critical: runtimeSettings.alerts.quiet_allow_critical !== false,
-    });
-  }, [runtimeSettings]);
-
-  const {
-    data: diagnostics,
-    isFetching: fetchingDiagnostics,
-    refetch: refetchDiagnostics,
-  } = useQuery({
-    queryKey: ["systemDiagnostics"],
-    queryFn: api.getSystemDiagnostics,
-    enabled: Boolean(openSections.diagnostics),
-    retry: false,
-  });
-
-  const {
-    data: appUpdateInfo,
-    isFetching: checkingUpdate,
-  } = useQuery({
+  const { data: appUpdateInfo, isFetching: checkingUpdate } = useQuery({
     queryKey: ["appUpdate"],
     queryFn: () => api.checkAppUpdate(false),
     staleTime: 5 * 60_000,
-    enabled: Boolean(openSections.version),
+    enabled: autoCheckUpdate,
     retry: false,
   });
 
   useEffect(() => {
     latestAssetSizeRef.current = appUpdateInfo?.asset_size_bytes || 0;
   }, [appUpdateInfo?.asset_size_bytes]);
-
-  const { data: systemConfig, refetch: refetchSystemConfig } = useQuery({
-    queryKey: ["systemConfig"],
-    queryFn: api.getSystemConfig,
-    enabled: Boolean(openSections.runtimeConfig),
-    retry: false,
-  });
-
-  const { data: pluginsList = [] } = useQuery({
-    queryKey: ["plugins"],
-    queryFn: api.getPlugins,
-    enabled: Boolean(openSections.runtimeConfig),
-    retry: false,
-  });
-  const binanceVenuePlugin = pluginsList.find((p) => p.id === "venue.binance_futures");
-
-  const updateSystemConfigMutation = useMutation({
-    mutationFn: api.updateSystemConfig,
-    onSuccess: async (res) => {
-      setOkxApiKeyInput("");
-      setOkxSecretInput("");
-      setOkxPassphraseInput("");
-      setBinanceApiKeyInput("");
-      setBinanceSecretInput("");
-      setCurrentPwdInput("");
-      setNewAdminPwdInput("");
-      setShowOkxCreds(false);
-      setShowBinanceCreds(false);
-      setShowPasswordEdit(false);
-      if (res.dual_position_mode === true) {
-        emitIsland({
-          message: "配置已热生效，但检测到币安双向持仓模式 (Hedge)，请改为单向持仓",
-          tone: "warning",
-          durationMs: 4200,
-        });
-      } else if (res.r2_sync_warning) {
-        emitIsland({
-          message: `配置已热生效（R2 同步警告: ${res.r2_sync_warning}）`,
-          tone: "warning",
-          durationMs: 4200,
-        });
-      } else {
-        emitIsland({ message: "配置已保存并即时热生效", tone: "success" });
-      }
-      await Promise.all([
-        refetchSystemConfig(),
-        refetchDiagnostics(),
-        queryClient.invalidateQueries({ queryKey: ["health"] }),
-        queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] }),
-      ]);
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `配置保存失败: ${err.message}`, tone: "error", durationMs: 3600 });
-    },
-  });
-
-  const testExchangeMutation = useMutation({
-    mutationFn: api.testExchangeConfig,
-    onSuccess: (res) => {
-      setExchangeTestResult(res);
-      if (res.binance?.dual_position_mode) {
-        emitIsland({ message: "警告：币安当前为双向持仓模式", tone: "warning", durationMs: 3600 });
-      } else if (res.okx?.ok || res.binance?.ok) {
-        emitIsland({ message: "交易所连通性检测完成", tone: "success" });
-      } else {
-        emitIsland({ message: "检测完成，请查看结果提示", tone: "warning" });
-      }
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `测试失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const updateSettingsMutation = useMutation({
-    mutationFn: api.updateRuntimeSettings,
-    onSuccess: async () => {
-      emitIsland({ message: "提醒规则已保存", tone: "success" });
-      await refetchRuntimeSettings();
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `提醒规则保存失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const manualBackupMutation = useMutation({
-    mutationFn: (forceOverwrite: boolean = false) => api.triggerManualBackup(forceOverwrite),
-    onSuccess: async (res) => {
-      setConfirmForceOverwriteR2(false);
-      emitIsland({
-        message: res.synced ? "R2 备份同步完成" : "当前数据无变化或未启用 R2",
-        tone: res.synced ? "success" : "info",
-      });
-      await refetchDiagnostics();
-    },
-    onError: (err: Error) => {
-      setConfirmForceOverwriteR2(false);
-      emitIsland({ message: `R2 同步失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const {
-    data: sessionsData,
-    isLoading: loadingSessions,
-    refetch: refetchSessions,
-  } = useQuery({
-    queryKey: ["authSessions"],
-    queryFn: api.getAuthSessions,
-    enabled: Boolean(openSections.sessions),
-    retry: false,
-  });
-
-  const testAppAlertMutation = useMutation({
-    mutationFn: api.testAppAlert,
-    onSuccess: (res) => {
-      emitIsland({ message: res.message || "已发送本机测试提醒", tone: "success" });
-      void queryClient.invalidateQueries({ queryKey: ["appAlerts"] });
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `本机提醒测试失败: ${err.message}`, tone: "error", durationMs: 3200 });
-    },
-  });
-
-  const revokeSessionMutation = useMutation({
-    mutationFn: (id: number) => api.revokeAuthSession(id),
-    onSuccess: async () => {
-      emitIsland({ message: "已下线该设备", tone: "success" });
-      await refetchSessions();
-    },
-    onError: (err: Error) => {
-      emitIsland({ message: `操作失败: ${err.message}`, tone: "error" });
-    },
-  });
-
-  const logoutOthersMutation = useMutation({
-    mutationFn: () => api.logoutAllSessions(false),
-    onSuccess: async (res) => {
-      setConfirmLogoutOthers(false);
-      emitIsland({
-        message: `已下线其他 ${res.revoked_count} 台设备`,
-        tone: "success",
-      });
-      await refetchSessions();
-    },
-    onError: (err: Error) => {
-      setConfirmLogoutOthers(false);
-      emitIsland({ message: `操作失败: ${err.message}`, tone: "error" });
-    },
-  });
 
   const handleSaveServerUrl = async () => {
     const cleaned = normalizeApiBase(serverUrl);
@@ -575,18 +299,6 @@ export function SettingsPage() {
       emitIsland({ message: "已处于电池优化白名单", tone: "success" });
     }
     void loadNativeState();
-  };
-
-  const toggleMutedCategory = (cat: string) => {
-    setAlertPrefsForm((prev) => {
-      const has = prev.muted_categories.includes(cat);
-      return {
-        ...prev,
-        muted_categories: has
-          ? prev.muted_categories.filter((c) => c !== cat)
-          : [...prev.muted_categories, cat],
-      };
-    });
   };
 
   const handleExportDiagnostics = async () => {
@@ -691,7 +403,11 @@ export function SettingsPage() {
                 }
           );
           setUpdateStatusText(`更新失败：${errText}`);
-          emitIsland({ message: `${errText}，可点击打开发布页面手动下载`, tone: "warning", durationMs: 3600 });
+          emitIsland({
+            message: `${errText}，可点击打开发布页面手动下载`,
+            tone: "warning",
+            durationMs: 3600,
+          });
         }
       } finally {
         setUpdatingApk(false);
@@ -714,8 +430,6 @@ export function SettingsPage() {
   };
 
   const capabilities = health?.data?.capabilities;
-  const sessions = sessionsData?.items || [];
-  const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
   const lastSynced = getLastSyncedAt();
   const deviceId = getOrCreateDeviceId();
 
@@ -725,22 +439,16 @@ export function SettingsPage() {
     appUpdateInfo?.version ||
     health?.latest_app_version ||
     health?.data?.latest_app_version ||
-    diagnostics?.app_release?.latest_app_version ||
-    runtimeSettings?.app_release?.latest_app_version ||
     "";
   const minAppVersion =
     appUpdateInfo?.min_app_version ||
     health?.min_app_version ||
     health?.data?.min_app_version ||
-    diagnostics?.app_release?.min_app_version ||
-    runtimeSettings?.app_release?.min_app_version ||
     "";
   const releaseUrl =
     appUpdateInfo?.release_url ||
     health?.release_url ||
     health?.data?.release_url ||
-    diagnostics?.app_release?.release_url ||
-    runtimeSettings?.app_release?.release_url ||
     "";
   const hasUpdate = Boolean(latestAppVersion && compareSemver(latestAppVersion, localVersion) > 0);
   const forceUpdate = Boolean(minAppVersion && compareSemver(minAppVersion, localVersion) > 0);
@@ -780,931 +488,248 @@ export function SettingsPage() {
     ? `发现新版本 v${latestAppVersion}${assetSizeMiB ? ` · ${assetSizeMiB}` : ""}`
     : `当前已是最新版本 v${localVersion}`;
 
+  const alertsBadge = native ? (
+    <span
+      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+        alertStatus?.running
+          ? alertStatus.ignoringBatteryOptimizations
+            ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
+            : "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
+          : "bg-surface-subtle text-gray-500 dark:text-gray-400"
+      }`}
+    >
+      {alertStatus?.running
+        ? alertStatus.ignoringBatteryOptimizations
+          ? "运行中"
+          : "待白名单"
+        : "已停止"}
+    </span>
+  ) : (
+    <span className="text-[10px] text-gray-400">规则配置</span>
+  );
+
   return (
-    <div className="space-y-4 md:space-y-5 max-w-3xl mx-auto">
-      {/* Page Title */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-lg sm:text-xl font-extrabold text-gray-900 dark:text-white">
-            设置中心
-          </h1>
-        </div>
-        <button
-          type="button"
-          onClick={() => void loadNativeState()}
-          className="p-2 rounded-xl border border-surface-border bg-surface hover:bg-surface-hover text-gray-600 dark:text-gray-300 transition-colors"
-          aria-label="刷新状态"
-          title="刷新状态"
-        >
-          <RefreshCw className="w-4 h-4" />
-        </button>
-      </div>
-
-      {/* 1. Server Connection */}
-      <SettingsSection
-        icon={<Server className="w-4 h-4" />}
-        title="服务器连接"
-        open={Boolean(openSections.server)}
-        onToggle={() => toggleSection("server")}
-        badge={
-          health?.status ? (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-mono font-semibold">
-              <Wifi className="w-3 h-3" />
-              <span>在线</span>
-            </span>
-          ) : (
-            <span className="text-[10px] font-mono text-gray-400">
-              {serverUrl ? "待连接" : "未配置"}
-            </span>
-          )
-        }
-      >
-
-        <div className="space-y-2">
-          <label className="block text-xs text-gray-500 dark:text-gray-400">
-            Koyeb / 后端服务地址
-          </label>
-          <div className="flex flex-col sm:flex-row gap-2">
-            <input
-              type="url"
-              value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
-              placeholder="https://your-app.koyeb.app（Web 同域可留空）"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              className="flex-1 px-3 py-2 rounded-xl bg-surface-subtle border border-surface-border text-xs font-mono text-gray-900 dark:text-white focus:outline-none focus:border-black dark:focus:border-white transition-colors"
-            />
-            <div className="flex gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={pinging}
-                onClick={() => void handlePingServer()}
-                className="flex-1 sm:flex-none px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 transition-colors disabled:opacity-50"
-              >
-                {pinging ? "测速中..." : "延迟测试"}
-              </button>
-              <button
-                type="button"
-                disabled={savingServer}
-                onClick={() => void handleSaveServerUrl()}
-                className="flex-1 sm:flex-none px-3.5 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
-              >
-                {savingServer ? "保存中..." : "保存"}
-              </button>
-            </div>
-          </div>
-
-          {pingResult && (
-            <div
-              className={`rounded-xl border px-3 py-2 text-xs space-y-1.5 ${
-                pingResult.ok
-                  ? "bg-[#eafaf3] border-[#a3e9cb] text-[#008a52] dark:bg-[#00c076]/12 dark:border-[#00c076]/30 dark:text-[#00c076]"
-                  : "bg-[#fef1f2] border-[#fed4d8] text-[#e11d48] dark:bg-[#f6465d]/12 dark:border-[#f6465d]/30 dark:text-[#f6465d]"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  {pingResult.ok ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <XCircle className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span>
-                    {pingResult.ok
-                      ? `连通正常${pingResult.serverVersion ? ` · v${pingResult.serverVersion}` : ""}`
-                      : `连接失败: ${pingResult.error}`}
-                  </span>
-                </span>
-                <span className="font-mono font-bold shrink-0">{pingResult.latencyMs} ms</span>
-              </div>
-              {pingResult.ok && (
-                <div className="pt-1.5 border-t border-[#a3e9cb]/70 dark:border-[#00c076]/25 flex items-center justify-between gap-2 text-[11px]">
-                  <span className="font-mono truncate">
-                    公网 IP: <strong>{pingResult.publicIp || "暂未获取到"}</strong>
-                  </span>
-                  {pingResult.publicIp && (
-                    <CopyActionButton
-                      text={pingResult.publicIp}
-                      label="复制"
-                      successMessage="已复制服务器公网 IP"
-                      title="复制公网 IP"
-                      className="px-2 py-0.5 rounded-md border border-[#a3e9cb] dark:border-[#00c076]/35 bg-white/70 dark:bg-black/25 text-[10px] font-semibold shrink-0"
-                    />
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {capabilities && (
-          <div className="pt-2 border-t border-surface-border flex flex-wrap gap-2 text-[11px]">
-            {[
-              { label: "R2 备份", ok: capabilities.r2_enabled },
-              { label: "自动跟单", ok: capabilities.copytrade_enabled },
-            ].map((cap) => (
-              <span
-                key={cap.label}
-                className={`px-2 py-0.5 rounded-md border font-medium ${
-                  cap.ok
-                    ? "bg-[#eafaf3] border-[#a3e9cb] text-[#008a52] dark:bg-[#00c076]/12 dark:border-[#00c076]/30 dark:text-[#00c076]"
-                    : "bg-surface-subtle border-surface-border text-gray-500 dark:text-gray-400"
-                }`}
-              >
-                {cap.label}: {cap.ok ? "已启用" : "未配置"}
+    <div className="space-y-4 max-w-3xl mx-auto">
+      {/* Group 1: Connection & Account */}
+      <SettingsGroup title="连接与账户">
+        <SettingsRow
+          icon={<Server className="w-4 h-4" />}
+          title="服务器连接"
+          subtitle={serverUrl || "Web 同域默认连接"}
+          badge={
+            health?.status ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-mono font-semibold">
+                <Wifi className="w-3 h-3" />
+                <span>在线</span>
               </span>
-            ))}
-          </div>
-        )}
-      </SettingsSection>
-
-      {/* 1.5 Exchange APIs, Strategy & Admin Password (SQLite Hot-Reload) */}
-      <SettingsSection
-        icon={<KeyRound className="w-4 h-4" />}
-        title="交易所凭证"
-        open={Boolean(openSections.runtimeConfig)}
-        onToggle={() => toggleSection("runtimeConfig")}
-        badge={
-          <span className="text-[10px] font-mono text-gray-400">
-            {systemConfig?.exchange_binance?.has_credentials ? "币安已配" : "未配 API"}
-            {systemConfig?.r2_boot?.source === "sentinel_boot" ? " · 1-Var" : ""}
-          </span>
-        }
-      >
-        <div className="space-y-3 text-xs">
-          {/* Compact clickable exchange credential chips (tap to expand/edit) */}
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              aria-expanded={showOkxCreds}
-              onClick={() => setShowOkxCreds((v) => !v)}
-              className={`rounded-xl border p-2.5 text-left transition-colors flex items-center justify-between gap-2 ${
-                showOkxCreds
-                  ? "bg-surface border-black dark:border-white ring-1 ring-black/10 dark:ring-white/15"
-                  : "bg-surface-subtle border-surface-border hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-7 h-7 rounded-lg bg-black dark:bg-white text-white dark:text-black text-[9px] font-extrabold tracking-tight flex items-center justify-center shrink-0">
-                  OKX
-                </span>
-                <div className="min-w-0">
-                  <span className="text-[10px] text-gray-400 block leading-tight">OKX API</span>
-                  <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
-                    {systemConfig?.exchange_okx?.has_credentials
-                      ? systemConfig.exchange_okx.api_key_masked || "已配置"
-                      : "未配置"}
-                  </span>
-                </div>
-              </div>
-              <ChevronDown
-                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
-                  showOkxCreds ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-
-            <button
-              type="button"
-              aria-expanded={showBinanceCreds}
-              onClick={() => setShowBinanceCreds((v) => !v)}
-              className={`rounded-xl border p-2.5 text-left transition-colors flex items-center justify-between gap-2 ${
-                showBinanceCreds
-                  ? "bg-surface border-black dark:border-white ring-1 ring-black/10 dark:ring-white/15"
-                  : "bg-surface-subtle border-surface-border hover:bg-surface-hover"
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-7 h-7 rounded-lg bg-[#f0b90b] text-black text-[9px] font-extrabold tracking-tight flex items-center justify-center shrink-0">
-                  BN
-                </span>
-                <div className="min-w-0">
-                  <span className="text-[10px] text-gray-400 block leading-tight">币安合约</span>
-                  <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
-                    {systemConfig?.exchange_binance?.has_credentials
-                      ? systemConfig.exchange_binance.api_key_masked || "已配置"
-                      : "未配置"}
-                  </span>
-                </div>
-              </div>
-              <ChevronDown
-                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
-                  showBinanceCreds ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-          </div>
-
-          {/* OKX credentials (hidden until icon/card tapped) */}
-          {showOkxCreds && (
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2 animate-fade-in">
-              <div className="font-semibold text-gray-900 dark:text-white">OKX 凭证（仅需只读）</div>
-              <input
-                type="text"
-                value={okxApiKeyInput}
-                onChange={(e) => setOkxApiKeyInput(e.target.value)}
-                placeholder={
-                  systemConfig?.exchange_okx?.has_credentials
-                    ? "OKX API Key（留空保持原值）"
-                    : "OKX API Key"
-                }
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  type="password"
-                  value={okxSecretInput}
-                  onChange={(e) => setOkxSecretInput(e.target.value)}
-                  placeholder="Secret Key（留空保持原值）"
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                />
-                <input
-                  type="password"
-                  value={okxPassphraseInput}
-                  onChange={(e) => setOkxPassphraseInput(e.target.value)}
-                  placeholder="Passphrase（留空保持原值）"
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Binance credentials (hidden until icon/card tapped) */}
-          {showBinanceCreds && (
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2 animate-fade-in">
-              <div className="font-semibold text-gray-900 dark:text-white">
-                币安合约凭证（禁开提现 + 绑白名单 IP）
-              </div>
-              <input
-                type="text"
-                value={binanceApiKeyInput}
-                onChange={(e) => setBinanceApiKeyInput(e.target.value)}
-                placeholder={
-                  systemConfig?.exchange_binance?.has_credentials
-                    ? "Binance API Key（留空保持原值）"
-                    : "Binance API Key"
-                }
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-              <input
-                type="password"
-                value={binanceSecretInput}
-                onChange={(e) => setBinanceSecretInput(e.target.value)}
-                placeholder="Binance Secret Key（留空保持原值）"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-              {binanceVenuePlugin && (
-                <div className="pt-2 border-t border-surface-border">
-                  <PluginSchemaForm plugin={binanceVenuePlugin} />
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Admin password change (collapsed by default) */}
-          <div className="rounded-xl bg-surface-subtle border border-surface-border overflow-hidden">
-            <button
-              type="button"
-              aria-expanded={showPasswordEdit}
-              onClick={() => setShowPasswordEdit((v) => !v)}
-              className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-hover transition-colors"
-            >
-              <span className="font-semibold text-gray-900 dark:text-white">修改管理员密码</span>
-              <ChevronDown
-                className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
-                  showPasswordEdit ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-            {showPasswordEdit && (
-              <div className="px-3 pb-3 pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2 border-t border-surface-border/70 animate-fade-in">
-                <input
-                  type="password"
-                  value={currentPwdInput}
-                  onChange={(e) => setCurrentPwdInput(e.target.value)}
-                  placeholder="当前管理员密码"
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                />
-                <input
-                  type="password"
-                  value={newAdminPwdInput}
-                  onChange={(e) => setNewAdminPwdInput(e.target.value)}
-                  placeholder="新密码（至少 8 位）"
-                  className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-                />
-              </div>
-            )}
-          </div>
-
-          {exchangeTestResult && (
-            <div className="rounded-xl border border-surface-border bg-surface-subtle p-2.5 text-[11px] space-y-1 font-mono">
-              <div
-                className={
-                  exchangeTestResult.okx?.ok
-                    ? "text-[#008a52] dark:text-[#00c076]"
-                    : "text-gray-500 dark:text-gray-400"
-                }
-              >
-                OKX: {exchangeTestResult.okx?.message}
-              </div>
-              <div
-                className={
-                  exchangeTestResult.binance?.dual_position_mode
-                    ? "text-amber-600 dark:text-amber-400 font-bold"
-                    : exchangeTestResult.binance?.ok
-                    ? "text-[#008a52] dark:text-[#00c076]"
-                    : "text-gray-500 dark:text-gray-400"
-                }
-              >
-                Binance: {exchangeTestResult.binance?.message}
-                {exchangeTestResult.binance?.balance_usdt
-                  ? ` (余额 ${exchangeTestResult.binance.balance_usdt} U)`
-                  : ""}
-              </div>
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              disabled={testExchangeMutation.isPending}
-              onClick={() =>
-                testExchangeMutation.mutate({
-                  okx_api_key: okxApiKeyInput.trim() || undefined,
-                  okx_secret_key: okxSecretInput.trim() || undefined,
-                  okx_passphrase: okxPassphraseInput.trim() || undefined,
-                  binance_api_key: binanceApiKeyInput.trim() || undefined,
-                  binance_secret_key: binanceSecretInput.trim() || undefined,
-                })
-              }
-              className="px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
-            >
-              {testExchangeMutation.isPending ? "检测中..." : "测试连通与持仓模式"}
-            </button>
-            <button
-              type="button"
-              disabled={updateSystemConfigMutation.isPending}
-              onClick={() =>
-                updateSystemConfigMutation.mutate({
-                  exchange_okx:
-                    okxApiKeyInput.trim() || okxSecretInput.trim() || okxPassphraseInput.trim()
-                      ? {
-                          api_key: okxApiKeyInput.trim() || undefined,
-                          secret_key: okxSecretInput.trim() || undefined,
-                          passphrase: okxPassphraseInput.trim() || undefined,
-                        }
-                      : undefined,
-                  exchange_binance:
-                    binanceApiKeyInput.trim() || binanceSecretInput.trim()
-                      ? {
-                          api_key: binanceApiKeyInput.trim() || undefined,
-                          secret_key: binanceSecretInput.trim() || undefined,
-                        }
-                      : undefined,
-                  password_change: newAdminPwdInput.trim()
-                    ? {
-                        current_password: currentPwdInput.trim(),
-                        new_admin_password: newAdminPwdInput.trim(),
-                      }
-                    : undefined,
-                })
-              }
-              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold disabled:opacity-50"
-            >
-              {updateSystemConfigMutation.isPending ? "保存中..." : "保存并热生效"}
-            </button>
-          </div>
-        </div>
-      </SettingsSection>
-
-      {/* 2. Native Alert Service & Test Actions */}
-      <SettingsSection
-        icon={<Bell className="w-4 h-4" />}
-        title="本机提醒服务"
-        open={Boolean(openSections.alertService)}
-        onToggle={() => toggleSection("alertService")}
-        badge={
-          native ? (
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                alertStatus?.running
-                  ? alertStatus.ignoringBatteryOptimizations
-                    ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
-                    : "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
-                  : "bg-surface-subtle text-gray-500 dark:text-gray-400"
-              }`}
-            >
-              {alertStatus?.running
-                ? alertStatus.ignoringBatteryOptimizations
-                  ? "运行中"
-                  : "待加白名单"
-                : "已停止"}
-            </span>
-          ) : (
-            <span className="text-[10px] text-gray-400">仅 App</span>
-          )
-        }
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-gray-700 dark:text-gray-200">
-            后台实时提醒守护
-          </span>
-          {native ? (
-            <MachinedToggle
-              size="sm"
-              checked={alertsEnabled}
-              onChange={() => void handleToggleNativeAlerts()}
-              ariaLabel="切换本机后台提醒服务"
-              title={alertsEnabled ? "关闭本机后台提醒" : "开启本机后台提醒"}
-            />
-          ) : (
-            <span className="text-[11px] text-gray-400">仅 Android App 支持后台保活</span>
-          )}
-        </div>
-
-        {native && alertStatus && (
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[11px] text-gray-400 block">服务运行</span>
-              <span
-                className={`font-semibold ${
-                  alertStatus.running
-                    ? "text-[#008a52] dark:text-[#00c076]"
-                    : "text-gray-500 dark:text-gray-400"
-                }`}
-              >
-                {alertStatus.running ? "运行中" : "已停止"}
+            ) : (
+              <span className="text-[10px] font-mono text-gray-400">
+                {serverUrl ? "待连接" : "未配置"}
               </span>
-            </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[11px] text-gray-400 block">通知权限</span>
-              <span
-                className={`font-semibold ${
-                  alertStatus.permissionGranted
-                    ? "text-[#008a52] dark:text-[#00c076]"
-                    : "text-[#e11d48] dark:text-[#f6465d]"
-                }`}
-              >
-                {alertStatus.permissionGranted ? "已授权" : "未授权"}
+            )
+          }
+          onClick={() => setActiveSheet("server")}
+        />
+        <SettingsRow
+          icon={<KeyRound className="w-4 h-4" />}
+          title="交易所凭证与密码"
+          subtitle="OKX 只读 / 币安合约 / 管理员密码"
+          onClick={() => setActiveSheet("credentials")}
+        />
+      </SettingsGroup>
+
+      {/* Group 2: Alerts & Security */}
+      <SettingsGroup title="通知与安全">
+        <SettingsRow
+          icon={<Bell className="w-4 h-4" />}
+          title="提醒与免打扰"
+          subtitle="后台守护、静音分类与夜间免打扰"
+          badge={alertsBadge}
+          onClick={() => setActiveSheet("alerts")}
+        />
+        <SettingsToggleRow
+          icon={<Fingerprint className="w-4 h-4" />}
+          title="生物识别应用锁"
+          subtitle={!native ? "仅 Android App" : !securityPrefs.biometricAvailable ? "当前设备不可用" : "启动与敏感操作验证"}
+          checked={securityPrefs.biometricEnabled}
+          disabled={!native || !securityPrefs.biometricAvailable}
+          onChange={() => void handleToggleBiometric()}
+          ariaLabel="切换生物识别应用锁"
+        />
+        <SettingsToggleRow
+          icon={<EyeOff className="w-4 h-4" />}
+          title="隐私防截屏保护"
+          subtitle={!native ? "仅 Android App" : "防止截屏与多任务预览泄露"}
+          checked={securityPrefs.privacyScreenEnabled}
+          disabled={!native}
+          onChange={() => void handleTogglePrivacy()}
+          ariaLabel="切换隐私防截屏保护"
+        />
+        <SettingsRow
+          icon={<Smartphone className="w-4 h-4" />}
+          title="已登录设备"
+          subtitle="查看活跃会话与远程下线"
+          onClick={() => setActiveSheet("sessions")}
+        />
+      </SettingsGroup>
+
+      {/* Group 3: System & Extensions */}
+      <SettingsGroup title="系统与运维">
+        <SettingsRow
+          icon={<Database className="w-4 h-4" />}
+          title="系统诊断与 R2 备份"
+          subtitle="运行状态、云端快照与本机日志导出"
+          badge={
+            capabilities?.r2_enabled !== undefined ? (
+              <span className="text-[10px] font-mono text-gray-400">
+                {capabilities.r2_enabled ? "R2 已启" : "R2 未启"}
               </span>
-            </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[11px] text-gray-400 block">最新 Alert ID</span>
-              <span className="font-mono font-bold text-gray-900 dark:text-white">
-                #{alertStatus.lastAlertId}
-              </span>
-            </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-              <span className="text-[11px] text-gray-400 block">最近 HTTP</span>
-              <span className="font-mono font-bold text-gray-900 dark:text-white">
-                {alertStatus.lastHttpCode || "-"}
-              </span>
-            </div>
-            <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5 col-span-2 sm:col-span-2 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-gray-400">电池优化白名单</span>
-                <span
-                  className={`font-semibold ${
-                    alertStatus.ignoringBatteryOptimizations
-                      ? "text-[#008a52] dark:text-[#00c076]"
-                      : "text-amber-600 dark:text-amber-400"
-                  }`}
-                >
-                  {alertStatus.ignoringBatteryOptimizations ? "已加入白名单" : "未忽略电池优化"}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {!alertStatus.ignoringBatteryOptimizations && (
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenBatterySettings("request")}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-black text-white dark:bg-white dark:text-black text-[11px] font-semibold"
-                  >
-                    <BatteryWarning className="w-3 h-3" />
-                    <span>一键加入白名单</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void handleOpenBatterySettings("app_details")}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-gray-700 dark:text-gray-200 text-[11px] font-semibold"
-                >
-                  <span>应用详情</span>
-                </button>
-              </div>
-            </div>
+            ) : undefined
+          }
+          onClick={() => setActiveSheet("diagnostics")}
+        />
+        <SettingsRow
+          icon={<Puzzle className="w-4 h-4" />}
+          title="扩展模块"
+          subtitle="外部信号、市场哨兵与多通道执行"
+          onClick={() => setActiveSheet("plugins")}
+        />
+      </SettingsGroup>
+
+      {/* Version & Update Direct Compact Card */}
+      <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
+        <div className="px-4 py-3 flex items-center justify-between gap-2.5 border-b border-surface-border">
+          <div className="flex items-center gap-2 min-w-0">
+            <Info className="w-4 h-4 text-gray-700 dark:text-gray-300 shrink-0" />
+            <h2 className="text-sm font-bold text-gray-900 dark:text-white truncate">
+              版本与更新
+            </h2>
           </div>
-        )}
-
-        {native && alertStatus?.lastError && (
-          <div className="rounded-xl bg-[#fef1f2] dark:bg-[#f6465d]/12 border border-[#fed4d8] dark:border-[#f6465d]/30 px-3 py-2 text-[11px] font-mono text-[#e11d48] dark:text-[#f6465d] break-all">
-            最近错误: {alertStatus.lastError}
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <button
-            type="button"
-            disabled={testAppAlertMutation.isPending}
-            onClick={() => testAppAlertMutation.mutate()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
-          >
-            <Bell className={`w-3.5 h-3.5 ${testAppAlertMutation.isPending ? "animate-pulse" : ""}`} />
-            <span>{testAppAlertMutation.isPending ? "发送中..." : "测试本机提醒"}</span>
-          </button>
-        </div>
-      </SettingsSection>
-
-      {/* 2.6 Alert Rules & Quiet Hours */}
-      <SettingsSection
-        icon={<Bell className="w-4 h-4" />}
-        title="提醒规则与免打扰"
-        open={Boolean(openSections.alertRules)}
-        onToggle={() => toggleSection("alertRules")}
-        badge={
-          <span className="text-[10px] font-semibold text-gray-400">
-            {alertPrefsForm.quiet_hours_enabled
-              ? "免打扰已开"
-              : alertPrefsForm.min_severity === "critical"
-              ? "仅紧急"
-              : alertPrefsForm.min_severity === "warning"
-              ? "仅告警+"
-              : "全部提示"}
-          </span>
-        }
-      >
-
-        <div className="space-y-3 text-xs">
-          <div className="space-y-1.5">
-            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">最低推送级别</span>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(
-                [
-                  { key: "info", label: "全部提示" },
-                  { key: "warning", label: "仅告警+" },
-                  { key: "critical", label: "仅紧急" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setAlertPrefsForm((p) => ({ ...p, min_severity: opt.key }))}
-                  className={`py-2 rounded-xl border font-semibold transition-colors ${
-                    alertPrefsForm.min_severity === opt.key
-                      ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
-                      : "bg-surface-subtle text-gray-600 dark:text-gray-300 border-surface-border hover:bg-surface-hover"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-              分类静音标签（点击切换）
-            </span>
-            <div className="flex flex-wrap gap-1.5">
-              {ALERT_CATEGORIES.map((cat) => {
-                const muted = alertPrefsForm.muted_categories.includes(cat.key);
-                return (
-                  <button
-                    key={cat.key}
-                    type="button"
-                    onClick={() => toggleMutedCategory(cat.key)}
-                    className={`px-3 py-1.5 rounded-full border font-semibold transition-colors ${
-                      muted
-                        ? "bg-[#fef1f2] text-[#e11d48] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30 line-through"
-                        : "bg-surface-subtle text-gray-700 dark:text-gray-200 border-surface-border hover:bg-surface-hover"
-                    }`}
-                  >
-                    {muted ? `已静音 · ${cat.label}` : cat.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-gray-900 dark:text-white">夜间免打扰</span>
-              <MachinedToggle
-                size="sm"
-                checked={alertPrefsForm.quiet_hours_enabled}
-                onChange={() =>
-                  setAlertPrefsForm((p) => ({
-                    ...p,
-                    quiet_hours_enabled: !p.quiet_hours_enabled,
-                  }))
-                }
-                ariaLabel="切换夜间免打扰"
-              />
-            </div>
-
-            {alertPrefsForm.quiet_hours_enabled && (
-              <div className="space-y-2.5 pt-2 border-t border-surface-border">
-                <div className="grid grid-cols-2 gap-2.5">
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                      开始小时 (0-23)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={23}
-                      value={alertPrefsForm.quiet_start_hour}
-                      onChange={(e) =>
-                        setAlertPrefsForm((p) => ({
-                          ...p,
-                          quiet_start_hour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
-                        }))
-                      }
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border font-mono"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-                      结束小时 (0-23)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={23}
-                      value={alertPrefsForm.quiet_end_hour}
-                      onChange={(e) =>
-                        setAlertPrefsForm((p) => ({
-                          ...p,
-                          quiet_end_hour: Math.max(0, Math.min(23, Number(e.target.value) || 0)),
-                        }))
-                      }
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border font-mono"
-                    />
-                  </label>
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-gray-600 dark:text-gray-300">
-                    紧急告警穿透免打扰
-                  </span>
-                  <MachinedToggle
-                    size="sm"
-                    checked={alertPrefsForm.quiet_allow_critical}
-                    onChange={() =>
-                      setAlertPrefsForm((p) => ({
-                        ...p,
-                        quiet_allow_critical: !p.quiet_allow_critical,
-                      }))
-                    }
-                    ariaLabel="紧急告警穿透免打扰"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              disabled={updateSettingsMutation.isPending}
-              onClick={() => updateSettingsMutation.mutate({ alerts: alertPrefsForm })}
-              className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold transition-colors disabled:opacity-50"
-            >
-              {updateSettingsMutation.isPending ? "保存中..." : "保存提醒规则"}
-            </button>
-          </div>
-        </div>
-      </SettingsSection>
-
-      {/* 2.7 System Diagnostics & R2 Backup */}
-      <DiagnosticsSection
-        open={Boolean(openSections.diagnostics)}
-        onToggle={() => toggleSection("diagnostics")}
-        native={native}
-        diagnostics={diagnostics}
-        fetchingDiagnostics={fetchingDiagnostics}
-        onRefresh={() => void refetchDiagnostics()}
-        diagSummary={diagSummary}
-        manualBackupPending={manualBackupMutation.isPending}
-        onManualBackup={() => manualBackupMutation.mutate(false)}
-        onConfirmForceOverwrite={() => setConfirmForceOverwriteR2(true)}
-        exportingDiag={exportingDiag}
-        onExportDiagnostics={() => void handleExportDiagnostics()}
-        formatUptime={formatUptime}
-        formatBytes={formatBytes}
-      />
-
-      {/* 3. Security & Privacy */}
-      <SettingsSection
-        icon={<Shield className="w-4 h-4" />}
-        title="安全与隐私"
-        open={Boolean(openSections.security)}
-        onToggle={() => toggleSection("security")}
-        badge={
-          <span className="text-[10px] font-semibold text-gray-400">
-            {securityPrefs.biometricEnabled || securityPrefs.privacyScreenEnabled
-              ? "已保护"
-              : native
-              ? "未开启"
-              : "仅 App"}
-          </span>
-        }
-      >
-
-        <div className="divide-y divide-surface-border">
-          <div className="py-2.5 flex items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <Fingerprint className="w-4 h-4 text-gray-500 mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-gray-900 dark:text-white">
-                  生物识别应用锁
-                </div>
-                {(!native || !securityPrefs.biometricAvailable) && (
-                  <div className="text-[11px] text-gray-400">
-                    {!native ? "仅 App" : "不可用"}
-                  </div>
-                )}
-              </div>
-            </div>
-            <MachinedToggle
-              size="sm"
-              checked={securityPrefs.biometricEnabled}
-              disabled={!native || !securityPrefs.biometricAvailable}
-              onChange={() => void handleToggleBiometric()}
-              ariaLabel="切换生物识别应用锁"
-            />
-          </div>
-
-          <div className="py-2.5 flex items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <EyeOff className="w-4 h-4 text-gray-500 mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-gray-900 dark:text-white">
-                  隐私防截屏保护
-                </div>
-                {!native && <div className="text-[11px] text-gray-400">仅 App</div>}
-              </div>
-            </div>
-            <MachinedToggle
-              size="sm"
-              checked={securityPrefs.privacyScreenEnabled}
-              disabled={!native}
-              onChange={() => void handleTogglePrivacy()}
-              ariaLabel="切换隐私防截屏保护"
-            />
-          </div>
-        </div>
-      </SettingsSection>
-
-      {/* 4. Logged-in Devices */}
-      <SessionsSection
-        open={Boolean(openSections.sessions)}
-        onToggle={() => toggleSection("sessions")}
-        sessions={sessions}
-        loading={loadingSessions}
-        otherSessionsCount={otherSessionsCount}
-        revokePending={revokeSessionMutation.isPending}
-        onRevoke={(id) => revokeSessionMutation.mutate(id)}
-        onConfirmLogoutOthers={() => setConfirmLogoutOthers(true)}
-      />
-
-      {/* 5. Version & Update Check */}
-      <SettingsSection
-        icon={<Info className="w-4 h-4" />}
-        title="版本与更新"
-        open={Boolean(openSections.version)}
-        onToggle={() => toggleSection("version")}
-        badge={
-          forceUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold">
+          {forceUpdate ? (
+            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold shrink-0">
               需要更新
             </span>
           ) : hasUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold">
+            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold shrink-0">
               v{latestAppVersion} 可更新
             </span>
           ) : (
-            <span className="text-[10px] font-mono text-gray-400">
+            <span className="text-[10px] font-mono text-gray-400 shrink-0">
               v{localVersion} · 最新
             </span>
-          )
-        }
-      >
-        {/* Auto-check toggle modeled after native updater */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-xs font-bold text-gray-900 dark:text-white">自动检查更新</div>
-          </div>
-          <MachinedToggle
-            size="sm"
-            checked={autoCheckUpdate}
-            onChange={() => void handleToggleAutoCheckUpdate()}
-            ariaLabel="切换启动时自动检查更新"
-          />
+          )}
         </div>
 
-        {/* Compact unified version & action card */}
-        <div className="rounded-xl bg-surface-subtle border border-surface-border px-3.5 py-3 space-y-2.5">
+        <div className="px-4 pb-4 pt-3.5 space-y-3">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-gray-900 dark:text-white min-w-0 max-w-full">
-                <Package className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span className="truncate">
-                  v{hasUpdate ? latestAppVersion : localVersion} • {deviceAbi}
-                </span>
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-gray-900 dark:text-white">自动检查更新</div>
+            </div>
+            <MachinedToggle
+              size="sm"
+              checked={autoCheckUpdate}
+              onChange={() => void handleToggleAutoCheckUpdate()}
+              ariaLabel="切换启动时自动检查更新"
+            />
+          </div>
+
+          <div className="rounded-xl bg-surface-subtle border border-surface-border px-3.5 py-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="inline-flex items-center gap-1.5 font-mono font-bold text-xs text-gray-900 dark:text-white min-w-0 max-w-full">
+                  <Package className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="truncate">
+                    v{hasUpdate ? latestAppVersion : localVersion} • {deviceAbi}
+                  </span>
+                </div>
+                <div
+                  className={`text-[11px] leading-snug ${
+                    isUpdateError
+                      ? "text-[#e11d48] dark:text-[#f6465d]"
+                      : "text-gray-500 dark:text-gray-400"
+                  }`}
+                >
+                  {versionSubtitle}
+                </div>
               </div>
-              <div
-                className={`text-[11px] leading-snug ${
-                  isUpdateError
-                    ? "text-[#e11d48] dark:text-[#f6465d]"
-                    : "text-gray-500 dark:text-gray-400"
-                }`}
-              >
-                {versionSubtitle}
-              </div>
+
+              {showDownloadAction ? (
+                <button
+                  type="button"
+                  disabled={updatingApk}
+                  onClick={() => void handleAppUpdate(releaseUrl)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gray-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold shadow-2xs transition-all disabled:opacity-60 shrink-0"
+                >
+                  <Download className={`w-3.5 h-3.5 ${updatingApk ? "animate-bounce" : ""}`} />
+                  <span>
+                    {updatingApk
+                      ? downloadProgress?.stage === "verifying"
+                        ? "校验中..."
+                        : "下载中..."
+                      : canInAppDownload
+                      ? "下载安装"
+                      : "下载更新"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isCheckingUpdate || updatingApk}
+                  onClick={() => void handleManualCheckUpdate()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface hover:bg-surface-hover text-xs font-semibold text-gray-900 dark:text-gray-100 shadow-2xs transition-all disabled:opacity-50 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? "animate-spin" : ""}`} />
+                  <span>{isCheckingUpdate ? "检查中..." : "立即检查"}</span>
+                </button>
+              )}
             </div>
 
-            {showDownloadAction ? (
+            {showProgressBar && (
+              <div className="w-full h-1.5 rounded-full bg-surface-border/90 overflow-hidden">
+                {hasDeterminateProgress ? (
+                  <div
+                    className="h-full rounded-full bg-gray-900 dark:bg-white transition-[width] duration-150 ease-out"
+                    style={{
+                      width: `${Math.min(100, Math.max(0, downloadProgress?.percent ?? 0))}%`,
+                    }}
+                  />
+                ) : (
+                  <div className="h-full w-2/5 rounded-full bg-gray-900 dark:bg-white animate-progress-indeterminate" />
+                )}
+              </div>
+            )}
+
+            {downloadProgress?.stage === "error" && releaseUrl && (
               <button
                 type="button"
-                disabled={updatingApk}
-                onClick={() => void handleAppUpdate(releaseUrl)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gray-900 hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold shadow-2xs transition-all disabled:opacity-60 shrink-0"
+                onClick={() => void openExternalUrl(releaseUrl)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white underline underline-offset-2"
               >
-                <Download className={`w-3.5 h-3.5 ${updatingApk ? "animate-bounce" : ""}`} />
-                <span>
-                  {updatingApk
-                    ? downloadProgress?.stage === "verifying"
-                      ? "校验中..."
-                      : "下载中..."
-                    : canInAppDownload
-                    ? "下载安装"
-                    : "下载更新"}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={isCheckingUpdate || updatingApk}
-                onClick={() => void handleManualCheckUpdate()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface hover:bg-surface-hover text-xs font-semibold text-gray-900 dark:text-gray-100 shadow-2xs transition-all disabled:opacity-50 shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingUpdate ? "animate-spin" : ""}`} />
-                <span>{isCheckingUpdate ? "检查中..." : "立即检查"}</span>
+                <ExternalLink className="w-3 h-3" />
+                <span>打开发布页面手动下载</span>
               </button>
             )}
           </div>
 
-          {showProgressBar && (
-            <div className="w-full h-1.5 rounded-full bg-surface-border/90 overflow-hidden">
-              {hasDeterminateProgress ? (
-                <div
-                  className="h-full rounded-full bg-gray-900 dark:bg-white transition-[width] duration-150 ease-out"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, downloadProgress?.percent ?? 0))}%`,
-                  }}
-                />
-              ) : (
-                <div className="h-full w-2/5 rounded-full bg-gray-900 dark:bg-white animate-progress-indeterminate" />
-              )}
+          <div className="grid grid-cols-2 gap-2.5 pt-0.5 text-[11px]">
+            <div>
+              <span className="text-gray-400 block">设备 ID</span>
+              <span className="font-mono text-gray-600 dark:text-gray-300">
+                {deviceId.slice(0, 12)}…
+              </span>
             </div>
-          )}
-
-          {downloadProgress?.stage === "error" && releaseUrl && (
-            <button
-              type="button"
-              onClick={() => void openExternalUrl(releaseUrl)}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white underline underline-offset-2"
-            >
-              <ExternalLink className="w-3 h-3" />
-              <span>打开发布页面手动下载</span>
-            </button>
-          )}
-        </div>
-
-        <div className="grid grid-cols-2 gap-2.5 pt-1 text-[11px]">
-          <div>
-            <span className="text-gray-400 block">设备 ID</span>
-            <span className="font-mono text-gray-600 dark:text-gray-300">
-              {deviceId.slice(0, 12)}…
-            </span>
-          </div>
-          <div>
-            <span className="text-gray-400 block">离线缓存同步</span>
-            <span className="font-mono text-gray-600 dark:text-gray-300 flex items-center gap-1">
-              <Activity className="w-3 h-3 text-gray-400" />
-              {lastSynced ? formatGMT8DateTime(lastSynced) : "暂无"}
-            </span>
+            <div>
+              <span className="text-gray-400 block">离线缓存同步</span>
+              <span className="font-mono text-gray-600 dark:text-gray-300 flex items-center gap-1">
+                <Activity className="w-3 h-3 text-gray-400" />
+                {lastSynced ? formatGMT8DateTime(lastSynced) : "暂无"}
+              </span>
+            </div>
           </div>
         </div>
-      </SettingsSection>
+      </section>
 
-      <PluginsSection
-        open={Boolean(openSections.plugins)}
-        onToggle={() => toggleSection("plugins")}
-      />
-
-      {/* 6. Logout */}
+      {/* Logout */}
       <button
         type="button"
         onClick={() => void handleLogout()}
@@ -1714,61 +739,53 @@ export function SettingsPage() {
         <span>退出当前账号</span>
       </button>
 
-      <BottomSheet
-        open={confirmForceOverwriteR2}
-        onClose={() => setConfirmForceOverwriteR2(false)}
-        title="确认强制覆写 R2 数据库"
-        subtitle="将忽略远端 ETag 冲突检测，用当前运行中的 SQLite 快照直接覆盖 Cloudflare R2 中的 app.db。"
-        disabled={manualBackupMutation.isPending}
-        maxWidthClass="sm:max-w-sm"
-      >
-        <div className="flex items-center justify-end gap-2 pt-2">
-          <button
-            type="button"
-            disabled={manualBackupMutation.isPending}
-            onClick={() => setConfirmForceOverwriteR2(false)}
-            className="px-4 py-2 rounded-xl bg-surface-hover text-gray-700 dark:text-gray-200 text-xs font-semibold disabled:opacity-50"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={manualBackupMutation.isPending}
-            onClick={() => manualBackupMutation.mutate(true)}
-            className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold disabled:opacity-50"
-          >
-            {manualBackupMutation.isPending ? "覆盖中..." : "确认覆盖"}
-          </button>
-        </div>
-      </BottomSheet>
+      {/* Dedicated Settings Sheets */}
+      <ServerConnectionSheet
+        open={activeSheet === "server"}
+        onClose={() => setActiveSheet(null)}
+        serverUrl={serverUrl}
+        onServerUrlChange={setServerUrl}
+        savingServer={savingServer}
+        pinging={pinging}
+        pingResult={pingResult}
+        capabilities={capabilities}
+        onPing={() => void handlePingServer()}
+        onSave={() => void handleSaveServerUrl()}
+      />
 
-      <BottomSheet
-        open={confirmLogoutOthers}
-        onClose={() => setConfirmLogoutOthers(false)}
-        title="确认下线其他设备"
-        subtitle={`将立即撤销其余 ${otherSessionsCount} 台设备的登录会话，当前设备不受影响。`}
-        disabled={logoutOthersMutation.isPending}
-        maxWidthClass="sm:max-w-sm"
-      >
-        <div className="flex items-center justify-end gap-2 pt-2">
-          <button
-            type="button"
-            disabled={logoutOthersMutation.isPending}
-            onClick={() => setConfirmLogoutOthers(false)}
-            className="px-4 py-2 rounded-xl bg-surface-hover text-gray-700 dark:text-gray-200 text-xs font-semibold disabled:opacity-50"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={logoutOthersMutation.isPending}
-            onClick={() => logoutOthersMutation.mutate()}
-            className="px-4 py-2 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white text-xs font-bold disabled:opacity-50"
-          >
-            {logoutOthersMutation.isPending ? "处理中..." : "确认下线"}
-          </button>
-        </div>
-      </BottomSheet>
+      <CredentialsSheet
+        open={activeSheet === "credentials"}
+        onClose={() => setActiveSheet(null)}
+      />
+
+      <AlertsConfigSheet
+        open={activeSheet === "alerts"}
+        onClose={() => setActiveSheet(null)}
+        native={native}
+        alertsEnabled={alertsEnabled}
+        alertStatus={alertStatus}
+        onToggleNativeAlerts={() => void handleToggleNativeAlerts()}
+        onOpenBatterySettings={(mode) => void handleOpenBatterySettings(mode)}
+      />
+
+      <DiagnosticsSheet
+        open={activeSheet === "diagnostics"}
+        onClose={() => setActiveSheet(null)}
+        native={native}
+        diagSummary={diagSummary}
+        exportingDiag={exportingDiag}
+        onExportDiagnostics={() => void handleExportDiagnostics()}
+      />
+
+      <SessionsSheet
+        open={activeSheet === "sessions"}
+        onClose={() => setActiveSheet(null)}
+      />
+
+      <PluginsSheet
+        open={activeSheet === "plugins"}
+        onClose={() => setActiveSheet(null)}
+      />
     </div>
   );
 }

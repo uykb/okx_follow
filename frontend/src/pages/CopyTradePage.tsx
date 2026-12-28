@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
-  AlertTriangle,
   Bot,
   Clock,
   Plus,
@@ -16,7 +15,7 @@ import {
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
 import { confirmBiometricIfEnabled } from "@/lib/native";
 import { COPY_ORDERS_ROLLING_LIMIT } from "@/lib/rollingList";
-import { BottomSheet } from "@/components/BottomSheet";
+import { ConfirmSheet } from "@/components/ConfirmSheet";
 import { CopyOrdersPanel } from "@/components/copytrade/CopyOrdersPanel";
 import { CopyRiskSheet } from "@/components/copytrade/CopyRiskSheet";
 import { CopyStrategySheet } from "@/components/copytrade/CopyStrategySheet";
@@ -27,7 +26,6 @@ import { Trader } from "@/types";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { RollingNumber } from "@/components/motion/RollingNumber";
-import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 
 function getOrderStatusClass(status: string): string {
@@ -91,7 +89,6 @@ export function CopyTradePage() {
   const [showTargetPicker, setShowTargetPicker] = useState(false);
   const [editingRuleTrader, setEditingRuleTrader] = useState<Trader | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<ConfirmActionType | null>(null);
-  const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const tabSpring = useSpringIndicator<HTMLDivElement>(tab);
 
   const invalidateCopytradeAll = async () => {
@@ -213,18 +210,15 @@ export function CopyTradePage() {
         durationMs: 3200,
       });
       setPendingConfirm(null);
-      setConfirmAckChecked(false);
       await invalidateCopytradeAll();
     },
     onError: (err: Error) => {
       emitIsland({ message: `紧急平仓失败: ${err.message}`, tone: "error", durationMs: 3200 });
       setPendingConfirm(null);
-      setConfirmAckChecked(false);
     },
   });
 
   const openConfirmModal = (action: ConfirmActionType) => {
-    setConfirmAckChecked(false);
     setPendingConfirm(action);
   };
 
@@ -934,96 +928,23 @@ export function CopyTradePage() {
         onDismiss={(id) => dismissJobMutation.mutate(id)}
       />
 
-      <BottomSheet
+      <ConfirmSheet
         open={Boolean(pendingConfirm)}
         onClose={() => setPendingConfirm(null)}
-        title={pendingConfirm ? confirmModalMeta[pendingConfirm].title : undefined}
-        disabled={pendingConfirm ? confirmModalMeta[pendingConfirm].isPending : false}
-      >
-        {pendingConfirm && (
-          <div className="space-y-4">
-            <div className="flex items-start gap-3.5">
-              <div
-                className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
-                  confirmModalMeta[pendingConfirm].danger
-                    ? "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
-                    : "bg-amber-50 text-amber-500 dark:bg-amber-500/15"
-                }`}
-              >
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <p className="text-xs leading-relaxed text-gray-600 dark:text-gray-300 pt-1">
-                {confirmModalMeta[pendingConfirm].description}
-              </p>
-            </div>
-
-            {confirmModalMeta[pendingConfirm].requireCheckbox && (
-              <label className="flex items-start gap-2 rounded-lg border border-[#fed4d8] bg-[#fef1f2] dark:bg-[#f6465d]/10 dark:border-[#f6465d]/30 p-3 text-xs text-[#e11d48] dark:text-[#f6465d] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={confirmAckChecked}
-                  onChange={(e) => setConfirmAckChecked(e.target.checked)}
-                  className="mt-0.5 rounded border-[#f6465d]"
-                />
-                <span className="font-medium select-none">
-                  {confirmModalMeta[pendingConfirm].requireCheckbox}
-                </span>
-              </label>
-            )}
-
-            {confirmModalMeta[pendingConfirm].danger ? (
-              <div className="space-y-2.5 pt-1">
-                <SlideToConfirm
-                  danger
-                  label="向右滑动确认立即全平"
-                  confirmedLabel="正在执行全平..."
-                  disabled={
-                    confirmModalMeta[pendingConfirm].isPending ||
-                    (Boolean(confirmModalMeta[pendingConfirm].requireCheckbox) && !confirmAckChecked)
-                  }
-                  isPending={confirmModalMeta[pendingConfirm].isPending}
-                  resetKey={pendingConfirm}
-                  onConfirm={() => confirmModalMeta[pendingConfirm].onConfirm()}
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={confirmModalMeta[pendingConfirm].isPending}
-                    onClick={() => setPendingConfirm(null)}
-                    className="px-3.5 py-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
-                  >
-                    取消
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  disabled={confirmModalMeta[pendingConfirm].isPending}
-                  onClick={() => setPendingConfirm(null)}
-                  className="px-3.5 py-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    confirmModalMeta[pendingConfirm].isPending ||
-                    (Boolean(confirmModalMeta[pendingConfirm].requireCheckbox) && !confirmAckChecked)
-                  }
-                  onClick={() => confirmModalMeta[pendingConfirm].onConfirm()}
-                  className="px-4 py-1.5 rounded-lg text-xs font-bold text-white transition-colors disabled:opacity-50 bg-black hover:bg-gray-800 dark:bg-white dark:text-black dark:hover:bg-gray-200"
-                >
-                  {confirmModalMeta[pendingConfirm].isPending
-                    ? "执行中..."
-                    : confirmModalMeta[pendingConfirm].confirmLabel}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </BottomSheet>
+        title={pendingConfirm ? confirmModalMeta[pendingConfirm].title : ""}
+        description={pendingConfirm ? confirmModalMeta[pendingConfirm].description : undefined}
+        danger={pendingConfirm ? confirmModalMeta[pendingConfirm].danger : false}
+        requireCheckbox={pendingConfirm ? confirmModalMeta[pendingConfirm].requireCheckbox : undefined}
+        useSlideToConfirm={pendingConfirm ? confirmModalMeta[pendingConfirm].danger : false}
+        slideLabel="向右滑动确认立即全平"
+        slideConfirmedLabel="正在执行全平..."
+        confirmLabel={pendingConfirm ? confirmModalMeta[pendingConfirm].confirmLabel : "确认"}
+        resetKey={pendingConfirm ?? "closed"}
+        isPending={pendingConfirm ? confirmModalMeta[pendingConfirm].isPending : false}
+        onConfirm={() => {
+          if (pendingConfirm) confirmModalMeta[pendingConfirm].onConfirm();
+        }}
+      />
 
       <CopyTargetPickerSheet
         open={showTargetPicker}

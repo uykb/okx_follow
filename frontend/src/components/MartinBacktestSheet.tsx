@@ -3,6 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassSelect } from "@/components/motion/GlassSelect";
 import { MartinBacktestResult, MartinSlotConfig } from "@/types";
 
 interface MartinBacktestSheetProps {
@@ -98,17 +99,17 @@ export function MartinBacktestSheet({
           </div>
           <div className="space-y-1">
             <label className="text-[11px] text-gray-500">周期</label>
-            <select
+            <GlassSelect
+              size="sm"
+              triggerClassName="h-9 font-mono"
               value={interval}
-              onChange={(e) => setInterval(e.target.value)}
-              className="w-full h-9 px-2 rounded-lg border border-surface-border bg-surface font-mono"
-            >
-              {["5m", "15m", "30m", "1h", "4h"].map((iv) => (
-                <option key={iv} value={iv}>
-                  {iv}
-                </option>
-              ))}
-            </select>
+              options={["5m", "15m", "30m", "1h", "4h"].map((iv) => ({
+                value: iv,
+                label: iv,
+              }))}
+              onChange={(val) => setInterval(val)}
+              ariaLabel="选择回测周期"
+            />
           </div>
           <div className="space-y-1">
             <label className="text-[11px] text-gray-500">K 线数</label>

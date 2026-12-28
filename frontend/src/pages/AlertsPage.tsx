@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Clock,
   Info,
+  Plus,
   RefreshCw,
   ShieldAlert,
   SlidersHorizontal,
@@ -18,8 +19,10 @@ import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
+import { ConfirmSheet } from "@/components/ConfirmSheet";
 import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 
 type CategoryKey = "all" | "martin" | "risk" | "copytrade" | "signal" | "system";
 
@@ -88,8 +91,10 @@ export function AlertsPage() {
     connectedMs: false,
   });
   const [mainTab, setMainTab] = useState<"messages" | "price" | "funding">("messages");
+  const mainTabSpring = useSpringIndicator<HTMLDivElement>(mainTab);
   const [category, setCategory] = useState<CategoryKey>("all");
   const [clearSheetOpen, setClearSheetOpen] = useState(false);
+  const [priceSheetOpen, setPriceSheetOpen] = useState(false);
   const [showFundingCfg, setShowFundingCfg] = useState(false);
 
   // Price alerts quick-create state
@@ -129,6 +134,7 @@ export function AlertsPage() {
     onSuccess: () => {
       setPaPrice("");
       setPaNote("");
+      setPriceSheetOpen(false);
       void queryClient.invalidateQueries({ queryKey: ["priceAlerts"] });
       emitIsland({ message: "已添加价格警报", tone: "success", durationMs: 1400 });
     },
@@ -289,7 +295,21 @@ export function AlertsPage() {
       </div>
 
       {/* 3-Tab Hub Switcher */}
-      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs">
+      <div
+        ref={mainTabSpring.containerRef}
+        role="tablist"
+        aria-label="提醒中心切换"
+        className="relative grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs"
+      >
+        {mainTabSpring.ready && (
+          <span
+            aria-hidden="true"
+            style={mainTabSpring.indicatorStyle}
+            className={`pointer-events-none absolute top-0 left-0 rounded-lg bg-black dark:bg-white shadow-sm ${
+              mainTabSpring.animate ? "motion-spring-pill" : ""
+            }`}
+          />
+        )}
         {(
           [
             { key: "messages", label: "消息" },
@@ -299,11 +319,14 @@ export function AlertsPage() {
         ).map((t) => (
           <button
             key={t.key}
+            ref={mainTabSpring.registerItem(t.key)}
             type="button"
+            role="tab"
+            aria-selected={mainTab === t.key}
             onClick={() => setMainTab(t.key)}
-            className={`py-1.5 rounded-lg font-semibold transition-colors ${
+            className={`relative z-10 py-1.5 rounded-lg font-semibold transition-colors ${
               mainTab === t.key
-                ? "bg-black text-white dark:bg-white dark:text-black"
+                ? "text-white dark:text-black"
                 : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
             }`}
           >
@@ -487,58 +510,27 @@ export function AlertsPage() {
 
       {mainTab === "price" && (
         <div className="space-y-3">
-          <div className="bg-surface rounded-2xl border border-surface-border p-4 space-y-2.5 text-xs">
-            <div className="grid grid-cols-3 gap-2">
-              <input
-                value={paSymbol}
-                onChange={(e) => setPaSymbol(e.target.value.toUpperCase())}
-                placeholder="BTCUSDT"
-                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => setPaCond((c) => (c === "ABOVE" ? "BELOW" : "ABOVE"))}
-                className={`h-9 rounded-lg border font-bold ${
-                  paCond === "ABOVE"
-                    ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
-                    : "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30"
-                }`}
-              >
-                {paCond === "ABOVE" ? "上穿 ↑" : "下破 ↓"}
-              </button>
-              <input
-                type="number"
-                step="any"
-                inputMode="decimal"
-                value={paPrice}
-                onChange={(e) => setPaPrice(e.target.value)}
-                placeholder="目标价"
-                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle font-mono"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <input
-                value={paNote}
-                onChange={(e) => setPaNote(e.target.value)}
-                placeholder="备注"
-                className="flex-1 h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle"
-              />
+          <div className="flex items-center justify-between gap-2 px-1">
+            <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">
+              活跃价格警报 <span className="font-mono">({allPriceAlerts.length})</span>
+            </span>
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={fetchingPa}
                 onClick={() => void refetchPa()}
                 aria-label="刷新"
-                className="h-9 px-2.5 rounded-lg border border-surface-border bg-surface-subtle text-gray-600 dark:text-gray-300"
+                className="h-8 px-2.5 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-600 dark:text-gray-300"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${fetchingPa ? "animate-spin" : ""}`} />
               </button>
               <button
                 type="button"
-                disabled={createPaMutation.isPending || !paSymbol.trim() || !paPrice.trim()}
-                onClick={() => createPaMutation.mutate()}
-                className="h-9 px-4 rounded-lg bg-black dark:bg-white text-white dark:text-black font-bold disabled:opacity-50"
+                onClick={() => setPriceSheetOpen(true)}
+                className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-black dark:bg-white text-white dark:text-black text-xs font-bold shadow-xs"
               >
-                添加
+                <Plus className="w-3.5 h-3.5" />
+                <span>添加警报</span>
               </button>
             </div>
           </div>
@@ -624,16 +616,6 @@ export function AlertsPage() {
             </div>
           </div>
 
-          {showFundingCfg && fundingPlugin && (
-            <div className="rounded-xl border border-surface-border bg-surface-subtle/60 p-3">
-              <PluginSchemaForm
-                plugin={fundingPlugin}
-                showToggle
-                onSaved={() => void refetchFunding()}
-              />
-            </div>
-          )}
-
           <div className="divide-y divide-surface-border">
             {(funding?.items || []).map((it) => (
               <div
@@ -669,42 +651,127 @@ export function AlertsPage() {
       )}
 
       <BottomSheet
+        open={priceSheetOpen}
+        onClose={() => setPriceSheetOpen(false)}
+        title="新建价格警报"
+        subtitle="达到目标价时将通过提醒中心推送"
+        disabled={createPaMutation.isPending}
+        maxWidthClass="sm:max-w-sm"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={createPaMutation.isPending}
+              onClick={() => setPriceSheetOpen(false)}
+              className="px-4 py-2 rounded-xl border border-surface-border bg-surface-subtle text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={createPaMutation.isPending || !paSymbol.trim() || !paPrice.trim()}
+              onClick={() => createPaMutation.mutate()}
+              className="px-4 py-2 rounded-xl bg-black dark:bg-white text-white dark:text-black text-xs font-bold disabled:opacity-50"
+            >
+              {createPaMutation.isPending ? "添加中..." : "添加警报"}
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="space-y-1">
+            <label className="text-[11px] text-gray-500 dark:text-gray-400">交易标的</label>
+            <input
+              value={paSymbol}
+              onChange={(e) => setPaSymbol(e.target.value.toUpperCase())}
+              placeholder="BTCUSDT"
+              className="w-full h-9 px-3 rounded-xl border border-surface-border bg-surface-subtle font-mono text-gray-900 dark:text-white"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500 dark:text-gray-400">触发方向</label>
+              <button
+                type="button"
+                onClick={() => setPaCond((c) => (c === "ABOVE" ? "BELOW" : "ABOVE"))}
+                className={`w-full h-9 rounded-xl border font-bold ${
+                  paCond === "ABOVE"
+                    ? "bg-[#eafaf3] text-[#008a52] border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30"
+                    : "bg-[#fef1f2] text-[#f6465d] border-[#fed4d8] dark:bg-[#f6465d]/15 dark:text-[#f6465d] dark:border-[#f6465d]/30"
+                }`}
+              >
+                {paCond === "ABOVE" ? "上穿 ↑" : "下破 ↓"}
+              </button>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500 dark:text-gray-400">目标价格</label>
+              <input
+                type="number"
+                step="any"
+                inputMode="decimal"
+                value={paPrice}
+                onChange={(e) => setPaPrice(e.target.value)}
+                placeholder="目标价"
+                className="w-full h-9 px-3 rounded-xl border border-surface-border bg-surface-subtle font-mono text-gray-900 dark:text-white"
+              />
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label className="text-[11px] text-gray-500 dark:text-gray-400">备注（可选）</label>
+            <input
+              value={paNote}
+              onChange={(e) => setPaNote(e.target.value)}
+              placeholder="例如：突破关键阻力位"
+              className="w-full h-9 px-3 rounded-xl border border-surface-border bg-surface-subtle text-gray-900 dark:text-white"
+            />
+          </div>
+        </div>
+      </BottomSheet>
+
+      <BottomSheet
+        open={showFundingCfg}
+        onClose={() => setShowFundingCfg(false)}
+        title="费率哨兵设置"
+        subtitle="配置极端资金费率监控阈值与轮询参数"
+        maxWidthClass="sm:max-w-md"
+      >
+        {fundingPlugin ? (
+          <PluginSchemaForm
+            plugin={fundingPlugin}
+            showToggle
+            onSaved={() => {
+              setShowFundingCfg(false);
+              void refetchFunding();
+            }}
+          />
+        ) : (
+          <div className="py-6 text-center text-xs text-gray-400">加载插件配置中...</div>
+        )}
+      </BottomSheet>
+
+      <ConfirmSheet
         open={clearSheetOpen}
         onClose={() => setClearSheetOpen(false)}
         title="清理提醒消息"
         subtitle={`当前共 ${allItems.length} 条（已读 ${readCount} 条 · 未读 ${unreadCount} 条）`}
-        disabled={clearMutation.isPending}
+        isPending={clearMutation.isPending}
         maxWidthClass="sm:max-w-sm"
-      >
-        <div className="space-y-2.5 pt-1">
-          <button
-            type="button"
-            disabled={clearMutation.isPending || readCount === 0}
-            onClick={() => clearMutation.mutate(true)}
-            className="w-full py-2.5 px-4 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-900 dark:text-white text-xs font-bold flex items-center justify-between transition-colors disabled:opacity-40"
-          >
-            <span>清理已读提醒</span>
-            <span className="font-mono text-gray-500 dark:text-gray-400">{readCount} 条</span>
-          </button>
-          <button
-            type="button"
-            disabled={clearMutation.isPending || allItems.length === 0}
-            onClick={() => clearMutation.mutate(false)}
-            className="w-full py-2.5 px-4 rounded-xl bg-[#e11d48] hover:bg-[#be123c] text-white text-xs font-bold flex items-center justify-between transition-colors disabled:opacity-40"
-          >
-            <span>清空全部提醒</span>
-            <span className="font-mono text-white/85">{allItems.length} 条</span>
-          </button>
-          <button
-            type="button"
-            disabled={clearMutation.isPending}
-            onClick={() => setClearSheetOpen(false)}
-            className="w-full py-2.5 rounded-xl bg-surface-hover text-gray-600 dark:text-gray-300 text-xs font-semibold transition-colors disabled:opacity-40"
-          >
-            取消
-          </button>
-        </div>
-      </BottomSheet>
+        actions={[
+          {
+            label: "清理已读提醒",
+            meta: `${readCount} 条`,
+            disabled: readCount === 0,
+            onClick: () => clearMutation.mutate(true),
+          },
+          {
+            label: "清空全部提醒",
+            meta: `${allItems.length} 条`,
+            danger: true,
+            disabled: allItems.length === 0,
+            onClick: () => clearMutation.mutate(false),
+          },
+        ]}
+      />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import { PLUGIN_FIELD_SCHEMAS } from "@/plugins/registry";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassSelect } from "@/components/motion/GlassSelect";
 
 interface PluginSchemaFormProps {
   plugin: PluginItem;
@@ -138,19 +139,18 @@ export function PluginSchemaForm({
                   {f.label}
                 </label>
                 {f.type === "select" ? (
-                  <select
+                  <GlassSelect
+                    size="sm"
                     value={String(draft[f.key] ?? "")}
-                    onChange={(e) =>
-                      setDraft((prev) => ({ ...prev, [f.key]: e.target.value }))
+                    options={(f.options || []).map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                    }))}
+                    onChange={(val) =>
+                      setDraft((prev) => ({ ...prev, [f.key]: val }))
                     }
-                    className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface text-xs text-gray-900 dark:text-white"
-                  >
-                    {(f.options || []).map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel={f.label}
+                  />
                 ) : f.type === "boolean" ? (
                   <div className="h-8 flex items-center">
                     <MachinedToggle

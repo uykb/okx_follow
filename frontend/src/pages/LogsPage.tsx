@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { formatGMT8DateTime } from "@/lib/date";
 import { SIGNAL_LOGS_ROLLING_LIMIT, toRollingList } from "@/lib/rollingList";
+import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 
 function renderEventBadge(eventType: string, posSide: string) {
   const isLong = posSide.toLowerCase() === "long";
@@ -72,6 +73,7 @@ function renderEventBadge(eventType: string, posSide: string) {
 
 export function LogsPage() {
   const [statusFilter, setStatusFilter] = useState<"ALL" | "SENT" | "FAILED">("ALL");
+  const filterSpring = useSpringIndicator<HTMLDivElement>(statusFilter);
   const [expandedErrorId, setExpandedErrorId] = useState<number | null>(null);
   const notificationsInterval = useSseAwareInterval({
     fallbackMs: 5_000,
@@ -117,7 +119,21 @@ export function LogsPage() {
   return (
     <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
       <div className="px-3.5 py-2.5 border-b border-surface-border bg-surface-subtle">
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs">
+        <div
+          ref={filterSpring.containerRef}
+          role="tablist"
+          aria-label="推送状态筛选"
+          className="relative inline-flex items-center gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs"
+        >
+          {filterSpring.ready && (
+            <span
+              aria-hidden="true"
+              style={filterSpring.indicatorStyle}
+              className={`pointer-events-none absolute top-0 left-0 rounded-lg bg-black dark:bg-white shadow-sm ${
+                filterSpring.animate ? "motion-spring-pill" : ""
+              }`}
+            />
+          )}
           {(
             [
               { key: "ALL", label: `全部 (${allEvents.length})` },
@@ -127,11 +143,14 @@ export function LogsPage() {
           ).map((chip) => (
             <button
               key={chip.key}
+              ref={filterSpring.registerItem(chip.key)}
               type="button"
+              role="tab"
+              aria-selected={statusFilter === chip.key}
               onClick={() => setStatusFilter(chip.key)}
-              className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${
+              className={`relative z-10 px-2.5 py-1 rounded-lg font-semibold transition-colors ${
                 statusFilter === chip.key
-                  ? "bg-black text-white dark:bg-white dark:text-black shadow-sm"
+                  ? "text-white dark:text-black"
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
               }`}
             >

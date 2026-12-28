@@ -8,6 +8,7 @@ import { TraderRulesPanel } from "@/components/TraderRulesPanel";
 import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassSelect } from "@/components/motion/GlassSelect";
 
 interface CopyStrategySheetProps {
   open: boolean;
@@ -188,17 +189,20 @@ export function CopyStrategySheet({
                   className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
                 />
               </label>
-              <label className="space-y-1 block">
-                <span className="text-[11px] text-gray-500">保证金模式</span>
-                <select
+              <div className="space-y-1">
+                <span className="text-[11px] text-gray-500 block">保证金模式</span>
+                <GlassSelect
+                  size="sm"
+                  triggerClassName="h-9"
                   value={marginType}
-                  onChange={(e) => setMarginType(e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface"
-                >
-                  <option value="CROSSED">全仓 (CROSSED)</option>
-                  <option value="ISOLATED">逐仓 (ISOLATED)</option>
-                </select>
-              </label>
+                  options={[
+                    { value: "CROSSED", label: "全仓 (CROSSED)" },
+                    { value: "ISOLATED", label: "逐仓 (ISOLATED)" },
+                  ]}
+                  onChange={(val) => setMarginType(val)}
+                  ariaLabel="保证金模式"
+                />
+              </div>
               <label className="space-y-1 block">
                 <span className="text-[11px] text-gray-500">开仓时效 (s)</span>
                 <input
