@@ -55,12 +55,19 @@ function getPositionDetails(pos: Position) {
   const instDisplayName = formatContractName(pos.inst_id);
   const posCcy = getPosCcy(pos.inst_id, raw);
 
-  const posSize =
+  const rawPosSize =
     raw.pos !== undefined
-      ? String(raw.pos)
+      ? parseFloat(String(raw.pos))
       : raw.subPos !== undefined
-      ? String(Math.abs(parseFloat(raw.subPos)))
-      : "-";
+      ? Math.abs(parseFloat(String(raw.subPos)))
+      : NaN;
+  const posSizeNum = Number.isFinite(rawPosSize) ? rawPosSize : 0;
+  const posSize = Number.isFinite(rawPosSize)
+    ? rawPosSize.toLocaleString(undefined, {
+        minimumFractionDigits: 0,
+        maximumFractionDigits: Math.abs(rawPosSize) > 0 && Math.abs(rawPosSize) < 0.01 ? 6 : 4,
+      })
+    : "-";
 
   const openAvgPxNum = parseFloat(pos.open_avg_px || raw.openAvgPx || raw.avgPx || "0");
   const openAvgPxText =
@@ -136,6 +143,7 @@ function getPositionDetails(pos: Position) {
     instDisplayName,
     posCcy,
     posSize,
+    posSizeNum,
     openAvgPxText,
     markPxText,
     marginText,
@@ -217,7 +225,7 @@ export function PositionsPage() {
       const d = getPositionDetails(pos);
       const sideKey = pos.pos_side?.toLowerCase() || "long";
       const groupKey = `${pos.inst_id}_${sideKey}`;
-      const posSizeNum = parseFloat(d.posSize) || 1;
+      const posSizeNum = d.posSizeNum || 1;
       const marginNum = parseFloat(d.marginText.replace(/,/g, "")) || 0;
       const uplNum = d.uplNum || 0;
 
@@ -261,7 +269,7 @@ export function PositionsPage() {
       let weightedPxSum = 0;
       for (const p of g.subPositions) {
         const d = getPositionDetails(p);
-        const size = parseFloat(d.posSize) || 1;
+        const size = d.posSizeNum || 1;
         const px = parseFloat(p.open_avg_px) || 0;
         weightedPxSum += size * px;
       }
@@ -700,27 +708,27 @@ export function PositionsPage() {
                   </div>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-surface-border text-xs">
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-[11px] text-gray-400 block">持仓量 ({d.posCcy})</span>
-                    <span className="font-mono font-bold text-gray-900 dark:text-white">
+                    <span className="font-mono font-bold text-gray-900 dark:text-white truncate block">
                       {d.posSize}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-[11px] text-gray-400 block">保证金 (USDT)</span>
-                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
+                    <span className="font-mono font-semibold text-gray-800 dark:text-gray-200 truncate block">
                       {d.marginText}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-[11px] text-gray-400 block">开仓均价</span>
-                    <span className="font-mono font-bold text-gray-900 dark:text-white">
+                    <span className="font-mono font-bold text-gray-900 dark:text-white truncate block">
                       {d.openAvgPxText}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <span className="text-[11px] text-gray-400 block">标记价格</span>
-                    <span className="font-mono font-bold text-gray-900 dark:text-white">
+                    <span className="font-mono font-bold text-gray-900 dark:text-white truncate block">
                       {d.markPxText}
                     </span>
                   </div>

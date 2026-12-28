@@ -26,10 +26,17 @@ const INCREMENTAL_OVERLAP_MS: i64 = 60 * 1000;
 
 fn parse_dec(v: Option<&Value>) -> Decimal {
     v.and_then(|x| {
-        x.as_str()
-            .and_then(|s| Decimal::from_str(s.trim()).ok())
-            .or_else(|| x.as_f64().and_then(Decimal::from_f64_retain))
-            .or_else(|| x.as_i64().map(Decimal::from))
+        if let Some(s) = x.as_str() {
+            Decimal::from_str(s.trim()).ok()
+        } else if let Some(n) = x.as_i64() {
+            Some(Decimal::from(n))
+        } else if let Some(u) = x.as_u64() {
+            Some(Decimal::from(u))
+        } else if x.is_number() {
+            Decimal::from_str(&x.to_string()).ok()
+        } else {
+            None
+        }
     })
     .unwrap_or(Decimal::ZERO)
 }
@@ -457,8 +464,10 @@ pub fn apply_shadow_reconciliation(
         }
     }
 
-    // Backfill latest known symbol leverage onto all already-open shadow positions
+    // Backfill latest known symbol leverage & normalize precision onto all open shadow positions
     for pos in state.positions.values_mut() {
+        pos.qty = pos.qty.round_dp(8).normalize();
+        pos.avg_price = pos.avg_price.round_dp(6).normalize();
         if let Some(&lev) = symbol_leverage.get(&pos.symbol) {
             if lev > Decimal::ZERO {
                 pos.leverage = lev;
@@ -479,32 +488,36 @@ pub fn shadow_positions_to_dtos(state: &ShadowLedgerState) -> Vec<StandardPositi
     keys.into_iter()
         .filter_map(|k| state.positions.get(k))
         .filter(|p| p.qty > Decimal::ZERO)
-        .map(|p| StandardPositionDTO {
-            sub_pos_id: format!("bn_{}_{}", p.symbol, p.pos_side),
-            inst_id: p.symbol.clone(),
-            pos_side: p.pos_side.clone(),
-            open_avg_px: p.avg_price,
-            open_time: p.open_time,
-            sub_pos_status: "open".to_string(),
-            margin_mode: "cross".to_string(),
-            leverage: if p.leverage > Decimal::ZERO {
-                p.leverage
-            } else {
-                Decimal::ONE
-            },
-            mark_px: None,
-            unrealized_pnl: None,
-            pos_size: Some(p.qty),
-            raw_data: json!({
-                "pos": p.qty.normalize().to_string(),
-                "uTime": p.last_update_time.to_string(),
-                "source": "binance_lead",
-                "mode": "shadow_ledger",
-                "symbol": p.symbol,
-                "positionSide": p.pos_side.to_uppercase(),
-                "entryPrice": p.avg_price.normalize().to_string(),
-                "leverage": p.leverage.normalize().to_string(),
-            }),
+        .map(|p| {
+            let clean_qty = p.qty.round_dp(8).normalize();
+            let clean_avg = p.avg_price.round_dp(6).normalize();
+            StandardPositionDTO {
+                sub_pos_id: format!("bn_{}_{}", p.symbol, p.pos_side),
+                inst_id: p.symbol.clone(),
+                pos_side: p.pos_side.clone(),
+                open_avg_px: clean_avg,
+                open_time: p.open_time,
+                sub_pos_status: "open".to_string(),
+                margin_mode: "cross".to_string(),
+                leverage: if p.leverage > Decimal::ZERO {
+                    p.leverage
+                } else {
+                    Decimal::ONE
+                },
+                mark_px: None,
+                unrealized_pnl: None,
+                pos_size: Some(clean_qty),
+                raw_data: json!({
+                    "pos": clean_qty.to_string(),
+                    "uTime": p.last_update_time.to_string(),
+                    "source": "binance_lead",
+                    "mode": "shadow_ledger",
+                    "symbol": p.symbol,
+                    "positionSide": p.pos_side.to_uppercase(),
+                    "entryPrice": clean_avg.to_string(),
+                    "leverage": p.leverage.normalize().to_string(),
+                }),
+            }
         })
         .collect()
 }

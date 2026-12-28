@@ -106,6 +106,16 @@ async fn get_trader_positions(
             .to_string();
 
         if let Some(obj) = pos.raw_data.as_object_mut() {
+            if let Some(raw_pos) = obj.get("pos").and_then(|v| v.as_str()) {
+                if let Ok(d) = Decimal::from_str(raw_pos.trim()) {
+                    if raw_pos.len() > 14 {
+                        obj.insert(
+                            "pos".to_string(),
+                            json!(d.round_dp(8).normalize().to_string()),
+                        );
+                    }
+                }
+            }
             obj.entry("posCcy".to_string())
                 .or_insert_with(|| json!(base_ccy));
             if let Some(mark_px) = mark_opt.filter(|p| *p > Decimal::ZERO) {
