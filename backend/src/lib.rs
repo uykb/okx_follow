@@ -146,7 +146,7 @@ impl AppState {
         );
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
-            .user_agent("OKX-Sentinel-Backend/1.0")
+            .user_agent("CoinSent-Backend/1.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 

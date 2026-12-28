@@ -6,6 +6,7 @@ import { clearQueryCache } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
+import appIconUrl from "@/assets/app-icon.png";
 import {
   Activity,
   Bell,
@@ -212,11 +213,13 @@ export function NavBar() {
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between">
           <div className="flex items-center space-x-4 sm:space-x-8">
             <Link to="/" className="flex items-center space-x-2.5 sm:space-x-3 group">
-              <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-black dark:bg-white flex items-center justify-center text-white dark:text-black font-extrabold text-[11px] sm:text-xs tracking-tighter shadow group-hover:scale-105 transition-transform">
-                OKX
-              </div>
+              <img
+                src={appIconUrl}
+                alt="CoinSent"
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover shadow ring-1 ring-black/10 dark:ring-white/15 group-hover:scale-105 transition-transform"
+              />
               <span className="font-extrabold text-gray-900 dark:text-white tracking-tight text-sm sm:text-base block">
-                OKX Sentinel
+                CoinSent
               </span>
             </Link>
 

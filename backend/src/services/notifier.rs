@@ -794,7 +794,7 @@ impl AppNotifier {
             "本机提醒通道已就绪，可实时接收交易与风控通知。\n时间: {} (GMT+8)",
             format_gmt8_now()
         );
-        self.insert_and_broadcast_alert("system", "info", "OKX Sentinel 测试提醒", &body)
+        self.insert_and_broadcast_alert("system", "info", "CoinSent 测试提醒", &body)
             .await
     }
 

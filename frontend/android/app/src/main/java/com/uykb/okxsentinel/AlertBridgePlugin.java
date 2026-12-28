@@ -399,9 +399,9 @@ public class AlertBridgePlugin extends Plugin {
             return;
         }
 
-        String title = call.getString("title", "解锁 OKX Sentinel");
+        String title = call.getString("title", "解锁 CoinSent");
         if (title == null || title.trim().isEmpty()) {
-            title = "解锁 OKX Sentinel";
+            title = "解锁 CoinSent";
         }
         String subtitle = call.getString("subtitle", "");
         final String finalTitle = title.trim();
@@ -589,7 +589,7 @@ public class AlertBridgePlugin extends Plugin {
         String summary = NativeLogBuffer.buildDiagnosticsReport(ctx);
         try {
             File dir = NativeLogBuffer.getDiagnosticsDir(ctx);
-            File reportFile = new File(dir, "okx-sentinel-diagnostics.txt");
+            File reportFile = new File(dir, "coinsent-diagnostics.txt");
             try (FileOutputStream fos = new FileOutputStream(reportFile, false)) {
                 fos.write(summary.getBytes(StandardCharsets.UTF_8));
                 fos.flush();
@@ -603,7 +603,7 @@ public class AlertBridgePlugin extends Plugin {
             Intent sendIntent = new Intent(Intent.ACTION_SEND);
             sendIntent.setType("text/plain");
             sendIntent.putExtra(Intent.EXTRA_STREAM, uri);
-            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "OKX Sentinel 诊断日志");
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, "CoinSent 诊断日志");
             sendIntent.setClipData(ClipData.newRawUri("diagnostics", uri));
             sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 

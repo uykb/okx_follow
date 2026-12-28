@@ -10,6 +10,7 @@ import {
   setStoredApiBase,
 } from "@/lib/native";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
+import appIconUrl from "@/assets/app-icon.png";
 import {
   AlertCircle,
   ArrowRight,
@@ -177,11 +178,13 @@ export function LoginPage() {
         </button>
 
         <div className="flex flex-col items-center text-center space-y-2.5 mb-6">
-          <div className="w-14 h-14 rounded-2xl bg-black dark:bg-white flex items-center justify-center text-white dark:text-black font-extrabold text-lg tracking-tighter shadow-md ring-4 ring-black/5 dark:ring-white/10">
-            OKX
-          </div>
+          <img
+            src={appIconUrl}
+            alt="CoinSent"
+            className="w-14 h-14 rounded-2xl object-cover shadow-md ring-4 ring-black/5 dark:ring-white/10"
+          />
           <h1 className="text-2xl font-extrabold text-gray-900 dark:text-white tracking-tight">
-            {setupRequired ? "首次初始化服务器" : "OKX Sentinel"}
+            {setupRequired ? "首次初始化服务器" : "CoinSent"}
           </h1>
           {activeHostLabel && (
             <span className="glass-pill px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border text-[11px] font-mono text-gray-500 dark:text-gray-400 max-w-full truncate">

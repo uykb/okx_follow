@@ -1,4 +1,4 @@
-# OKX Sentinel
+# CoinSent
 
 A headless trading backend built with **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2)** and a standalone **React 18 + Capacitor 7 Android APK** for multi-venue signal tracking, real-time native alerts, automated copy-trading, and multi-slot Martingale grid strategies (`v0.7.3`).
 

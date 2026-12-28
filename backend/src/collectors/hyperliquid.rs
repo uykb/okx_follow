@@ -115,7 +115,7 @@ impl HyperliquidAdapter {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
-            .user_agent("OKX-Sentinel-Hyperliquid/1.0")
+            .user_agent("CoinSent-Hyperliquid/1.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

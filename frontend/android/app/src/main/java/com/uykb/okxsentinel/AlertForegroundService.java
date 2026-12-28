@@ -433,7 +433,7 @@ public class AlertForegroundService extends Service {
             }
 
             String severity = obj.optString("severity", "info");
-            String title = obj.optString("title", "OKX Sentinel 提醒");
+            String title = obj.optString("title", "CoinSent 提醒");
             String body = obj.optString("body", "");
             String route = resolveAlertRoute(obj);
             postAlertNotification(id, severity, title, body, route);
@@ -554,7 +554,7 @@ public class AlertForegroundService extends Service {
 
             NotificationCompat.Builder summary = new NotificationCompat.Builder(ctx, CHANNEL_ALERTS)
                     .setSmallIcon(R.drawable.ic_stat_sentinel)
-                    .setContentTitle("OKX Sentinel")
+                    .setContentTitle("CoinSent")
                     .setContentText("交易与风控提醒")
                     .setGroup(NOTIFICATION_GROUP_ALERTS)
                     .setGroupSummary(true)
@@ -582,7 +582,7 @@ public class AlertForegroundService extends Service {
 
         return new NotificationCompat.Builder(this, CHANNEL_SERVICE)
                 .setSmallIcon(R.drawable.ic_stat_sentinel_sync)
-                .setContentTitle("OKX Sentinel")
+                .setContentTitle("CoinSent")
                 .setContentText(text)
                 .setOngoing(true)
                 .setSilent(true)

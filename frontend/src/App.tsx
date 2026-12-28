@@ -238,7 +238,7 @@ function BiometricLockOverlay({
         <div className="space-y-1">
           <h2 className="text-lg font-extrabold text-gray-900 dark:text-white">应用已锁定</h2>
           <p className="text-xs text-gray-500 dark:text-gray-400">
-            请验证生物识别以继续查看 OKX Sentinel
+            请验证生物识别以继续查看 CoinSent
           </p>
         </div>
         {error && (
@@ -279,7 +279,7 @@ function NativeLifecycleBridge() {
     setUnlocking(true);
     setLockError(null);
     const res = await authenticateBiometric({
-      title: "解锁 OKX Sentinel",
+      title: "解锁 CoinSent",
       subtitle: "验证身份以继续访问",
     });
     setUnlocking(false);

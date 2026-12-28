@@ -141,7 +141,7 @@ public class AlertWatchdogWorker extends Worker {
                 if (id > 0L && id <= lastId) continue;
                 if (id > newest) newest = id;
                 String severity = item.optString("severity", "info");
-                String title = item.optString("title", "OKX Sentinel 提醒");
+                String title = item.optString("title", "CoinSent 提醒");
                 String msgBody = item.optString("body", "");
                 String route = AlertForegroundService.resolveAlertRoute(
                         item.optString("route", ""),

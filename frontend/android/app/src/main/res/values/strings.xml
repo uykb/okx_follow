@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">OKX Sentinel</string>
-    <string name="title_activity_main">OKX Sentinel</string>
+    <string name="app_name">CoinSent</string>
+    <string name="title_activity_main">CoinSent</string>
     <string name="package_name">com.uykb.okxsentinel</string>
     <string name="custom_url_scheme">com.uykb.okxsentinel</string>
     <string name="shortcut_martin_short">马丁策略</string>

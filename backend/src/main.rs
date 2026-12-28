@@ -220,7 +220,7 @@ async fn main() {
         env = %settings.app_env,
         database_url = %settings.database_url,
         r2_boot_source = %settings.r2_boot_source,
-        "Starting OKX Sentinel Axum backend"
+        "Starting CoinSent Axum backend"
     );
 
     let db_path = normalize_sqlite_path(&settings.database_url);
@@ -300,7 +300,7 @@ async fn main() {
         if let Some(code) = hydrate_report.setup_code {
             tracing::warn!(
                 setup_code = %code,
-                "FIRST-RUN SETUP REQUIRED: open the OKX Sentinel APK, enter this setup_code on the login screen to initialize admin password and exchange APIs. Trading is paused until setup completes."
+                "FIRST-RUN SETUP REQUIRED: open the CoinSent APK, enter this setup_code on the login screen to initialize admin password and exchange APIs. Trading is paused until setup completes."
             );
         }
     }

@@ -223,7 +223,7 @@ public final class NativeLogBuffer {
         }
 
         StringBuilder report = new StringBuilder(2048);
-        report.append("OKX Sentinel Android Diagnostics\n");
+        report.append("CoinSent Android Diagnostics\n");
         report.append("generatedAt: ").append(generatedAt).append('\n');
         report.append("device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         report.append("android: ").append(Build.VERSION.RELEASE)

@@ -17,7 +17,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="OKX Sentinel"
+            android:text="CoinSent"
             android:textColor="#FFFFFF"
             android:textSize="13sp"
             android:textStyle="bold" />

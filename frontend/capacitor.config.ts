@@ -2,7 +2,7 @@ import type { CapacitorConfig } from "@capacitor/cli";
 
 const config: CapacitorConfig = {
   appId: "com.uykb.okxsentinel",
-  appName: "OKX Sentinel",
+  appName: "CoinSent",
   webDir: "dist",
   server: {
     androidScheme: "https",

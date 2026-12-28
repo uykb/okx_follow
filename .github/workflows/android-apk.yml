@@ -139,7 +139,7 @@ jobs:
         run: |
           OUT_DIR="dist-apk"
           mkdir -p "$OUT_DIR"
-          APK_NAME="okx-sentinel-v${VER}-${VARIANT}.apk"
+          APK_NAME="coinsent-v${VER}-${VARIANT}.apk"
           cp "$RAW_APK" "$OUT_DIR/$APK_NAME"
           (cd "$OUT_DIR" && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
           echo "apk_path=${OUT_DIR}/${APK_NAME}" >> "$GITHUB_OUTPUT"
@@ -151,7 +151,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: okx-sentinel-android-apk
+          name: coinsent-android-apk
           path: |
             ${{ steps.apk.outputs.apk_path }}
             ${{ steps.apk.outputs.sha_path }}

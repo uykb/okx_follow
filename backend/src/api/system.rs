@@ -1425,13 +1425,13 @@ async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Resp
     let raw_name = info
         .get("asset_name")
         .and_then(|v| v.as_str())
-        .unwrap_or("okx-sentinel-update.apk");
+        .unwrap_or("coinsent-update.apk");
     let safe_name: String = raw_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let filename = if safe_name.is_empty() {
-        "okx-sentinel-update.apk".to_string()
+        "coinsent-update.apk".to_string()
     } else {
         safe_name
     };

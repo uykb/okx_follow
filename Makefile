@@ -1,7 +1,7 @@
 .PHONY: help build up down logs dev-backend dev-frontend test clean
 
 help:
-	@echo "OKX Sentinel (Axum + React + SQLite) 指令集:"
+	@echo "CoinSent (Axum + React + SQLite) 指令集:"
 	@echo "  make dev-backend   - 启动 Rust Axum 后端 (默认 :8000)"
 	@echo "  make dev-frontend  - 启动 React Vite 开发服务器 (默认 :3000)"
 	@echo "  make build         - 编译前端静态资源与后端 Release 二进制"
