@@ -70,6 +70,7 @@ jobs:
         working-directory: frontend
         env:
           VITE_API_BASE: ${{ inputs.api_base || vars.API_BASE || '' }}
+          VITE_APP_VERSION: ${{ steps.version.outputs.name }}
         run: npm run build
 
       - name: Sync Capacitor Android project
