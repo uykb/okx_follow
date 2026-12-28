@@ -34,7 +34,10 @@ impl OutboxWorker {
         }
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let worker = Arc::clone(self);
         tokio::spawn(async move {
             worker.recover_stale_running_jobs().await;
@@ -51,7 +54,7 @@ impl OutboxWorker {
                     }
                 }
             }
-        });
+        })
     }
 
     pub async fn enqueue(&self, job_key: &str, job_type: &str, payload: Value, max_attempts: i64) {

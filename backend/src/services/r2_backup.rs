@@ -1434,15 +1434,18 @@ impl R2BackupService {
         res
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if !self.is_enabled() {
             tracing::info!("R2 backup disabled (missing R2_* env vars / SENTINEL_BOOT or in-memory DB)");
-            return;
+            return None;
         }
         let svc = self.clone();
         let mut poll_secs = svc.config.snapshot().r2_sync_interval_sec.clamp(5, 300);
         let mut reload_rx = svc.config.subscribe();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1476,7 +1479,7 @@ impl R2BackupService {
                     }
                 }
             }
-        });
+        }))
     }
 }
 

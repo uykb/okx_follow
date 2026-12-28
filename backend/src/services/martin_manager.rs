@@ -33,6 +33,7 @@ pub struct MartinSlotSummary {
 struct SlotEntry {
     service: Arc<MartinStrategyService>,
     cancel: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct MartinSlotManager {
@@ -42,6 +43,7 @@ pub struct MartinSlotManager {
     notifier: Arc<dyn NotifierBackend>,
     user_stream: Arc<BinanceUserStreamHub>,
     default_slot: Arc<MartinStrategyService>,
+    default_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     custom_slots: RwLock<HashMap<String, SlotEntry>>,
     root_cancel: RwLock<Option<CancellationToken>>,
 }
@@ -62,6 +64,7 @@ impl MartinSlotManager {
             notifier,
             user_stream,
             default_slot,
+            default_handle: tokio::sync::Mutex::new(None),
             custom_slots: RwLock::new(HashMap::new()),
             root_cancel: RwLock::new(None),
         })
@@ -89,7 +92,7 @@ impl MartinSlotManager {
             }
         }
 
-        self.default_slot.spawn_background(cancel.clone());
+        *self.default_handle.lock().await = Some(self.default_slot.spawn_background(cancel.clone()));
 
         let rows = sqlx::query(
             "SELECT slot_id, symbol, config_json FROM martin_slots WHERE slot_id != 'default' ORDER BY created_at ASC",
@@ -119,12 +122,13 @@ impl MartinSlotManager {
                 .with_user_stream(self.user_stream.clone()),
             );
             let child = cancel.child_token();
-            svc.spawn_background(child.clone());
+            let handle = svc.spawn_background(child.clone());
             self.custom_slots.write().await.insert(
                 slot_id,
                 SlotEntry {
                     service: svc,
                     cancel: child,
+                    handle: Some(handle),
                 },
             );
         }
@@ -264,14 +268,17 @@ impl MartinSlotManager {
             .as_ref()
             .map(CancellationToken::child_token)
             .unwrap_or_default();
-        if self.root_cancel.read().await.is_some() {
-            svc.spawn_background(child.clone());
-        }
+        let handle = if self.root_cancel.read().await.is_some() {
+            Some(svc.spawn_background(child.clone()))
+        } else {
+            None
+        };
         self.custom_slots.write().await.insert(
             cfg.slot_id.clone(),
             SlotEntry {
                 service: Arc::clone(&svc),
                 cancel: child,
+                handle,
             },
         );
 
@@ -381,8 +388,10 @@ impl MartinSlotManager {
         Ok(())
     }
 
-    pub async fn graceful_shutdown(&self) {
-        self.default_slot.graceful_shutdown().await;
+    pub async fn graceful_shutdown_with_timeout(&self, drain_timeout: std::time::Duration) -> usize {
+        if let Some(root) = self.root_cancel.write().await.take() {
+            root.cancel();
+        }
         let entries: Vec<SlotEntry> = self
             .custom_slots
             .write()
@@ -390,10 +399,51 @@ impl MartinSlotManager {
             .drain()
             .map(|(_, v)| v)
             .collect();
+
+        let mut join_handles = Vec::new();
+        let mut abort_handles = Vec::new();
+        if let Some(dh) = self.default_handle.lock().await.take() {
+            abort_handles.push(("default".to_string(), dh.abort_handle()));
+            join_handles.push(dh);
+        }
+        let mut services = Vec::with_capacity(entries.len());
         for entry in entries {
             entry.cancel.cancel();
-            entry.service.graceful_shutdown().await;
+            let slot_id = entry.service.slot_id().to_string();
+            if let Some(h) = entry.handle {
+                abort_handles.push((slot_id, h.abort_handle()));
+                join_handles.push(h);
+            }
+            services.push(entry.service);
         }
+
+        let mut timed_out_count = 0usize;
+        if !join_handles.is_empty()
+            && tokio::time::timeout(drain_timeout, futures::future::join_all(join_handles))
+                .await
+                .is_err()
+        {
+            for (slot_id, ah) in abort_handles {
+                if !ah.is_finished() {
+                    tracing::warn!(slot_id, "Martin slot loop timed out during shutdown; aborting");
+                    ah.abort();
+                    timed_out_count += 1;
+                }
+            }
+        }
+
+        // Only inspect/cancel open orders after background loops have stopped ticking.
+        self.default_slot.graceful_shutdown().await;
+        for service in services {
+            service.graceful_shutdown().await;
+        }
+        timed_out_count
+    }
+
+    pub async fn graceful_shutdown(&self) {
+        let _ = self
+            .graceful_shutdown_with_timeout(std::time::Duration::from_secs(10))
+            .await;
     }
 }
 

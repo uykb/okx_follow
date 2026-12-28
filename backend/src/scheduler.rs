@@ -149,6 +149,7 @@ pub fn compute_next_poll_state(
 struct TraderTaskHandle {
     cancel: CancellationToken,
     wake: Arc<Notify>,
+    join_handle: tokio::task::JoinHandle<()>,
 }
 
 pub struct Scheduler {
@@ -219,7 +220,7 @@ impl Scheduler {
             },
         );
 
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             let mut burst_until_ts: Option<i64> = None;
             let mut last_event_ts = Utc::now().timestamp();
 
@@ -257,6 +258,10 @@ impl Scheduler {
                 burst_until_ts = next_state.burst_until_ts;
                 last_event_ts = next_state.last_event_ts;
                 let sleep_sec = next_state.effective_interval_sec.max(1);
+                if child_token.is_cancelled() {
+                    tracing::info!(trader_id, "Stopped polling job");
+                    break;
+                }
                 runtimes.write().await.insert(trader_id, next_state);
 
                 tokio::select! {
@@ -275,7 +280,7 @@ impl Scheduler {
         self.jobs
             .lock()
             .await
-            .insert(trader_id, TraderTaskHandle { cancel, wake });
+            .insert(trader_id, TraderTaskHandle { cancel, wake, join_handle });
         tracing::info!(
             trader_id,
             interval_seconds = clamped_sec,
@@ -310,11 +315,84 @@ impl Scheduler {
         count
     }
 
-    pub async fn shutdown(&self) {
-        let mut guard = self.jobs.lock().await;
-        for (_, handle) in guard.drain() {
-            handle.cancel.cancel();
+    pub async fn shutdown_with_timeout(&self, timeout: Duration) -> usize {
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.jobs.lock().await;
+            for (trader_id, handle) in guard.drain() {
+                handle.cancel.cancel();
+                drained.push((trader_id, handle.join_handle));
+            }
+        }
+        if drained.is_empty() {
+            self.runtimes.write().await.clear();
+            return 0;
+        }
+
+        let mut abort_handles = Vec::with_capacity(drained.len());
+        let mut join_handles = Vec::with_capacity(drained.len());
+        for (trader_id, jh) in drained {
+            abort_handles.push((trader_id, jh.abort_handle()));
+            join_handles.push(jh);
+        }
+
+        let mut timed_out = 0usize;
+        if tokio::time::timeout(timeout, futures::future::join_all(join_handles))
+            .await
+            .is_err()
+        {
+            for (trader_id, ah) in abort_handles {
+                if !ah.is_finished() {
+                    tracing::warn!(trader_id, "Scheduler polling job timed out during shutdown; aborting");
+                    ah.abort();
+                    timed_out += 1;
+                }
+            }
         }
         self.runtimes.write().await.clear();
+        timed_out
+    }
+
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_with_timeout(Duration::from_secs(10)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+
+    #[tokio::test]
+    async fn test_scheduler_shutdown_with_timeout_drains_jobs() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let db_url = format!(
+            "sqlite://{}",
+            tmp_dir.path().join("scheduler_test.db").to_string_lossy()
+        );
+        let pool = crate::db::create_pool(&db_url).await.unwrap();
+        let mut settings = Settings::from_env();
+        settings.database_url = db_url;
+        settings.r2_endpoint.clear();
+        settings.r2_bucket.clear();
+        settings.r2_access_key_id.clear();
+        settings.r2_secret_access_key.clear();
+        settings.okx_api_key.clear();
+        settings.okx_secret_key.clear();
+        settings.okx_passphrase.clear();
+        settings.binance_api_key.clear();
+        settings.binance_secret_key.clear();
+        let state = crate::AppState::build(pool.clone(), settings);
+        let scheduler = &state.scheduler;
+
+        scheduler.add_trader_job(999, 60).await;
+        assert_eq!(scheduler.get_all_runtimes().await.len(), 1);
+
+        let timed_out = scheduler
+            .shutdown_with_timeout(Duration::from_secs(2))
+            .await;
+        assert_eq!(timed_out, 0);
+        assert!(scheduler.get_all_runtimes().await.is_empty());
+        pool.close().await;
     }
 }

@@ -138,6 +138,7 @@ struct AlertStreamState {
     rx: tokio::sync::broadcast::Receiver<AppNotification>,
     delta_rx: Option<tokio::sync::broadcast::Receiver<StateDeltaEvent>>,
     notifier: Arc<AppNotifier>,
+    shutdown: tokio_util::sync::CancellationToken,
     last_sent_id: i64,
 }
 
@@ -189,6 +190,7 @@ async fn stream_alerts(
         rx,
         delta_rx,
         notifier: state.notifier.clone(),
+        shutdown: state.shutdown_token.clone(),
         last_sent_id: since_id,
     };
 
@@ -203,6 +205,7 @@ async fn stream_alerts(
         loop {
             if let Some(ref mut drx) = st.delta_rx {
                 tokio::select! {
+                    _ = st.shutdown.cancelled() => return None,
                     alert_res = st.rx.recv() => match alert_res {
                         Ok(alert) => {
                             if alert.id > 0 && alert.id <= st.last_sent_id {
@@ -253,7 +256,11 @@ async fn stream_alerts(
                     }
                 }
             } else {
-                match st.rx.recv().await {
+                let alert_res = tokio::select! {
+                    _ = st.shutdown.cancelled() => return None,
+                    res = st.rx.recv() => res,
+                };
+                match alert_res {
                     Ok(alert) => {
                         if alert.id > 0 && alert.id <= st.last_sent_id {
                             continue;

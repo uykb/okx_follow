@@ -236,12 +236,12 @@ impl OkxWsClient {
         pool: SqlitePool,
         notifier: Arc<dyn NotifierBackend>,
         cancel: CancellationToken,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let client = Arc::clone(self);
         tokio::spawn(async move {
             client.seed_subscriptions_from_db(&pool).await;
             client.run_loop(notifier, cancel).await;
-        });
+        })
     }
 
     async fn seed_subscriptions_from_db(&self, pool: &SqlitePool) {

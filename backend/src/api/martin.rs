@@ -364,11 +364,13 @@ async fn stream_martin_klines(
 
             let hub_ref = state.kline_hub.clone();
             let k_key = hub_key.clone();
+            let hub_shutdown = state.shutdown_token.clone();
             tokio::spawn(async move {
                 let mut reaper = tokio::time::interval(Duration::from_secs(2));
                 reaper.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
+                        _ = hub_shutdown.cancelled() => break,
                         maybe_bar = mpsc_rx.recv() => {
                             let Some(bar) = maybe_bar else { break; };
                             if btx.receiver_count() == 0 {
@@ -395,12 +397,17 @@ async fn stream_martin_klines(
         }
     };
 
-    let stream = stream::unfold(rx, |mut rx| async move {
+    let stream_shutdown = state.shutdown_token.clone();
+    let stream = stream::unfold((rx, stream_shutdown), |(mut rx, shutdown)| async move {
         loop {
-            match rx.recv().await {
+            let recv_res = tokio::select! {
+                _ = shutdown.cancelled() => return None,
+                res = rx.recv() => res,
+            };
+            match recv_res {
                 Ok(bar) => {
                     let data = serde_json::to_string(&bar).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok(Event::default().event("kline").data(data)), rx));
+                    return Some((Ok(Event::default().event("kline").data(data)), (rx, shutdown)));
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(

@@ -2304,9 +2304,15 @@ impl MartinStrategyService {
         }
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let svc = Arc::clone(self);
         tokio::spawn(async move {
+            if cancel.is_cancelled() {
+                return;
+            }
             let (dummy_tx, dummy_rx) = tokio::sync::watch::channel(0u64);
             let ws_reload_rx = svc
                 .config
@@ -2355,7 +2361,7 @@ impl MartinStrategyService {
 
             let (tx, mut rx) = mpsc::channel::<UserOrderUpdate>(128);
             let sym_stream = svc.symbol();
-            if let Some(hub) = svc.user_stream.clone() {
+            let ws_or_fanout_handle = if let Some(hub) = svc.user_stream.clone() {
                 let mut hub_rx = hub.subscribe();
                 let cancel_fan = cancel.clone();
                 let tx_fan = tx.clone();
@@ -2377,21 +2383,21 @@ impl MartinStrategyService {
                             }
                         }
                     }
-                });
+                })
             } else {
                 spawn_binance_user_stream_with_reload(
                     svc.binance.clone(),
                     svc.config.clone(),
                     sym_stream.clone(),
-                    tx,
+                    tx.clone(),
                     cancel.clone(),
                     ws_reload_rx,
-                );
-            }
+                )
+            };
 
             let svc_ws = Arc::clone(&svc);
             let cancel_ws = cancel.clone();
-            tokio::spawn(async move {
+            let order_update_handle = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = cancel_ws.cancelled() => break,
@@ -2445,7 +2451,24 @@ impl MartinStrategyService {
                     }
                 }
             }
-        });
+
+            drop(tx);
+            let ws_abort = ws_or_fanout_handle.abort_handle();
+            let order_abort = order_update_handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(2), async {
+                let _ = tokio::join!(ws_or_fanout_handle, order_update_handle);
+            })
+            .await
+            .is_err()
+            {
+                if !ws_abort.is_finished() {
+                    ws_abort.abort();
+                }
+                if !order_abort.is_finished() {
+                    order_abort.abort();
+                }
+            }
+        })
     }
 }
 

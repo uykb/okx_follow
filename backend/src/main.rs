@@ -12,7 +12,6 @@ use okx_sentinel_backend::{
     AppState,
 };
 use serde_json::json;
-use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 fn try_handle_cli() -> Option<i32> {
@@ -328,29 +327,49 @@ async fn main() {
     let active_count = state.scheduler.sync_all_active_traders(&pool).await;
     tracing::info!(active_count, boot_mode = ?config_store.boot_mode(), "Scheduler initialized");
 
-    let bg_cancel = CancellationToken::new();
-    state.risk.ensure_initialized().await;
-    state.r2_backup.spawn_background(bg_cancel.clone());
-    state
-        .okx_ws
-        .spawn_background(pool.clone(), state.notifier.clone(), bg_cancel.clone());
-    state.user_stream.spawn_background(
-        state.binance.clone(),
-        state.config.clone(),
-        bg_cancel.clone(),
+    let bg_tasks = okx_sentinel_backend::lifecycle::BackgroundTaskRegistry::with_token(
+        state.shutdown_token.clone(),
     );
-    state.pending_service.spawn_background(bg_cancel.clone());
-    state.outbox.spawn_background(bg_cancel.clone());
+    let bg_cancel = bg_tasks.token();
+    state.risk.ensure_initialized().await;
+    if let Some(h) = state.r2_backup.spawn_background(bg_cancel.clone()) {
+        bg_tasks.track_handle("r2_backup", h);
+    }
+    bg_tasks.track_handle(
+        "okx_ws",
+        state
+            .okx_ws
+            .spawn_background(pool.clone(), state.notifier.clone(), bg_cancel.clone()),
+    );
+    bg_tasks.track_handle(
+        "binance_user_stream",
+        state.user_stream.spawn_background(
+            state.binance.clone(),
+            state.config.clone(),
+            bg_cancel.clone(),
+        ),
+    );
+    bg_tasks.track_handle(
+        "pending_service",
+        state.pending_service.spawn_background(bg_cancel.clone()),
+    );
+    bg_tasks.track_handle(
+        "outbox",
+        state.outbox.spawn_background(bg_cancel.clone()),
+    );
     state
         .martin_manager
         .load_and_spawn_slots(bg_cancel.clone())
         .await;
-    state.sentinels.spawn_background(bg_cancel.clone());
+    bg_tasks.track_handles(
+        "sentinels",
+        state.sentinels.spawn_background(bg_cancel.clone()),
+    );
 
     {
         let tpsl_state = state.clone();
         let tpsl_token = bg_cancel.clone();
-        tokio::spawn(async move {
+        bg_tasks.spawn("tpsl_monitor", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -395,7 +414,7 @@ async fn main() {
     {
         let bg_state = state.clone();
         let bg_token = bg_cancel.clone();
-        tokio::spawn(async move {
+        bg_tasks.spawn("reconcile_and_prune", async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut ticks: u64 = 0;
@@ -432,8 +451,12 @@ async fn main() {
 
     {
         let ip_state = state.clone();
-        tokio::spawn(async move {
-            let _ = okx_sentinel_backend::api::resolve_server_public_ip(&ip_state, true).await;
+        let ip_cancel = bg_cancel.clone();
+        bg_tasks.spawn("public_ip_resolver", async move {
+            tokio::select! {
+                _ = ip_cancel.cancelled() => {}
+                _ = okx_sentinel_backend::api::resolve_server_public_ip(&ip_state, true) => {}
+            }
         });
     }
 
@@ -447,46 +470,52 @@ async fn main() {
         .await
         .expect("Failed to bind TCP listener");
 
-    let scheduler_for_shutdown = state.scheduler.clone();
-    let martin_for_shutdown = state.martin_manager.clone();
-    let bg_cancel_for_shutdown = bg_cancel.clone();
-    let r2_for_shutdown = state.r2_backup.clone();
-    let config_for_shutdown = state.config.clone();
-    let pool_for_shutdown = pool.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("Shutdown signal received, stopping scheduler and background monitors...");
-            bg_cancel_for_shutdown.cancel();
-            scheduler_for_shutdown.shutdown().await;
-            martin_for_shutdown.graceful_shutdown().await;
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                .execute(&pool_for_shutdown)
-                .await;
-            if r2_for_shutdown.is_enabled()
-                && config_for_shutdown.boot_mode() == BootMode::Ready
-                && !r2_for_shutdown.status().await.conflict_detected
-            {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(12),
-                    r2_for_shutdown.sync_if_needed(false, "shutdown"),
-                )
-                .await
-                {
-                    Ok(Ok(uploaded)) => {
-                        tracing::info!(uploaded, "Final R2 backup snapshot finished on shutdown");
-                    }
-                    Ok(Err(err)) => {
-                        tracing::error!(error = %err, "Final R2 backup snapshot failed on shutdown");
-                    }
-                    Err(_) => {
-                        tracing::error!("Final R2 backup snapshot timed out on shutdown");
-                    }
+    let shutdown_triggered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let shutdown_triggered_sig = shutdown_triggered.clone();
+    let shutdown_token_for_http = state.shutdown_token.clone();
+    let mut serve_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                tracing::info!("Shutdown signal received, stopping HTTP streams, scheduler, and background monitors...");
+                shutdown_token_for_http.cancel();
+                shutdown_triggered_sig.notify_waiters();
+            })
+            .await
+    });
+
+    tokio::select! {
+        res = &mut serve_handle => {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => panic!("Axum server exited with error: {err}"),
+                Err(err) => panic!("Axum server task failed: {err}"),
+            }
+        }
+        _ = shutdown_triggered.notified() => {
+            let abort_http = serve_handle.abort_handle();
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut serve_handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => tracing::error!(error = %err, "Axum server exited with error during shutdown"),
+                Ok(Err(err)) => tracing::error!(error = %err, "Axum server task panicked during shutdown"),
+                Err(_) => {
+                    tracing::warn!("HTTP server drain timed out after 5s; aborting remaining connections");
+                    abort_http.abort();
                 }
             }
-            pool_for_shutdown.close().await;
-        })
-        .await
-        .expect("Axum server exited with error");
+        }
+    }
+
+    let report = okx_sentinel_backend::lifecycle::finalize_shutdown(
+        &bg_tasks,
+        &state.scheduler,
+        &state.martin_manager,
+        &state.r2_backup,
+        &state.config,
+        &pool,
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(12),
+    )
+    .await;
+    tracing::info!(?report, "Graceful shutdown complete");
 }

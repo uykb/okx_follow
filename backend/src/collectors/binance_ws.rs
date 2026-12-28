@@ -147,7 +147,7 @@ impl BinanceUserStreamHub {
         binance: Arc<dyn BinanceApi>,
         config: Arc<crate::config_store::ConfigStore>,
         cancel: CancellationToken,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let hub = Arc::clone(self);
         let mut reload_rx = config.subscribe();
         tokio::spawn(async move {
@@ -179,7 +179,14 @@ impl BinanceUserStreamHub {
                     }
                 }
 
-                let listen_key = match binance.create_listen_key().await {
+                let listen_key_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        hub.connected.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    res = binance.create_listen_key() => res,
+                };
+                let listen_key = match listen_key_res {
                     Ok(k) => k,
                     Err(err) => {
                         hub.connected.store(false, Ordering::Relaxed);
@@ -200,7 +207,14 @@ impl BinanceUserStreamHub {
                 let ws_url = format!("{}/ws/{}", binance.ws_stream_base_url(), listen_key);
                 tracing::info!("Connecting shared Binance User Data Stream hub");
 
-                match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
+                let connect_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        hub.connected.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    res = timeout(Duration::from_secs(12), connect_async(&ws_url)) => res,
+                };
+                match connect_res {
                     Ok(Ok((ws_stream, _))) => {
                         backoff_sec = 2;
                         hub.connected.store(true, Ordering::Relaxed);
@@ -289,7 +303,7 @@ impl BinanceUserStreamHub {
                 }
                 backoff_sec = (backoff_sec * 2).min(30);
             }
-        });
+        })
     }
 }
 
@@ -300,7 +314,7 @@ pub fn spawn_binance_user_stream_with_reload(
     tx: mpsc::Sender<UserOrderUpdate>,
     cancel: CancellationToken,
     mut reload_rx: tokio::sync::watch::Receiver<u64>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff_sec = 2u64;
         let snapshot_binance = |store: &Option<Arc<crate::config_store::ConfigStore>>| {
@@ -329,7 +343,11 @@ pub fn spawn_binance_user_stream_with_reload(
                 }
             }
 
-            let listen_key = match binance.create_listen_key().await {
+            let listen_key_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = binance.create_listen_key() => res,
+            };
+            let listen_key = match listen_key_res {
                 Ok(k) => k,
                 Err(err) => {
                     tracing::warn!(error = %err, backoff_sec, "Failed creating Binance user listenKey");
@@ -345,7 +363,11 @@ pub fn spawn_binance_user_stream_with_reload(
             let ws_url = format!("{}/ws/{}", binance.ws_stream_base_url(), listen_key);
             tracing::info!(symbol = %target_symbol, "Connecting Binance User Data Stream");
 
-            match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
+            let connect_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = timeout(Duration::from_secs(12), connect_async(&ws_url)) => res,
+            };
+            match connect_res {
                 Ok(Ok((ws_stream, _))) => {
                     backoff_sec = 2;
                     tracing::info!(symbol = %target_symbol, "Binance User Data Stream connected");
@@ -426,7 +448,7 @@ pub fn spawn_binance_user_stream_with_reload(
             }
             backoff_sec = (backoff_sec * 2).min(30);
         }
-    });
+    })
 }
 
 fn parse_f64_val(v: Option<&Value>) -> Option<f64> {

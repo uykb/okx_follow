@@ -4,6 +4,7 @@ pub mod config;
 pub mod config_store;
 pub mod db;
 pub mod error;
+pub mod lifecycle;
 pub mod models;
 pub mod plugins;
 pub mod scheduler;
@@ -15,6 +16,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, Mutex};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     api::{auth::LoginRateLimiter, copytrade::LiveBinanceSnapshot},
@@ -84,6 +86,7 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
     pub state_delta_tx: broadcast::Sender<StateDeltaEvent>,
+    pub shutdown_token: CancellationToken,
 }
 
 impl AppState {
@@ -257,6 +260,7 @@ impl AppState {
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
             state_delta_tx,
+            shutdown_token: CancellationToken::new(),
         }
     }
 }

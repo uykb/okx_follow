@@ -493,10 +493,13 @@ impl SentinelsService {
         alerted
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let price_svc = self.clone();
         let price_cancel = cancel.clone();
-        tokio::spawn(async move {
+        let price_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -510,7 +513,7 @@ impl SentinelsService {
         });
 
         let funding_svc = self.clone();
-        tokio::spawn(async move {
+        let funding_handle = tokio::spawn(async move {
             loop {
                 let poll_sec = funding_svc
                     .plugins
@@ -527,5 +530,7 @@ impl SentinelsService {
                 }
             }
         });
+
+        vec![price_handle, funding_handle]
     }
 }

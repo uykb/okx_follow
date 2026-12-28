@@ -72,7 +72,10 @@ impl PendingOrderService {
         self
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let svc = Arc::clone(self);
         let mut poll_sec = self.config.snapshot().copy_limit_poll_interval_sec.clamp(2, 60);
         let mut reload_rx = self.config.subscribe();
@@ -173,7 +176,7 @@ impl PendingOrderService {
                     }
                 }
             }
-        });
+        })
     }
 
     fn safe_decimal(val: Option<&Value>) -> Decimal {
