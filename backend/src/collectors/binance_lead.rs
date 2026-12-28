@@ -167,6 +167,12 @@ pub struct ShadowPosition {
     pub last_update_time: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct BinanceLeadFetchResult {
+    pub positions: Vec<StandardPositionDTO>,
+    pub recalibrated: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ShadowLedgerState {
     pub position_show: bool,
@@ -176,6 +182,13 @@ pub struct ShadowLedgerState {
     pub positions: HashMap<String, ShadowPosition>,
     pub drift_flag: bool,
     pub drift_reason: Option<String>,
+}
+
+pub fn is_legacy_v1_shadow_ledger(state: &ShadowLedgerState) -> bool {
+    state.initialized
+        && !state.position_show
+        && (!state.seen_fingerprints.is_empty() || !state.positions.is_empty())
+        && !state.seen_fingerprints.iter().any(|f| f.starts_with("v2|"))
 }
 
 #[derive(Clone, Debug)]
@@ -193,13 +206,13 @@ pub struct LeadOrderItem {
 impl LeadOrderItem {
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}",
+            "v2|{}|{}|{}|{}|{}|{}",
             self.symbol,
             self.side,
             self.position_side,
             self.order_time,
-            self.executed_qty.normalize(),
-            self.avg_price.normalize()
+            self.executed_qty.round_dp(8).normalize(),
+            self.avg_price.round_dp(6).normalize()
         )
     }
 }
@@ -362,8 +375,9 @@ pub fn apply_shadow_reconciliation(
         let (pos_side, is_increase) = classify_order_leg(order);
         let key = format!("{}_{pos_side}", order.symbol);
 
-        if order.order_time > state.last_order_time {
-            state.last_order_time = order.order_time;
+        let ord_ts = order.order_update_time.max(order.order_time);
+        if ord_ts > state.last_order_time {
+            state.last_order_time = ord_ts;
         }
 
         // Skip history that precedes a confirmed closed position for this key
@@ -852,6 +866,15 @@ impl BinanceLeadAdapter {
         &self,
         raw_portfolio_id: &str,
     ) -> Result<Vec<StandardPositionDTO>, AppError> {
+        self.get_current_positions_with_meta(raw_portfolio_id)
+            .await
+            .map(|r| r.positions)
+    }
+
+    pub async fn get_current_positions_with_meta(
+        &self,
+        raw_portfolio_id: &str,
+    ) -> Result<BinanceLeadFetchResult, AppError> {
         let portfolio_id = extract_portfolio_id(raw_portfolio_id)
             .ok_or_else(|| AppError::bad_request(42200, "Invalid Binance portfolioId"))?;
 
@@ -871,11 +894,17 @@ impl BinanceLeadAdapter {
             if let Some(cached) = guard.get(&portfolio_id) {
                 if let Some(until) = cached.backoff_until {
                     if Instant::now() < until {
-                        return Ok(cached.last_positions.clone());
+                        return Ok(BinanceLeadFetchResult {
+                            positions: cached.last_positions.clone(),
+                            recalibrated: false,
+                        });
                     }
                 }
                 if cached.last_fetch_at.elapsed() < Duration::from_secs(min_poll_sec) {
-                    return Ok(cached.last_positions.clone());
+                    return Ok(BinanceLeadFetchResult {
+                        positions: cached.last_positions.clone(),
+                        recalibrated: false,
+                    });
                 }
             }
         }
@@ -891,7 +920,10 @@ impl BinanceLeadAdapter {
             Err(err) => {
                 if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
-                        return Ok(cached);
+                        return Ok(BinanceLeadFetchResult {
+                            positions: cached,
+                            recalibrated: false,
+                        });
                     }
                 }
                 return Err(err);
@@ -929,7 +961,10 @@ impl BinanceLeadAdapter {
                 Err(err) => {
                     if min_poll_sec > 0 && is_rate_limit_error(&err) {
                         if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
-                            return Ok(cached);
+                            return Ok(BinanceLeadFetchResult {
+                                positions: cached,
+                                recalibrated: false,
+                            });
                         }
                     }
                     return Err(err);
@@ -963,25 +998,124 @@ impl BinanceLeadAdapter {
                     consecutive_429: 0,
                 },
             );
-            return Ok(result);
+            return Ok(BinanceLeadFetchResult {
+                positions: result,
+                recalibrated: false,
+            });
         }
 
-        // Hidden-position path: smart 1-request gate skips history POSTs if lastTradeTime unchanged
+        // Hidden-position path: self-heal legacy v1 float-noise fingerprints and skip order-history when lastTradeTime unchanged
         let mut ledger = self.load_ledger(&portfolio_id).await;
         ledger.position_show = false;
 
-        if min_poll_sec > 0 && ledger.initialized && !ledger.drift_flag && last_trade_ms > 0 {
-            let mut guard = self.poll_cache.lock().await;
-            if let Some(cached) = guard.get_mut(&portfolio_id) {
-                if cached.last_detail_trade_time == last_trade_ms
-                    && cached.last_full_reconcile_at.elapsed() < Duration::from_secs(60)
-                {
+        let recalibrated = is_legacy_v1_shadow_ledger(&ledger);
+        if recalibrated {
+            tracing::warn!(
+                portfolio_id,
+                "Detected legacy v1 Binance shadow ledger fingerprints; rebuilding cleanly from order/position history"
+            );
+            // Reset in-memory only so a transient upstream error preserves the prior DB row and retries next tick
+            ledger = ShadowLedgerState {
+                position_show: false,
+                ..Default::default()
+            };
+        } else if min_poll_sec > 0 && ledger.initialized && !ledger.drift_flag {
+            if last_trade_ms > 0 && last_trade_ms <= ledger.last_order_time {
+                let should_check_pos_hist = {
+                    let guard = self.poll_cache.lock().await;
+                    guard
+                        .get(&portfolio_id)
+                        .map(|c| c.last_full_reconcile_at.elapsed() >= Duration::from_secs(300))
+                        .unwrap_or(false)
+                };
+                if !should_check_pos_hist {
                     let dtos = shadow_positions_to_dtos(&ledger);
-                    cached.last_fetch_at = Instant::now();
-                    cached.last_positions = dtos.clone();
-                    cached.backoff_until = None;
-                    cached.consecutive_429 = 0;
-                    return Ok(dtos);
+                    let now = Instant::now();
+                    let mut guard = self.poll_cache.lock().await;
+                    let entry = guard
+                        .entry(portfolio_id)
+                        .or_insert_with(|| PortfolioPollCache {
+                            last_fetch_at: now,
+                            last_full_reconcile_at: now,
+                            last_detail_trade_time: last_trade_ms,
+                            last_positions: dtos.clone(),
+                            backoff_until: None,
+                            consecutive_429: 0,
+                        });
+                    entry.last_fetch_at = now;
+                    entry.last_detail_trade_time = last_trade_ms;
+                    entry.last_positions = dtos.clone();
+                    entry.backoff_until = None;
+                    entry.consecutive_429 = 0;
+                    return Ok(BinanceLeadFetchResult {
+                        positions: dtos,
+                        recalibrated: false,
+                    });
+                }
+
+                // Periodic 5-minute safety check: refresh position-history only (no order-history POST)
+                let pos_hist_data = match self
+                    .post_bapi_json(
+                        "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                        json!({
+                            "portfolioId": portfolio_id,
+                            "pageNumber": 1,
+                            "pageSize": 20
+                        }),
+                    )
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(err) => {
+                        if is_rate_limit_error(&err) {
+                            if let Some(cached) =
+                                self.apply_rate_limit_backoff(&portfolio_id, &err).await
+                            {
+                                return Ok(BinanceLeadFetchResult {
+                                    positions: cached,
+                                    recalibrated: false,
+                                });
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+                let closed = parse_position_history(&pos_hist_data);
+                apply_shadow_reconciliation(&mut ledger, &[], &closed);
+                self.save_ledger(&portfolio_id, &ledger).await;
+                let dtos = shadow_positions_to_dtos(&ledger);
+                let now = Instant::now();
+                self.poll_cache.lock().await.insert(
+                    portfolio_id,
+                    PortfolioPollCache {
+                        last_fetch_at: now,
+                        last_full_reconcile_at: now,
+                        last_detail_trade_time: last_trade_ms,
+                        last_positions: dtos.clone(),
+                        backoff_until: None,
+                        consecutive_429: 0,
+                    },
+                );
+                return Ok(BinanceLeadFetchResult {
+                    positions: dtos,
+                    recalibrated: false,
+                });
+            } else if last_trade_ms <= 0 {
+                let mut guard = self.poll_cache.lock().await;
+                if let Some(cached) = guard.get_mut(&portfolio_id) {
+                    if cached.last_detail_trade_time == last_trade_ms
+                        && cached.last_full_reconcile_at.elapsed() < Duration::from_secs(60)
+                    {
+                        let dtos = shadow_positions_to_dtos(&ledger);
+                        cached.last_fetch_at = Instant::now();
+                        cached.last_positions = dtos.clone();
+                        cached.backoff_until = None;
+                        cached.consecutive_429 = 0;
+                        return Ok(BinanceLeadFetchResult {
+                            positions: dtos,
+                            recalibrated: false,
+                        });
+                    }
                 }
             }
         }
@@ -1009,7 +1143,10 @@ impl BinanceLeadAdapter {
             Err(err) => {
                 if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
-                        return Ok(cached);
+                        return Ok(BinanceLeadFetchResult {
+                            positions: cached,
+                            recalibrated: false,
+                        });
                     }
                 }
                 return Err(err);
@@ -1030,7 +1167,10 @@ impl BinanceLeadAdapter {
             Err(err) => {
                 if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
-                        return Ok(cached);
+                        return Ok(BinanceLeadFetchResult {
+                            positions: cached,
+                            recalibrated: false,
+                        });
                     }
                 }
                 return Err(err);
@@ -1040,6 +1180,9 @@ impl BinanceLeadAdapter {
         let orders = parse_order_history(&order_data);
         let closed = parse_position_history(&pos_hist_data);
         apply_shadow_reconciliation(&mut ledger, &orders, &closed);
+        if last_trade_ms > ledger.last_order_time {
+            ledger.last_order_time = last_trade_ms;
+        }
         self.save_ledger(&portfolio_id, &ledger).await;
 
         let dtos = shadow_positions_to_dtos(&ledger);
@@ -1066,7 +1209,10 @@ impl BinanceLeadAdapter {
             ));
         }
 
-        Ok(dtos)
+        Ok(BinanceLeadFetchResult {
+            positions: dtos,
+            recalibrated,
+        })
     }
 }
 
@@ -1218,5 +1364,61 @@ mod tests {
         apply_shadow_reconciliation(&mut st, &bad_reduce, &closed);
         assert!(st.drift_flag);
         assert!(!st.positions.contains_key("BTCUSDT_short"));
+    }
+
+    #[test]
+    fn test_shadow_ledger_v2_fingerprint_idempotent_and_legacy_v1_detection() {
+        let a = LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from_str("142.883000000001").unwrap(),
+            avg_price: Decimal::from_str("49726.5565224").unwrap(),
+            total_pnl: Decimal::ZERO,
+            order_time: 100_000,
+            order_update_time: 100_050,
+        };
+        let b = LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from_str("142.883").unwrap(),
+            avg_price: Decimal::from_str("49726.556522").unwrap(),
+            total_pnl: Decimal::ZERO,
+            order_time: 100_000,
+            order_update_time: 100_050,
+        };
+        assert!(a.fingerprint().starts_with("v2|"));
+        assert_eq!(a.fingerprint(), b.fingerprint());
+
+        // Empty uninitialized or empty initialized state is NOT legacy v1
+        assert!(!is_legacy_v1_shadow_ledger(&ShadowLedgerState::default()));
+        let empty_init = ShadowLedgerState {
+            initialized: true,
+            position_show: false,
+            ..Default::default()
+        };
+        assert!(!is_legacy_v1_shadow_ledger(&empty_init));
+
+        // Legacy v1 state with non-v2 fingerprint triggers recalibration detection
+        let legacy = ShadowLedgerState {
+            initialized: true,
+            position_show: false,
+            last_order_time: 100_000,
+            seen_fingerprints: vec!["BTCUSDT|SELL|SHORT|100000|142.883000000001|49726.5565224".to_string()],
+            ..Default::default()
+        };
+        assert!(is_legacy_v1_shadow_ledger(&legacy));
+
+        // Replaying overlapping orders under v2 never double-counts
+        let mut st = ShadowLedgerState::default();
+        apply_shadow_reconciliation(&mut st, &[a], &[]);
+        assert!(!is_legacy_v1_shadow_ledger(&st));
+        assert_eq!(st.last_order_time, 100_050);
+        apply_shadow_reconciliation(&mut st, &[b], &[]);
+        assert_eq!(
+            st.positions.get("BTCUSDT_short").unwrap().qty,
+            Decimal::from_str("142.883").unwrap()
+        );
     }
 }

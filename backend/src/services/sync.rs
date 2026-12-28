@@ -24,6 +24,11 @@ use crate::{
     },
 };
 
+struct ExchangePositionsFetch {
+    positions: Vec<StandardPositionDTO>,
+    suppress_events: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SyncTickOutcome {
     pub events: Vec<PositionEvent>,
@@ -118,7 +123,7 @@ impl SyncService {
         &self,
         exchange_lc: &str,
         unique_code: &str,
-    ) -> Result<Option<Vec<StandardPositionDTO>>, AppError> {
+    ) -> Result<Option<ExchangePositionsFetch>, AppError> {
         match exchange_lc {
             "webhook" => Ok(None),
             "hyperliquid" => {
@@ -133,7 +138,12 @@ impl SyncService {
                 let Some(ref hl) = self.hyperliquid else {
                     return Ok(None);
                 };
-                hl.get_current_positions(unique_code).await.map(Some)
+                hl.get_current_positions(unique_code)
+                    .await
+                    .map(|positions| Some(ExchangePositionsFetch {
+                        positions,
+                        suppress_events: false,
+                    }))
             }
             "binance" | "binance_lead" => {
                 if self
@@ -147,9 +157,21 @@ impl SyncService {
                 let Some(ref bn) = self.binance_lead else {
                     return Ok(None);
                 };
-                bn.get_current_positions(unique_code).await.map(Some)
+                bn.get_current_positions_with_meta(unique_code)
+                    .await
+                    .map(|res| Some(ExchangePositionsFetch {
+                        positions: res.positions,
+                        suppress_events: res.recalibrated,
+                    }))
             }
-            _ => self.okx.get_current_positions(unique_code).await.map(Some),
+            _ => self
+                .okx
+                .get_current_positions(unique_code)
+                .await
+                .map(|positions| Some(ExchangePositionsFetch {
+                    positions,
+                    suppress_events: false,
+                })),
         }
     }
 
@@ -284,11 +306,11 @@ impl SyncService {
         // 1. Dispatch position fetch by signal source exchange outside DB transaction
         let exchange_lc = trader.exchange.trim().to_ascii_lowercase();
         let display_no = trader.slot_no.unwrap_or(trader_id);
-        let mut current_positions = match self
+        let (mut current_positions, mut suppress_events) = match self
             .fetch_positions_for_exchange(&exchange_lc, &trader.unique_code)
             .await
         {
-            Ok(Some(list)) => list,
+            Ok(Some(fetched)) => (fetched.positions, fetched.suppress_events),
             Ok(None) => return SyncTickOutcome::default(),
             Err(err) => {
                 let err_str = err.to_string();
@@ -329,15 +351,16 @@ impl SyncService {
                     .await
                 {
                     Ok(Some(rechecked)) => {
-                        if !rechecked.is_empty() {
+                        if !rechecked.positions.is_empty() {
                             tracing::warn!(
                                 trader_id,
                                 exchange = %exchange_lc,
                                 prev_open_count,
-                                recovered_count = rechecked.len(),
+                                recovered_count = rechecked.positions.len(),
                                 "Transient empty position list recovered on recheck"
                             );
-                            current_positions = rechecked;
+                            current_positions = rechecked.positions;
+                            suppress_events |= rechecked.suppress_events;
                         }
                     }
                     Ok(None) => return SyncTickOutcome::default(),
@@ -407,8 +430,23 @@ impl SyncService {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let (change_events, closed_sub_pos_ids) =
+        let is_initial_baseline = trader.last_polled_at.is_none() && all_db_positions.is_empty();
+        let should_suppress_events = is_initial_baseline || suppress_events;
+
+        let (mut change_events, closed_sub_pos_ids) =
             ChangeDetector::detect_changes(trader_id, &previous_open, &current_positions);
+
+        if should_suppress_events && !change_events.is_empty() {
+            tracing::info!(
+                trader_id,
+                exchange = %exchange_lc,
+                is_initial_baseline,
+                recalibrated = suppress_events,
+                suppressed_count = change_events.len(),
+                "Suppressing position change alerts during initial baseline sync or ledger recalibration"
+            );
+            change_events.clear();
+        }
 
         let positions_to_upsert: Vec<(&crate::models::StandardPositionDTO, bool, String)> =
             current_positions

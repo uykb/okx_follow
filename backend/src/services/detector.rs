@@ -47,12 +47,14 @@ impl ChangeDetector {
                         return d.abs();
                     }
                 }
-            } else if let Some(f) = v.as_f64() {
-                if let Some(d) = Decimal::from_f64_retain(f) {
-                    return d.abs();
-                }
             } else if let Some(i) = v.as_i64() {
                 return Decimal::from(i.abs());
+            } else if let Some(u) = v.as_u64() {
+                return Decimal::from(u);
+            } else if v.is_number() {
+                if let Ok(d) = Decimal::from_str(&v.to_string()) {
+                    return d.abs();
+                }
             }
         }
         fallback_size.map(|d| d.abs()).unwrap_or(Decimal::ZERO)
@@ -80,12 +82,15 @@ impl ChangeDetector {
                 let cur_px = cur_pos.open_avg_px;
                 let px_diff = (cur_px - prev_px).abs();
                 let px_tol = Decimal::from_str("0.0001").unwrap();
+                let size_diff = (cur_size - prev_size).abs();
+                let size_tol = (prev_size * Decimal::from_str("0.000001").unwrap())
+                    .max(Decimal::from_str("0.00000001").unwrap());
                 let side_changed = !prev_pos.pos_side.eq_ignore_ascii_case(&cur_pos.pos_side);
 
                 let event_type = if cur_size > Decimal::ZERO && prev_size > Decimal::ZERO {
-                    if cur_size > prev_size {
+                    if cur_size > prev_size && size_diff > size_tol {
                         Some("ADD")
-                    } else if cur_size < prev_size {
+                    } else if cur_size < prev_size && size_diff > size_tol {
                         Some("REDUCE")
                     } else if side_changed || px_diff > px_tol {
                         Some("UPDATE")
@@ -236,5 +241,65 @@ impl ChangeDetector {
         }
 
         (events, closed_sub_pos_ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_prev(size: &str, px: &str) -> TraderPosition {
+        let now = Utc::now();
+        TraderPosition {
+            id: 1,
+            trader_id: 1,
+            sub_pos_id: "bn_BTCUSDT_short".to_string(),
+            inst_id: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            open_avg_px: Decimal::from_str(px).unwrap(),
+            open_time: 1_700_000_000_000,
+            sub_pos_status: "open".to_string(),
+            margin_mode: "cross".to_string(),
+            leverage: Decimal::from(10),
+            raw_data: json!({ "pos": size }),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn make_cur(size: &str, px: &str) -> StandardPositionDTO {
+        let qty = Decimal::from_str(size).unwrap();
+        StandardPositionDTO {
+            sub_pos_id: "bn_BTCUSDT_short".to_string(),
+            inst_id: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            open_avg_px: Decimal::from_str(px).unwrap(),
+            open_time: 1_700_000_000_000,
+            sub_pos_status: "open".to_string(),
+            margin_mode: "cross".to_string(),
+            leverage: Decimal::from(10),
+            mark_px: None,
+            unrealized_pnl: None,
+            pos_size: Some(qty),
+            raw_data: json!({ "pos": size }),
+        }
+    }
+
+    #[test]
+    fn test_size_epsilon_suppresses_float_cleanup_noise() {
+        let mut prev = HashMap::new();
+        prev.insert(
+            "bn_BTCUSDT_short".to_string(),
+            make_prev("297.2169999999999386446347654", "49702.046204"),
+        );
+        let cur_noise = make_cur("297.217", "49702.046204");
+        let (evs, closed) = ChangeDetector::detect_changes(1, &prev, &[cur_noise]);
+        assert!(evs.is_empty());
+        assert!(closed.is_empty());
+
+        let cur_real_add = make_cur("300.0", "49702.046204");
+        let (evs_add, _) = ChangeDetector::detect_changes(1, &prev, &[cur_real_add]);
+        assert_eq!(evs_add.len(), 1);
+        assert_eq!(evs_add[0].event_type, "ADD");
     }
 }

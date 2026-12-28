@@ -8199,8 +8199,9 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
         Json as AxumJson, Router,
     };
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct MockBapi {
+        base_ms: i64,
         aoying_closed: Arc<AtomicBool>,
         aoying_order_blocked: Arc<AtomicBool>,
     }
@@ -8242,7 +8243,7 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
         if st.aoying_order_blocked.load(Ordering::SeqCst) {
             return AxumJson(json!({ "code": "11012005", "message": "The system is currently busy", "data": null }));
         }
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = st.base_ms;
         AxumJson(json!({
             "code": "000000",
             "data": {
@@ -8264,7 +8265,7 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
     }
 
     async fn mock_position_history(AxumState(st): AxumState<MockBapi>) -> AxumJson<Value> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = st.base_ms;
         let closed_ts = if st.aoying_closed.load(Ordering::SeqCst) {
             now_ms - 10_000
         } else {
@@ -8281,7 +8282,11 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
         }))
     }
 
-    let mock_st = MockBapi::default();
+    let mock_st = MockBapi {
+        base_ms: chrono::Utc::now().timestamp_millis(),
+        aoying_closed: Arc::new(AtomicBool::new(false)),
+        aoying_order_blocked: Arc::new(AtomicBool::new(false)),
+    };
     let bapi_app = Router::new()
         .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail", get(mock_detail))
         .route("/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions", get(mock_positions))
@@ -8357,6 +8362,10 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
 
     let pub_out = state.sync_service.sync_trader_positions_detailed(pub_id).await;
     assert_eq!(pub_out.open_positions_count, 1);
+    assert!(
+        pub_out.events.is_empty(),
+        "Initial baseline sync should suppress historical OPEN alerts"
+    );
 
     // 2. Hidden positionShow=false trader (AoYing-style) reconstructs open BTCUSDT short
     let add_hid = app
@@ -8383,6 +8392,10 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
 
     let hid_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
     assert_eq!(hid_out.open_positions_count, 1);
+    assert!(
+        hid_out.events.is_empty(),
+        "Initial baseline sync for shadow ledger should suppress historical OPEN alerts"
+    );
     let hid_lev: String = sqlx::query_scalar(
         "SELECT CAST(leverage AS TEXT) FROM trader_positions WHERE trader_id = ?1 AND sub_pos_status = 'open' LIMIT 1",
     )
@@ -8391,6 +8404,52 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
     .await
     .unwrap();
     assert_eq!(hid_lev, "5");
+
+    // 2b. Legacy v1 corrupted shadow ledger self-heals silently back to true qty=2
+    state.scheduler.remove_trader_job(hid_id).await;
+    let now_ms = mock_st.base_ms;
+    sqlx::query(
+        "UPDATE binance_shadow_ledger SET last_order_time = ?1, seen_fingerprints_json = ?2, positions_json = ?3 WHERE portfolio_id = '5075281354358777856'",
+    )
+    .bind(now_ms - 60_000)
+    .bind(json!(["BTCUSDT|SELL|SHORT|1|440.1000000001|95000"]).to_string())
+    .bind(json!({
+        "BTCUSDT_short": {
+            "symbol": "BTCUSDT",
+            "pos_side": "short",
+            "qty": "440.1",
+            "avg_price": "95000",
+            "leverage": "5",
+            "open_time": now_ms - 60_000,
+            "last_update_time": now_ms - 60_000
+        }
+    }).to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE trader_positions SET raw_data = json_set(raw_data, '$.pos', '440.1') WHERE trader_id = ?1 AND sub_pos_status = 'open'",
+    )
+    .bind(hid_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    state.binance_lead.invalidate_poll_cache("5075281354358777856").await;
+    let heal_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+    assert_eq!(heal_out.open_positions_count, 1);
+    assert!(
+        heal_out.events.is_empty(),
+        "Legacy v1 shadow ledger recalibration should suppress fake ADD/REDUCE alerts"
+    );
+    let healed_raw: String = sqlx::query_scalar(
+        "SELECT raw_data FROM trader_positions WHERE trader_id = ?1 AND sub_pos_status = 'open' LIMIT 1",
+    )
+    .bind(hid_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let healed_json: Value = serde_json::from_str(&healed_raw).unwrap();
+    assert_eq!(healed_json["pos"], "2");
 
     let list_resp = app
         .oneshot(
@@ -8425,6 +8484,8 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
     mock_st.aoying_closed.store(true, Ordering::SeqCst);
     let closed_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
     assert_eq!(closed_out.open_positions_count, 0);
+    assert_eq!(closed_out.events.len(), 1);
+    assert_eq!(closed_out.events[0].event_type, "CLOSE");
 
     pool.close().await;
 }
