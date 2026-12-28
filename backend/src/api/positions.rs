@@ -1,14 +1,19 @@
+use std::{collections::HashMap, str::FromStr};
+
 use axum::{
     extract::{Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
+use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::{
     db::row_to_position,
     error::AppError,
-    models::{ResponseEnvelope, SyncResultDTO, TraderPositionsResponseDTO},
+    models::{ResponseEnvelope, SyncResultDTO, TraderPosition, TraderPositionsResponseDTO},
+    services::sentinels::symbol_to_okx_inst_id,
     AppState,
 };
 
@@ -56,7 +61,89 @@ async fn get_trader_positions(
         .await?
     };
 
-    let positions = rows.iter().map(row_to_position).collect();
+    let mut positions: Vec<TraderPosition> = rows.iter().map(row_to_position).collect();
+    let mut price_cache: HashMap<String, Option<Decimal>> = HashMap::new();
+    for pos in &mut positions {
+        if pos.sub_pos_status != "open" {
+            continue;
+        }
+        let has_mark = pos
+            .raw_data
+            .get("markPx")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Decimal::from_str(s.trim()).ok())
+            .map(|d| d > Decimal::ZERO)
+            .unwrap_or(false);
+        if has_mark {
+            continue;
+        }
+        let sym_up = pos.inst_id.trim().to_uppercase();
+        let mark_opt = if let Some(&cached) = price_cache.get(&sym_up) {
+            cached
+        } else {
+            let okx_inst = symbol_to_okx_inst_id(&sym_up);
+            let fetched = match state.okx_ws.get_price(&okx_inst).await {
+                Some(p) if p > Decimal::ZERO => Some(p),
+                _ => state.binance.get_mark_price(&sym_up).await,
+            };
+            price_cache.insert(sym_up.clone(), fetched);
+            fetched
+        };
+        let qty = pos
+            .raw_data
+            .get("pos")
+            .or_else(|| pos.raw_data.get("subPos"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Decimal::from_str(s.trim()).ok())
+            .map(|d| d.abs())
+            .unwrap_or(Decimal::ZERO);
+        let base_ccy = sym_up
+            .strip_suffix("-USDT-SWAP")
+            .or_else(|| sym_up.strip_suffix("-USDC-SWAP"))
+            .or_else(|| sym_up.strip_suffix("USDT"))
+            .or_else(|| sym_up.strip_suffix("USDC"))
+            .unwrap_or(&sym_up)
+            .to_string();
+
+        if let Some(obj) = pos.raw_data.as_object_mut() {
+            obj.entry("posCcy".to_string())
+                .or_insert_with(|| json!(base_ccy));
+            if let Some(mark_px) = mark_opt.filter(|p| *p > Decimal::ZERO) {
+                let open_px = pos.open_avg_px;
+                let lev = if pos.leverage > Decimal::ZERO {
+                    pos.leverage
+                } else {
+                    Decimal::ONE
+                };
+                let notional = qty * open_px;
+                let margin = if lev > Decimal::ZERO {
+                    notional / lev
+                } else {
+                    Decimal::ZERO
+                };
+                let is_long = pos.pos_side.eq_ignore_ascii_case("long");
+                let upl = if open_px > Decimal::ZERO && qty > Decimal::ZERO {
+                    if is_long {
+                        (mark_px - open_px) * qty
+                    } else {
+                        (open_px - mark_px) * qty
+                    }
+                } else {
+                    Decimal::ZERO
+                };
+                let upl_ratio = if margin > Decimal::ZERO {
+                    upl / margin
+                } else {
+                    Decimal::ZERO
+                };
+                obj.insert("markPx".to_string(), json!(mark_px.normalize().to_string()));
+                obj.insert("notionalUsd".to_string(), json!(notional.round_dp(2).to_string()));
+                obj.insert("margin".to_string(), json!(margin.round_dp(2).to_string()));
+                obj.insert("upl".to_string(), json!(upl.round_dp(2).to_string()));
+                obj.insert("uplRatio".to_string(), json!(upl_ratio.round_dp(6).to_string()));
+            }
+        }
+    }
     Ok(Json(ResponseEnvelope::ok(TraderPositionsResponseDTO {
         trader_id,
         positions,
@@ -67,15 +154,18 @@ async fn manual_sync_trader(
     State(state): State<AppState>,
     Path(trader_id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<SyncResultDTO>>, AppError> {
-    let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+    let exists: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, exchange, unique_code FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
     )
     .bind(trader_id)
     .fetch_optional(&state.pool)
     .await?;
 
-    if exists.is_none() {
+    let Some((_, exchange, unique_code)) = exists else {
         return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
+    };
+    if exchange == "binance_lead" {
+        state.binance_lead.invalidate_poll_cache(&unique_code).await;
     }
 
     let events = state.sync_service.sync_trader_positions(trader_id).await;

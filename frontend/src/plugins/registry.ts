@@ -135,6 +135,14 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
       label: "漂移熔断",
       type: "boolean",
     },
+    {
+      key: "min_poll_interval_sec",
+      label: "轮询间隔(s)",
+      type: "number",
+      step: "1",
+      min: 5,
+      max: 120,
+    },
   ],
   "source.webhook": [
     {

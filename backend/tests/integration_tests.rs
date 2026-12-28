@@ -4539,7 +4539,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
         .unwrap();
     let h_json: Value =
         serde_json::from_slice(&h_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(h_json["latest_app_version"], "0.6.0");
+    assert_eq!(h_json["latest_app_version"], "0.6.1");
     assert_eq!(h_json["data"]["min_app_version"], "0.2.5");
 
     // Suppressed: muted category "signal" (even critical)
@@ -8317,7 +8317,8 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
                         "config": {
                             "base_url": format!("http://{addr}"),
                             "mode": "auto",
-                            "fail_closed_on_drift": true
+                            "fail_closed_on_drift": true,
+                            "min_poll_interval_sec": 0
                         }
                     })
                     .to_string(),
@@ -8382,6 +8383,14 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
 
     let hid_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
     assert_eq!(hid_out.open_positions_count, 1);
+    let hid_lev: String = sqlx::query_scalar(
+        "SELECT CAST(leverage AS TEXT) FROM trader_positions WHERE trader_id = ?1 AND sub_pos_status = 'open' LIMIT 1",
+    )
+    .bind(hid_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(hid_lev, "5");
 
     let list_resp = app
         .oneshot(

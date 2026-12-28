@@ -160,7 +160,22 @@ impl SyncService {
             .clone()
     }
 
-    async fn record_poll_error(&self, trader_id: i64, trader_name: &str, err_msg: &str) {
+    fn exchange_label(exchange_lc: &str) -> &'static str {
+        match exchange_lc {
+            "binance" | "binance_lead" => "Binance",
+            "hyperliquid" => "Hyperliquid",
+            _ => "OKX",
+        }
+    }
+
+    async fn record_poll_error(
+        &self,
+        trader_id: i64,
+        display_no: i64,
+        exchange_lc: &str,
+        trader_name: &str,
+        err_msg: &str,
+    ) {
         self.metrics.inc_okx_poll_error();
         let streak = {
             let mut map = self.error_streaks.lock().await;
@@ -180,10 +195,11 @@ impl SyncService {
         .await;
 
         if streak >= 3 {
+            let label = Self::exchange_label(exchange_lc);
             let msg = format!(
-                "⚠️ <b>【信号源告警 - OKX 轮询连续异常】</b>\n\
+                "⚠️ <b>【信号源告警 - {label} 轮询连续异常】</b>\n\
                  ━━━━━━━━━━━━━━━━━━━━\n\
-                 👤 交易员: <b>{trader_name}</b> (#{trader_id})\n\
+                 👤 交易员: <b>{trader_name}</b> (#{display_no})\n\
                  🔁 连续失败: <b>{streak} 次</b>\n\
                  🚨 最近错误: <code>{err_msg}</code>\n\
                  ⏱ 告警时间: {} (GMT+8)\n\
@@ -191,12 +207,18 @@ impl SyncService {
                 format_gmt8_now()
             );
             self.notifier
-                .send_alert_with_cooldown(&format!("okx_poll_err_{trader_id}"), 300, &msg)
+                .send_alert_with_cooldown(&format!("{exchange_lc}_poll_err_{trader_id}"), 300, &msg)
                 .await;
         }
     }
 
-    async fn clear_poll_error(&self, trader_id: i64, trader_name: &str) {
+    async fn clear_poll_error(
+        &self,
+        trader_id: i64,
+        display_no: i64,
+        exchange_lc: &str,
+        trader_name: &str,
+    ) {
         let prev_streak = {
             let mut map = self.error_streaks.lock().await;
             map.remove(&trader_id).unwrap_or(0)
@@ -212,14 +234,15 @@ impl SyncService {
             .await;
 
             if prev_streak >= 3 {
+                let label = Self::exchange_label(exchange_lc);
                 let msg = format!(
-                    "✅ <b>【信号源恢复 - OKX 轮询正常】</b>\n\
-                     👤 交易员: <b>{trader_name}</b> (#{trader_id}) 已恢复正常仓位抓取（此前连续异常 {prev_streak} 次）。\n\
+                    "✅ <b>【信号源恢复 - {label} 轮询正常】</b>\n\
+                     👤 交易员: <b>{trader_name}</b> (#{display_no}) 已恢复正常仓位抓取（此前连续异常 {prev_streak} 次）。\n\
                      ⏱ 恢复时间: {} (GMT+8)",
                     format_gmt8_now()
                 );
                 self.notifier
-                    .send_alert_with_cooldown(&format!("okx_poll_ok_{trader_id}"), 60, &msg)
+                    .send_alert_with_cooldown(&format!("{exchange_lc}_poll_ok_{trader_id}"), 60, &msg)
                     .await;
             }
         }
@@ -260,6 +283,7 @@ impl SyncService {
 
         // 1. Dispatch position fetch by signal source exchange outside DB transaction
         let exchange_lc = trader.exchange.trim().to_ascii_lowercase();
+        let display_no = trader.slot_no.unwrap_or(trader_id);
         let mut current_positions = match self
             .fetch_positions_for_exchange(&exchange_lc, &trader.unique_code)
             .await
@@ -283,7 +307,7 @@ impl SyncService {
                     error = %err_str,
                     "Failed to fetch trader positions"
                 );
-                self.record_poll_error(trader_id, &trader_name, &err_str).await;
+                self.record_poll_error(trader_id, display_no, &exchange_lc, &trader_name, &err_str).await;
                 return SyncTickOutcome::default();
             }
         };
@@ -325,14 +349,14 @@ impl SyncService {
                             error = %err_str,
                             "Recheck after empty position list failed; aborting sync to prevent false CLOSE"
                         );
-                        self.record_poll_error(trader_id, &trader_name, &err_str).await;
+                        self.record_poll_error(trader_id, display_no, &exchange_lc, &trader_name, &err_str).await;
                         return SyncTickOutcome::default();
                     }
                 }
             }
         }
 
-        self.clear_poll_error(trader_id, &trader_name).await;
+        self.clear_poll_error(trader_id, display_no, &exchange_lc, &trader_name).await;
 
         let active_insts: Vec<String> = current_positions
             .iter()

@@ -168,6 +168,14 @@ fn validate_binance_lead_config(cfg: &Value) -> Result<(), String> {
             return Err("fail_closed_on_drift must be a boolean".to_string());
         }
     }
+    if let Some(v) = obj.get("min_poll_interval_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "min_poll_interval_sec must be an integer".to_string())?;
+        if n > 120 {
+            return Err("min_poll_interval_sec must be in 0..=120".to_string());
+        }
+    }
     Ok(())
 }
 
@@ -489,6 +497,7 @@ impl PluginRegistry {
                 "base_url": "https://www.binance.com",
                 "mode": "auto",
                 "fail_closed_on_drift": true,
+                "min_poll_interval_sec": 12,
             }),
             validator: Some(validate_binance_lead_config),
         });

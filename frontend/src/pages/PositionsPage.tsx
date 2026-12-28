@@ -27,13 +27,19 @@ function formatContractName(instId: string): string {
     const base = instId.replace("-SWAP", "").replace("-", "");
     return `${base} 永续`;
   }
+  if (instId.endsWith("USDT") || instId.endsWith("USDC")) {
+    return `${instId} 永续`;
+  }
   return instId;
 }
 
 function getPosCcy(instId: string, raw?: any): string {
   if (raw?.posCcy) return raw.posCcy;
   if (!instId) return "USDT";
-  return instId.split("-")[0] || "标的";
+  if (instId.includes("-")) {
+    return instId.split("-")[0] || "标的";
+  }
+  return instId.replace(/(USDT|USDC)$/, "") || instId;
 }
 
 function getPositionDetails(pos: Position) {
@@ -304,7 +310,9 @@ export function PositionsPage() {
                   {currentTrader?.nick_name || currentTrader?.unique_code || "交易员"}
                 </h1>
                 <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-surface-hover text-gray-600 dark:text-gray-300 border border-surface-border">
-                  {currentTrader?.exchange || "OKX"}
+                  {currentTrader?.exchange === "binance_lead"
+                    ? "BINANCE"
+                    : currentTrader?.exchange || "OKX"}
                 </span>
                 {currentTrader?.is_active && (
                   <span
