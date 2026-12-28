@@ -122,12 +122,16 @@ impl AppState {
         let risk = Arc::new(RiskEngine::with_plugins(pool.clone(), plugins.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
         let metrics = Arc::new(MetricsRegistry::new());
-        let outbox = Arc::new(OutboxWorker::new(
-            pool.clone(),
-            binance.clone(),
-            notifier.clone(),
-            symbol_locks.clone(),
-        ));
+        let (state_delta_tx, _) = broadcast::channel(256);
+        let outbox = Arc::new(
+            OutboxWorker::new(
+                pool.clone(),
+                binance.clone(),
+                notifier.clone(),
+                symbol_locks.clone(),
+            )
+            .with_state_delta_tx(state_delta_tx.clone()),
+        );
         let pending_service = Arc::new(
             PendingOrderService::with_config(
                 pool.clone(),
@@ -137,14 +141,14 @@ impl AppState {
                 symbol_locks.clone(),
                 outbox.clone(),
             )
-            .with_user_stream(user_stream.clone()),
+            .with_user_stream(user_stream.clone())
+            .with_state_delta_tx(state_delta_tx.clone()),
         );
         let http_client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(5))
             .user_agent("OKX-Sentinel-Backend/1.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let (state_delta_tx, _) = broadcast::channel(256);
 
         let r2_backup = Arc::new(
             R2BackupService::with_config(pool.clone(), config.clone(), Some(notifier.clone()))
@@ -193,7 +197,8 @@ impl AppState {
                 binance.clone(),
                 notifier.clone(),
             )
-            .with_user_stream(user_stream.clone()),
+            .with_user_stream(user_stream.clone())
+            .with_state_delta_tx(state_delta_tx.clone()),
         );
         let martin_manager = MartinSlotManager::new(
             pool.clone(),
@@ -202,7 +207,8 @@ impl AppState {
             notifier.clone(),
             user_stream.clone(),
             martin.clone(),
-        );
+        )
+        .with_state_delta_tx(state_delta_tx.clone());
         plugins.register_strategy_provider(martin_manager.clone());
         let sync_service = Arc::new(
             SyncService::with_config(
@@ -215,7 +221,8 @@ impl AppState {
                 metrics.clone(),
             )
             .with_hyperliquid(hyperliquid.clone(), plugins.clone())
-            .with_binance_lead(binance_lead.clone()),
+            .with_binance_lead(binance_lead.clone())
+            .with_state_delta_tx(state_delta_tx.clone()),
         );
         let scheduler = Arc::new(Scheduler::with_plugins(
             sync_service.clone(),

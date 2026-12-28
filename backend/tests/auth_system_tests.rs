@@ -2706,3 +2706,47 @@ async fn test_shutdown_token_closes_alerts_sse_and_drains_martin_slots() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_background_services_emit_state_deltas() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}",
+        tmp_dir.path().join("delta_emit.db").to_string_lossy()
+    );
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+
+    let mut delta_rx = state.state_delta_tx.subscribe();
+
+    // 1. Martin alert emits a "martin" state_delta event
+    state.martin.add_alert("INFO", "delta probe alert").await;
+    let ev1 = tokio::time::timeout(std::time::Duration::from_secs(2), delta_rx.recv())
+        .await
+        .expect("martin alert should emit state_delta")
+        .expect("broadcast channel should remain open");
+    assert_eq!(ev1.topic, "martin");
+    assert_eq!(ev1.action, "alert");
+
+    // 2. Outbox job transitioning to DEAD emits a "copytrade" state_delta event
+    state
+        .outbox
+        .enqueue(
+            "delta_probe_dead_1",
+            "UNSUPPORTED_DELTA_PROBE",
+            json!({}),
+            1,
+        )
+        .await;
+    let processed = state.outbox.process_due_jobs().await;
+    assert_eq!(processed, 1);
+    let ev2 = tokio::time::timeout(std::time::Duration::from_secs(2), delta_rx.recv())
+        .await
+        .expect("outbox dead transition should emit state_delta")
+        .expect("broadcast channel should remain open");
+    assert_eq!(ev2.topic, "copytrade");
+    assert_eq!(ev2.action, "outbox_dead");
+
+    pool.close().await;
+}

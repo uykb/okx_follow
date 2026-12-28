@@ -16,7 +16,11 @@ use crate::{
     config_store::ConfigStore,
     db::{row_to_copy_position, row_to_pending_order},
     models::CopyTradePendingOrder,
-    services::{locks::SymbolLockRegistry, notifier::NotifierBackend, outbox::OutboxWorker},
+    services::{
+        locks::SymbolLockRegistry,
+        notifier::{NotifierBackend, StateDeltaEvent},
+        outbox::OutboxWorker,
+    },
 };
 
 pub struct PendingOrderService {
@@ -27,6 +31,7 @@ pub struct PendingOrderService {
     symbol_locks: Arc<SymbolLockRegistry>,
     outbox: Arc<OutboxWorker>,
     user_stream: Option<Arc<BinanceUserStreamHub>>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
 }
 
 impl PendingOrderService {
@@ -64,12 +69,32 @@ impl PendingOrderService {
             symbol_locks,
             outbox,
             user_stream: None,
+            state_delta_tx: None,
         }
     }
 
     pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
         self.user_stream = Some(user_stream);
         self
+    }
+
+    pub fn with_state_delta_tx(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Self {
+        self.state_delta_tx = Some(tx);
+        self
+    }
+
+    fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent {
+                topic: topic.to_string(),
+                action: action.to_string(),
+                symbol: symbol.map(|s| s.to_string()),
+                ts: Utc::now().to_rfc3339(),
+            });
+        }
     }
 
     pub fn spawn_background(
@@ -114,11 +139,15 @@ impl PendingOrderService {
                         ws_res = ws_rx.recv() => {
                             match ws_res {
                                 Ok(upd) => {
-                                    let _ = svc.handle_user_order_update(&upd).await;
+                                    if svc.handle_user_order_update(&upd).await {
+                                        svc.emit_delta("copytrade", "pending", Some(&upd.symbol));
+                                    }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                                     tracing::warn!(skipped, "PendingOrderService user stream lagged; running REST catch-up");
-                                    let _ = svc.poll_once().await;
+                                    if svc.poll_once().await > 0 {
+                                        svc.emit_delta("copytrade", "pending", None);
+                                    }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                     break;
@@ -128,22 +157,24 @@ impl PendingOrderService {
                         rec = reconnect_rx.changed() => {
                             if rec.is_ok() {
                                 tracing::info!("Binance User Stream reconnected; reconciling pending orders");
-                                let _ = svc.poll_once().await;
+                                if svc.poll_once().await > 0 {
+                                    svc.emit_delta("copytrade", "pending", None);
+                                }
                             }
                         }
                         _ = expiry_ticker.tick() => {
-                            if hub.is_connected() {
-                                let _ = svc.expire_due_orders().await;
+                            if hub.is_connected() && svc.expire_due_orders().await > 0 {
+                                svc.emit_delta("copytrade", "pending", None);
                             }
                         }
                         _ = fallback_poll_ticker.tick() => {
-                            if !hub.is_connected() {
-                                let _ = svc.poll_once().await;
+                            if !hub.is_connected() && svc.poll_once().await > 0 {
+                                svc.emit_delta("copytrade", "pending", None);
                             }
                         }
                         _ = safety_ticker.tick() => {
-                            if hub.is_connected() {
-                                let _ = svc.poll_once().await;
+                            if hub.is_connected() && svc.poll_once().await > 0 {
+                                svc.emit_delta("copytrade", "pending", None);
                             }
                         }
                     }
@@ -172,7 +203,9 @@ impl PendingOrderService {
                         }
                     }
                     _ = ticker.tick() => {
-                        let _ = svc.poll_once().await;
+                        if svc.poll_once().await > 0 {
+                            svc.emit_delta("copytrade", "pending", None);
+                        }
                     }
                 }
             }

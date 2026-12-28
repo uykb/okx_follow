@@ -9,7 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     collectors::binance::{format_quantity, make_client_order_id, BinanceApi},
-    services::{locks::SymbolLockRegistry, notifier::NotifierBackend},
+    services::{
+        locks::SymbolLockRegistry,
+        notifier::{NotifierBackend, StateDeltaEvent},
+    },
 };
 
 pub struct OutboxWorker {
@@ -17,6 +20,7 @@ pub struct OutboxWorker {
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     symbol_locks: Arc<SymbolLockRegistry>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
 }
 
 impl OutboxWorker {
@@ -31,6 +35,26 @@ impl OutboxWorker {
             binance,
             notifier,
             symbol_locks,
+            state_delta_tx: None,
+        }
+    }
+
+    pub fn with_state_delta_tx(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Self {
+        self.state_delta_tx = Some(tx);
+        self
+    }
+
+    fn emit_delta(&self, topic: &str, action: &str) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent {
+                topic: topic.to_string(),
+                action: action.to_string(),
+                symbol: None,
+                ts: Utc::now().to_rfc3339(),
+            });
         }
     }
 
@@ -150,6 +174,7 @@ impl OutboxWorker {
                     .bind(id)
                     .execute(&self.pool)
                     .await;
+                    self.emit_delta("copytrade", "outbox_done");
                 }
                 Err(err_msg) => {
                     let next_attempts = attempts + 1;
@@ -163,6 +188,7 @@ impl OutboxWorker {
                         .bind(id)
                         .execute(&self.pool)
                         .await;
+                        self.emit_delta("copytrade", "outbox_dead");
                         let msg = format!(
                             "🚨 <b>【补偿队列死信告警】</b>\n\
                              ━━━━━━━━━━━━━━━━━━━━\n\

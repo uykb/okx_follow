@@ -13,7 +13,7 @@ use crate::{
     plugins::{ActiveStrategyPosition, StrategyPositionProvider},
     services::{
         martin::{MartinSlotConfig, MartinStrategyService},
-        notifier::NotifierBackend,
+        notifier::{NotifierBackend, StateDeltaEvent},
     },
 };
 
@@ -42,6 +42,7 @@ pub struct MartinSlotManager {
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     user_stream: Arc<BinanceUserStreamHub>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
     default_slot: Arc<MartinStrategyService>,
     default_handle: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     custom_slots: RwLock<HashMap<String, SlotEntry>>,
@@ -63,7 +64,26 @@ impl MartinSlotManager {
             binance,
             notifier,
             user_stream,
+            state_delta_tx: None,
             default_slot,
+            default_handle: tokio::sync::Mutex::new(None),
+            custom_slots: RwLock::new(HashMap::new()),
+            root_cancel: RwLock::new(None),
+        })
+    }
+
+    pub fn with_state_delta_tx(
+        self: &Arc<Self>,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pool: self.pool.clone(),
+            config: Arc::clone(&self.config),
+            binance: Arc::clone(&self.binance),
+            notifier: Arc::clone(&self.notifier),
+            user_stream: Arc::clone(&self.user_stream),
+            state_delta_tx: Some(tx),
+            default_slot: Arc::clone(&self.default_slot),
             default_handle: tokio::sync::Mutex::new(None),
             custom_slots: RwLock::new(HashMap::new()),
             root_cancel: RwLock::new(None),
@@ -111,16 +131,18 @@ impl MartinSlotManager {
             if cfg.validate().is_err() {
                 continue;
             }
-            let svc = Arc::new(
-                MartinStrategyService::with_slot_config(
-                    self.pool.clone(),
-                    self.config.clone(),
-                    self.binance.clone(),
-                    self.notifier.clone(),
-                    cfg,
-                )
-                .with_user_stream(self.user_stream.clone()),
-            );
+            let mut svc_inner = MartinStrategyService::with_slot_config(
+                self.pool.clone(),
+                self.config.clone(),
+                self.binance.clone(),
+                self.notifier.clone(),
+                cfg,
+            )
+            .with_user_stream(self.user_stream.clone());
+            if let Some(ref tx) = self.state_delta_tx {
+                svc_inner = svc_inner.with_state_delta_tx(tx.clone());
+            }
+            let svc = Arc::new(svc_inner);
             let child = cancel.child_token();
             let handle = svc.spawn_background(child.clone());
             self.custom_slots.write().await.insert(
@@ -249,16 +271,18 @@ impl MartinSlotManager {
         .await
         .map_err(|e| format!("Failed inserting martin_slot: {e}"))?;
 
-        let svc = Arc::new(
-            MartinStrategyService::with_slot_config(
-                self.pool.clone(),
-                self.config.clone(),
-                self.binance.clone(),
-                self.notifier.clone(),
-                cfg.clone(),
-            )
-            .with_user_stream(self.user_stream.clone()),
-        );
+        let mut svc_inner = MartinStrategyService::with_slot_config(
+            self.pool.clone(),
+            self.config.clone(),
+            self.binance.clone(),
+            self.notifier.clone(),
+            cfg.clone(),
+        )
+        .with_user_stream(self.user_stream.clone());
+        if let Some(ref tx) = self.state_delta_tx {
+            svc_inner = svc_inner.with_state_delta_tx(tx.clone());
+        }
+        let svc = Arc::new(svc_inner);
         svc.pause().await;
 
         let child = self

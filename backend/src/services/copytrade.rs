@@ -500,6 +500,7 @@ impl CopyTradeService {
         {
             tracing::error!(error = %err, symbol = %binance_symbol, "Failed inserting copy_trade_orders row");
         }
+        self.emit_delta("copytrade", action, Some(binance_symbol));
     }
 
     pub async fn process_event(

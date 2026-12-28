@@ -20,7 +20,7 @@ use crate::{
         copytrade::CopyTradeService,
         detector::ChangeDetector,
         metrics::MetricsRegistry,
-        notifier::{format_gmt8_now, NotifierBackend, NotifyOutcome},
+        notifier::{format_gmt8_now, NotifierBackend, NotifyOutcome, StateDeltaEvent},
     },
 };
 
@@ -50,6 +50,7 @@ pub struct SyncService {
     trader_locks: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     error_streaks: Mutex<HashMap<i64, u32>>,
     last_polled_write: Mutex<HashMap<i64, i64>>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
 }
 
 impl SyncService {
@@ -75,6 +76,7 @@ impl SyncService {
             trader_locks: Mutex::new(HashMap::new()),
             error_streaks: Mutex::new(HashMap::new()),
             last_polled_write: Mutex::new(HashMap::new()),
+            state_delta_tx: None,
         }
     }
 
@@ -101,6 +103,7 @@ impl SyncService {
             trader_locks: Mutex::new(HashMap::new()),
             error_streaks: Mutex::new(HashMap::new()),
             last_polled_write: Mutex::new(HashMap::new()),
+            state_delta_tx: None,
         }
     }
 
@@ -117,6 +120,25 @@ impl SyncService {
     pub fn with_binance_lead(mut self, binance_lead: Arc<BinanceLeadAdapter>) -> Self {
         self.binance_lead = Some(binance_lead);
         self
+    }
+
+    pub fn with_state_delta_tx(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Self {
+        self.state_delta_tx = Some(tx);
+        self
+    }
+
+    fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent {
+                topic: topic.to_string(),
+                action: action.to_string(),
+                symbol: symbol.map(|s| s.to_string()),
+                ts: Utc::now().to_rfc3339(),
+            });
+        }
     }
 
     async fn fetch_positions_for_exchange(
@@ -690,6 +712,8 @@ impl SyncService {
 
         if !persisted_events.is_empty() {
             crate::db::prune_position_events(&self.pool, 20).await;
+            self.emit_delta("traders", "sync", None);
+            self.emit_delta("notifications", "created", None);
         }
 
         SyncTickOutcome {

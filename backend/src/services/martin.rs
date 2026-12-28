@@ -24,7 +24,7 @@ use crate::{
     },
     db::{get_decimal, get_opt_datetime},
     plugins::{ActiveStrategyPosition, StrategyPositionProvider},
-    services::notifier::{format_gmt8, format_gmt8_now, NotifierBackend},
+    services::notifier::{format_gmt8, format_gmt8_now, NotifierBackend, StateDeltaEvent},
 };
 
 pub const MARTIN_SYMBOL: &str = "HYPEUSDT";
@@ -311,6 +311,7 @@ pub struct MartinStrategyService {
     binance: Arc<dyn BinanceApi>,
     notifier: Arc<dyn NotifierBackend>,
     user_stream: Option<Arc<BinanceUserStreamHub>>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
     slot_config: std::sync::RwLock<MartinSlotConfig>,
     state_mu: RwLock<MartinRuntimeState>,
     grid_mu: Mutex<()>,
@@ -330,6 +331,7 @@ impl MartinStrategyService {
             binance,
             notifier,
             user_stream: None,
+            state_delta_tx: None,
             slot_config: std::sync::RwLock::new(MartinSlotConfig::default_hype()),
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
@@ -364,6 +366,7 @@ impl MartinStrategyService {
             binance,
             notifier,
             user_stream: None,
+            state_delta_tx: None,
             slot_config: std::sync::RwLock::new(slot_cfg),
             state_mu: RwLock::new(MartinRuntimeState::default()),
             grid_mu: Mutex::new(()),
@@ -375,6 +378,25 @@ impl MartinStrategyService {
     pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
         self.user_stream = Some(user_stream);
         self
+    }
+
+    pub fn with_state_delta_tx(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Self {
+        self.state_delta_tx = Some(tx);
+        self
+    }
+
+    fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent {
+                topic: topic.to_string(),
+                action: action.to_string(),
+                symbol: symbol.map(|s| s.to_string()),
+                ts: Utc::now().to_rfc3339(),
+            });
+        }
     }
 
     pub fn slot_id(&self) -> String {
@@ -717,6 +739,9 @@ impl MartinStrategyService {
             while g.fills.len() > 20 {
                 g.fills.pop_front();
             }
+            drop(g);
+            let sym = self.symbol();
+            self.emit_delta("martin", "fill", Some(&sym));
         }
     }
 
@@ -885,6 +910,8 @@ impl MartinStrategyService {
         .bind(now.to_rfc3339())
         .execute(&self.pool)
         .await;
+        let sym = self.symbol();
+        self.emit_delta("martin", "alert", Some(&sym));
     }
 
     async fn get_wallet_balance(&self) -> Result<Decimal, String> {
