@@ -1,17 +1,20 @@
 use std::{
     collections::BTreeMap,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use chrono::Utc;
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE},
     Client, StatusCode, Url,
 };
 use serde::Serialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -21,6 +24,7 @@ use crate::{
     config::Settings,
     config_store::{BootMode, ConfigStore},
     db::normalize_sqlite_path,
+    plugins::PluginRegistry,
     services::notifier::NotifierBackend,
 };
 
@@ -55,6 +59,16 @@ pub struct R2BackupStatus {
     pub remote_etag: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct R2SnapshotVersion {
+    pub key: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub last_modified: String,
+    pub etag: Option<String>,
+    pub compressed: bool,
+}
+
 #[derive(Default)]
 struct SyncState {
     last_uploaded_fp: Option<String>,
@@ -62,6 +76,7 @@ struct SyncState {
     last_etag: Option<String>,
     conflict_detected: bool,
     last_upload_instant: Option<Instant>,
+    last_version_instant: Option<Instant>,
     status: R2BackupStatus,
 }
 
@@ -302,20 +317,35 @@ pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOu
                             return RestoreOutcome::Failed(last_err);
                         }
                     };
-                    if body.len() < MIN_SQLITE_BYTES || &body[..16] != SQLITE_MAGIC {
-                        return RestoreOutcome::Failed(format!(
-                            "Downloaded R2 object is not a valid SQLite file (len={})",
-                            body.len()
-                        ));
-                    }
-                    let actual_sha = sha256_hex(&body);
+                    let actual_raw_sha = sha256_hex(&body);
                     if let Some(exp) = expected_sha {
-                        if !exp.is_empty() && exp != actual_sha {
+                        if !exp.is_empty() && exp != actual_raw_sha {
                             return RestoreOutcome::Failed(format!(
-                                "SHA-256 mismatch: expected {exp}, got {actual_sha}"
+                                "SHA-256 mismatch: expected {exp}, got {actual_raw_sha}"
                             ));
                         }
                     }
+
+                    let decompressed = if body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+                        match gunzip_bytes(&body) {
+                            Ok(raw) => raw,
+                            Err(e) => {
+                                return RestoreOutcome::Failed(format!(
+                                    "Failed decompressing gzipped R2 snapshot: {e}"
+                                ));
+                            }
+                        }
+                    } else {
+                        body.to_vec()
+                    };
+
+                    if decompressed.len() < MIN_SQLITE_BYTES || &decompressed[..16] != SQLITE_MAGIC {
+                        return RestoreOutcome::Failed(format!(
+                            "Downloaded R2 object is not a valid SQLite file (len={})",
+                            decompressed.len()
+                        ));
+                    }
+                    let actual_sha = sha256_hex(&decompressed);
 
                     if let Some(parent) = target.parent() {
                         if !parent.as_os_str().is_empty() {
@@ -330,7 +360,7 @@ pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOu
                     let _ = std::fs::remove_file(format!("{db_path}-shm"));
 
                     let tmp_path = format!("{db_path}.restore.tmp");
-                    if let Err(e) = std::fs::write(&tmp_path, &body) {
+                    if let Err(e) = std::fs::write(&tmp_path, &decompressed) {
                         return RestoreOutcome::Failed(format!(
                             "Failed writing temporary restore file: {e}"
                         ));
@@ -342,7 +372,7 @@ pub async fn restore_if_missing(settings: &Settings, db_path: &str) -> RestoreOu
                         ));
                     }
                     return RestoreOutcome::Restored {
-                        bytes: body.len(),
+                        bytes: decompressed.len(),
                         sha256: actual_sha,
                         etag,
                     };
@@ -641,6 +671,32 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         }
     }
 
+    let alerts = sqlx::query(
+        r#"
+        SELECT id, symbol, condition, target_price, note, triggered
+        FROM price_alerts
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !alerts.is_empty() {
+        hasher.update(b"PA:");
+        for r in alerts {
+            let line = format!(
+                "{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<i64, _>("id").unwrap_or(0),
+                r.try_get::<String, _>("symbol").unwrap_or_default(),
+                r.try_get::<String, _>("condition").unwrap_or_default(),
+                r.try_get::<String, _>("target_price").unwrap_or_default(),
+                r.try_get::<String, _>("note").unwrap_or_default(),
+                r.try_get::<i64, _>("triggered").unwrap_or(0),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -648,6 +704,7 @@ pub struct R2BackupService {
     pool: SqlitePool,
     config: Arc<ConfigStore>,
     notifier: Option<Arc<dyn NotifierBackend>>,
+    plugins: Option<Arc<PluginRegistry>>,
     db_path: String,
     client: Client,
     sync_lock: Mutex<()>,
@@ -679,12 +736,18 @@ impl R2BackupService {
             pool,
             config,
             notifier,
+            plugins: None,
             db_path,
             client: build_http_client(15),
             sync_lock: Mutex::new(()),
             state: RwLock::new(initial_state),
             notify: Notify::new(),
         }
+    }
+
+    pub fn with_plugins(mut self, plugins: Arc<PluginRegistry>) -> Self {
+        self.plugins = Some(plugins);
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -870,25 +933,71 @@ impl R2BackupService {
             {
                 Ok(resp) if resp.status().is_success() => {
                     let new_etag = normalize_strong_etag(resp.headers()).or(current_etag.clone());
-                    let mut st = self.state.write().await;
-                    st.last_uploaded_fp = Some(tier1_fp);
-                    st.last_snapshot_sha256 = Some(snapshot_sha);
-                    st.last_etag = new_etag.clone();
-                    st.conflict_detected = false;
-                    st.last_upload_instant = Some(Instant::now());
-                    st.status.last_sync_at = Some(Utc::now().to_rfc3339());
-                    st.status.last_sync_bytes = Some(bytes.len());
-                    st.status.last_sync_reason = Some(reason.to_string());
-                    st.status.last_error = None;
-                    st.status.conflict_detected = false;
-                    st.status.remote_etag = new_etag;
-                    st.status.sync_count += 1;
-                    tracing::info!(
-                        bytes = bytes.len(),
-                        reason = %reason,
-                        sync_count = st.status.sync_count,
-                        "Uploaded SQLite snapshot to R2"
-                    );
+                    let should_version = {
+                        let mut st = self.state.write().await;
+                        st.last_uploaded_fp = Some(tier1_fp);
+                        st.last_snapshot_sha256 = Some(snapshot_sha.clone());
+                        st.last_etag = new_etag.clone();
+                        st.conflict_detected = false;
+                        st.last_upload_instant = Some(Instant::now());
+                        st.status.last_sync_at = Some(Utc::now().to_rfc3339());
+                        st.status.last_sync_bytes = Some(bytes.len());
+                        st.status.last_sync_reason = Some(reason.to_string());
+                        st.status.last_error = None;
+                        st.status.conflict_detected = false;
+                        st.status.remote_etag = new_etag;
+                        st.status.sync_count += 1;
+                        tracing::info!(
+                            bytes = bytes.len(),
+                            reason = %reason,
+                            sync_count = st.status.sync_count,
+                            "Uploaded SQLite snapshot to R2"
+                        );
+                        if let Some(ref plugins) = self.plugins {
+                            if plugins.is_enabled("backup.r2_pitr") {
+                                let pitr_cfg = plugins.get_config("backup.r2_pitr");
+                                let min_sec = pitr_cfg
+                                    .get("min_interval_sec")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(300);
+                                let max_ver = pitr_cfg
+                                    .get("max_versions")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(24)
+                                    .clamp(1, 200) as usize;
+                                let due = is_manual_force
+                                    || st
+                                        .last_version_instant
+                                        .map(|t| t.elapsed() >= Duration::from_secs(min_sec))
+                                        .unwrap_or(true);
+                                if due {
+                                    Some(max_ver)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(max_versions) = should_version {
+                        match self
+                            .upload_versioned_snapshot(&bytes, &snapshot_sha, max_versions)
+                            .await
+                        {
+                            Ok(ver_key) => {
+                                let mut st = self.state.write().await;
+                                st.last_version_instant = Some(Instant::now());
+                                tracing::info!(key = %ver_key, "Archived compressed R2 PITR snapshot");
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "Failed archiving compressed R2 PITR snapshot");
+                            }
+                        }
+                    }
                     return Ok(true);
                 }
                 Ok(resp) if resp.status() == StatusCode::PRECONDITION_FAILED => {
@@ -938,6 +1047,393 @@ impl R2BackupService {
         tracing::warn!(error = %err, "R2 backup sync error");
     }
 
+    pub async fn upload_versioned_snapshot(
+        &self,
+        raw_sqlite: &[u8],
+        raw_sha: &str,
+        max_versions: usize,
+    ) -> Result<String, String> {
+        let cfg = self.config.snapshot();
+        let prefix = version_prefix_for_key(&cfg.r2_object_key);
+        let key = format!("{prefix}{}.db.gz", Utc::now().format("%Y%m%dT%H%M%SZ_%3f"));
+        let gz_bytes = gzip_bytes(raw_sqlite)?;
+        let gz_sha = sha256_hex(&gz_bytes);
+        let raw_len_str = raw_sqlite.len().to_string();
+
+        let url = build_object_url(&cfg.r2_endpoint, &cfg.r2_bucket, &key)?;
+        let amz_date = current_amz_date();
+        let extra = vec![
+            ("content-type", "application/gzip"),
+            ("x-amz-meta-sha256", gz_sha.as_str()),
+            ("x-amz-meta-raw-sha256", raw_sha),
+            ("x-amz-meta-raw-bytes", raw_len_str.as_str()),
+        ];
+        let mut headers = build_sigv4_headers(
+            "PUT",
+            &url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &gz_sha,
+            &extra,
+            &amz_date,
+        )?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+
+        let resp = self
+            .client
+            .put(url)
+            .headers(headers)
+            .body(gz_bytes)
+            .send()
+            .await
+            .map_err(|e| format!("R2 PITR PUT network error: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body_txt = resp.text().await.unwrap_or_default();
+            return Err(format!("R2 PITR PUT HTTP {status}: {body_txt}"));
+        }
+
+        // Best-effort retention pruning
+        if let Ok(existing) = self.list_snapshots().await {
+            if existing.len() > max_versions {
+                for stale in existing.into_iter().skip(max_versions) {
+                    let _ = self.delete_object(&stale.key).await;
+                }
+            }
+        }
+        Ok(key)
+    }
+
+    async fn delete_object(&self, key: &str) -> Result<(), String> {
+        let cfg = self.config.snapshot();
+        let url = build_object_url(&cfg.r2_endpoint, &cfg.r2_bucket, key)?;
+        let empty_sha = sha256_hex(&[]);
+        let amz_date = current_amz_date();
+        let headers = build_sigv4_headers(
+            "DELETE",
+            &url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &empty_sha,
+            &[],
+            &amz_date,
+        )?;
+        let resp = self
+            .client
+            .delete(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("R2 DELETE error: {e}"))?;
+        if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
+            return Err(format!("R2 DELETE HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn list_snapshots(&self) -> Result<Vec<R2SnapshotVersion>, String> {
+        if !self.is_enabled() {
+            return Ok(Vec::new());
+        }
+        let cfg = self.config.snapshot();
+        let prefix = version_prefix_for_key(&cfg.r2_object_key);
+        let url = build_list_objects_url(&cfg.r2_endpoint, &cfg.r2_bucket, &prefix)?;
+        let empty_sha = sha256_hex(&[]);
+        let amz_date = current_amz_date();
+        let headers = build_sigv4_headers(
+            "GET",
+            &url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &empty_sha,
+            &[],
+            &amz_date,
+        )?;
+        let resp = self
+            .client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("R2 list error: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(format!("R2 list HTTP {status}: {txt}"));
+        }
+        let xml = resp.text().await.map_err(|e| format!("R2 list read error: {e}"))?;
+        let mut items = parse_list_objects_xml(&xml);
+        items.retain(|it| it.key.ends_with(".db.gz") || it.key.ends_with(".db"));
+        items.sort_by(|a, b| b.key.cmp(&a.key));
+        Ok(items)
+    }
+
+    pub async fn rollback_snapshot(&self, key: &str) -> Result<Value, String> {
+        if !self.is_enabled() {
+            return Err("R2 backup is disabled".to_string());
+        }
+        let cfg = self.config.snapshot();
+        let prefix = version_prefix_for_key(&cfg.r2_object_key);
+        let clean_key = key.trim().trim_start_matches('/');
+        if !clean_key.starts_with(&prefix) || clean_key.contains("..") {
+            return Err("非法的快照版本路径".to_string());
+        }
+
+        let _guard = self.sync_lock.lock().await;
+        let url = build_object_url(&cfg.r2_endpoint, &cfg.r2_bucket, clean_key)?;
+        let empty_sha = sha256_hex(&[]);
+        let amz_date = current_amz_date();
+        let headers = build_sigv4_headers(
+            "GET",
+            &url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &empty_sha,
+            &[],
+            &amz_date,
+        )?;
+        let resp = self
+            .client
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("下载快照失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("下载快照失败 HTTP {}", resp.status()));
+        }
+        let meta_sha = resp
+            .headers()
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let meta_raw_sha = resp
+            .headers()
+            .get("x-amz-meta-raw-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("读取快照数据失败: {e}"))?;
+
+        if let Some(exp) = meta_sha {
+            let actual = sha256_hex(&body);
+            if !exp.is_empty() && exp != actual {
+                return Err(format!("快照校验失败: expected {exp}, got {actual}"));
+            }
+        }
+
+        let raw_bytes = if body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+            gunzip_bytes(&body)?
+        } else {
+            body.to_vec()
+        };
+        if raw_bytes.len() < MIN_SQLITE_BYTES || &raw_bytes[..16] != SQLITE_MAGIC {
+            return Err("快照文件不是有效的 SQLite 数据库".to_string());
+        }
+        let raw_sha = sha256_hex(&raw_bytes);
+        if let Some(exp) = meta_raw_sha {
+            if !exp.is_empty() && exp != raw_sha {
+                return Err(format!("解压后 SHA-256 校验失败: expected {exp}, got {raw_sha}"));
+            }
+        }
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "okx_pitr_restore_{}.db",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::write(&tmp_path, &raw_bytes)
+            .map_err(|e| format!("写入临时快照失败: {e}"))?;
+
+        let tables_res = self.apply_pitr_attach_restore(&tmp_path).await;
+        let _ = std::fs::remove_file(&tmp_path);
+        let tables_restored = tables_res?;
+
+        // Push restored DB back to primary R2 object
+        let primary_url = build_object_url(&cfg.r2_endpoint, &cfg.r2_bucket, &cfg.r2_object_key)?;
+        let amz_date_put = current_amz_date();
+        let extra = vec![
+            ("content-type", "application/x-sqlite3"),
+            ("x-amz-meta-sha256", raw_sha.as_str()),
+        ];
+        let mut put_headers = build_sigv4_headers(
+            "PUT",
+            &primary_url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &raw_sha,
+            &extra,
+            &amz_date_put,
+        )?;
+        put_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-sqlite3"));
+        if let Ok(put_resp) = self
+            .client
+            .put(primary_url)
+            .headers(put_headers)
+            .body(raw_bytes.clone())
+            .send()
+            .await
+        {
+            if put_resp.status().is_success() {
+                let new_etag = normalize_strong_etag(put_resp.headers());
+                let fp = compute_tier1_fingerprint(&self.pool).await.ok();
+                let mut st = self.state.write().await;
+                st.last_uploaded_fp = fp;
+                st.last_snapshot_sha256 = Some(raw_sha.clone());
+                st.last_etag = new_etag.clone();
+                st.conflict_detected = false;
+                st.status.conflict_detected = false;
+                st.status.remote_etag = new_etag;
+                st.status.last_sync_at = Some(Utc::now().to_rfc3339());
+                st.status.last_sync_bytes = Some(raw_bytes.len());
+                st.status.last_sync_reason = Some("pitr_rollback".to_string());
+                st.status.sync_count += 1;
+            }
+        }
+
+        Ok(json!({
+            "rolled_back_key": clean_key,
+            "restored_bytes": raw_bytes.len(),
+            "tables_restored": tables_restored,
+            "sha256": raw_sha,
+        }))
+    }
+
+    async fn apply_pitr_attach_restore(&self, src_path: &Path) -> Result<usize, String> {
+        const TIER1_TABLES: &[&str] = &[
+            "monitored_traders",
+            "trader_positions",
+            "copy_trade_positions",
+            "copy_trade_orders",
+            "copy_trade_pending_orders",
+            "trader_copy_rules",
+            "martin_slots",
+            "martin_state",
+            "martin_fills",
+            "martin_alerts",
+            "price_alerts",
+            "runtime_configs",
+            "risk_limits",
+            "copy_rules",
+            "position_events",
+        ];
+
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| format!("获取数据库连接失败: {e}"))?;
+        let escaped_path = src_path.to_string_lossy().replace('\'', "''");
+        let attach_sql = format!("ATTACH DATABASE '{escaped_path}' AS pitr_src");
+        sqlx::query(&attach_sql)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("ATTACH 快照失败: {e}"))?;
+
+        let res = async {
+            let src_tables: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM pitr_src.sqlite_master WHERE type = 'table'",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("读取快照表结构失败: {e}"))?;
+
+            let main_tables: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM main.sqlite_master WHERE type = 'table'",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| format!("读取当前表结构失败: {e}"))?;
+
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("关闭外键约束失败: {e}"))?;
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("开启回滚事务失败: {e}"))?;
+
+            let mut restored_count = 0usize;
+            for table in TIER1_TABLES {
+                let in_src = src_tables.iter().any(|t| t == table);
+                let in_main = main_tables.iter().any(|t| t == table);
+                if !in_src || !in_main {
+                    continue;
+                }
+                let main_cols: Vec<String> =
+                    sqlx::query(&format!("PRAGMA main.table_info(\"{table}\")"))
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| format!("读取 main.{table} 列信息失败: {e}"))?
+                        .into_iter()
+                        .filter_map(|r| r.try_get::<String, _>("name").ok())
+                        .collect();
+                let src_cols: Vec<String> =
+                    sqlx::query(&format!("PRAGMA pitr_src.table_info(\"{table}\")"))
+                        .fetch_all(&mut *conn)
+                        .await
+                        .map_err(|e| format!("读取 pitr_src.{table} 列信息失败: {e}"))?
+                        .into_iter()
+                        .filter_map(|r| r.try_get::<String, _>("name").ok())
+                        .collect();
+                let common: Vec<String> = main_cols
+                    .into_iter()
+                    .filter(|c| src_cols.iter().any(|sc| sc == c))
+                    .collect();
+                if common.is_empty() {
+                    continue;
+                }
+                let col_list = common
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                if let Err(e) = sqlx::query(&format!("DELETE FROM main.\"{table}\""))
+                    .execute(&mut *conn)
+                    .await
+                {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await;
+                    return Err(format!("清空 main.{table} 失败: {e}"));
+                }
+                if let Err(e) = sqlx::query(&format!(
+                    "INSERT INTO main.\"{table}\" ({col_list}) SELECT {col_list} FROM pitr_src.\"{table}\""
+                ))
+                .execute(&mut *conn)
+                .await
+                {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await;
+                    return Err(format!("恢复 main.{table} 失败: {e}"));
+                }
+                restored_count += 1;
+            }
+
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| format!("提交回滚事务失败: {e}"))?;
+            let _ = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await;
+            Ok(restored_count)
+        }
+        .await;
+
+        let _ = sqlx::query("DETACH DATABASE pitr_src")
+            .execute(&mut *conn)
+            .await;
+        res
+    }
+
     pub fn spawn_background(self: &Arc<Self>, cancel: CancellationToken) {
         if !self.is_enabled() {
             tracing::info!("R2 backup disabled (missing R2_* env vars / SENTINEL_BOOT or in-memory DB)");
@@ -982,4 +1478,83 @@ impl R2BackupService {
             }
         });
     }
+}
+
+pub fn version_prefix_for_key(object_key: &str) -> String {
+    let trimmed = object_key.trim().trim_start_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => format!("{dir}/versions/"),
+        _ => "versions/".to_string(),
+    }
+}
+
+pub fn build_list_objects_url(endpoint: &str, bucket: &str, prefix: &str) -> Result<Url, String> {
+    let base = endpoint.trim_end_matches('/');
+    let bucket_seg = bucket.trim_matches('/');
+    if base.is_empty() || bucket_seg.is_empty() {
+        return Err("R2 endpoint or bucket is empty".to_string());
+    }
+    let encoded_bucket = encode_s3_segment(bucket_seg);
+    let encoded_prefix = encode_s3_segment(prefix);
+    // Keep query params sorted alphabetically for AWS SigV4 canonical query string
+    let full = format!("{base}/{encoded_bucket}?list-type=2&prefix={encoded_prefix}");
+    Url::parse(&full).map_err(|e| format!("Invalid R2 list URL '{full}': {e}"))
+}
+
+pub fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)
+        .map_err(|e| format!("gzip compress write error: {e}"))?;
+    enc.finish()
+        .map_err(|e| format!("gzip compress finish error: {e}"))
+}
+
+pub fn gunzip_bytes(gz: &[u8]) -> Result<Vec<u8>, String> {
+    let mut dec = GzDecoder::new(gz);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)
+        .map_err(|e| format!("gzip decompress error: {e}"))?;
+    Ok(out)
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = block.find(&open)? + open.len();
+    let end = block[start..].find(&close)? + start;
+    Some(block[start..end].trim().to_string())
+}
+
+fn parse_list_objects_xml(xml: &str) -> Vec<R2SnapshotVersion> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        let after_start = &rest[start + "<Contents>".len()..];
+        let Some(end) = after_start.find("</Contents>") else {
+            break;
+        };
+        let block = &after_start[..end];
+        rest = &after_start[end + "</Contents>".len()..];
+        let Some(key) = extract_xml_tag(block, "Key") else {
+            continue;
+        };
+        let name = key.rsplit('/').next().unwrap_or(&key).to_string();
+        let size_bytes = extract_xml_tag(block, "Size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let last_modified = extract_xml_tag(block, "LastModified").unwrap_or_default();
+        let etag = extract_xml_tag(block, "ETag")
+            .map(|e| e.replace("&quot;", "\"").trim().to_string())
+            .filter(|e| !e.is_empty());
+        let compressed = key.ends_with(".gz");
+        out.push(R2SnapshotVersion {
+            key,
+            name,
+            size_bytes,
+            last_modified,
+            etag,
+            compressed,
+        });
+    }
+    out
 }

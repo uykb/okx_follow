@@ -22,6 +22,8 @@ pub enum PluginKind {
     ExecutionVenue,
     Strategy,
     Scheduler,
+    Sentinel,
+    System,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +154,170 @@ fn validate_webhook_config(cfg: &Value) -> Result<(), String> {
     if let Some(a) = obj.get("auto_copytrade") {
         if !a.is_boolean() {
             return Err("auto_copytrade must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_binance_venue_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(m) = obj.get("position_mode") {
+        let s = m
+            .as_str()
+            .ok_or_else(|| "position_mode must be a string".to_string())?;
+        if !matches!(s, "one_way" | "hedge" | "auto") {
+            return Err("position_mode must be 'one_way', 'hedge', or 'auto'".to_string());
+        }
+    }
+    if let Some(b) = obj.get("allow_hedge_coexistence") {
+        if !b.is_boolean() {
+            return Err("allow_hedge_coexistence must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_venue_router_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(d) = obj.get("default_venue") {
+        let s = d
+            .as_str()
+            .ok_or_else(|| "default_venue must be a string".to_string())?;
+        if s.trim().is_empty() {
+            return Err("default_venue must not be empty".to_string());
+        }
+    }
+    if let Some(b) = obj.get("same_exchange_copy") {
+        if !b.is_boolean() {
+            return Err("same_exchange_copy must be a boolean".to_string());
+        }
+    }
+    if let Some(routes) = obj.get("symbol_routes") {
+        let map = routes
+            .as_object()
+            .ok_or_else(|| "symbol_routes must be a JSON object".to_string())?;
+        if map.values().any(|v| !v.is_string()) {
+            return Err("symbol_routes values must be strings".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_okx_swap_venue_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(m) = obj.get("td_mode") {
+        let s = m
+            .as_str()
+            .ok_or_else(|| "td_mode must be a string".to_string())?;
+        if !matches!(s, "cross" | "isolated") {
+            return Err("td_mode must be 'cross' or 'isolated'".to_string());
+        }
+    }
+    if let Some(p) = obj.get("position_mode") {
+        let s = p
+            .as_str()
+            .ok_or_else(|| "position_mode must be a string".to_string())?;
+        if !matches!(s, "net" | "long_short") {
+            return Err("position_mode must be 'net' or 'long_short'".to_string());
+        }
+    }
+    if let Some(d) = obj.get("dry_run") {
+        if !d.is_boolean() {
+            return Err("dry_run must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_hyperliquid_venue_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(u) = obj.get("exchange_url") {
+        let s = u
+            .as_str()
+            .ok_or_else(|| "exchange_url must be a string".to_string())?
+            .trim();
+        if !s.starts_with("http://") && !s.starts_with("https://") {
+            return Err("exchange_url must start with http:// or https://".to_string());
+        }
+    }
+    if let Some(w) = obj.get("wallet_address") {
+        if !w.is_string() {
+            return Err("wallet_address must be a string".to_string());
+        }
+    }
+    if let Some(s) = obj.get("slippage_bps") {
+        let n = s
+            .as_u64()
+            .ok_or_else(|| "slippage_bps must be an integer".to_string())?;
+        if !(1..=1000).contains(&n) {
+            return Err("slippage_bps must be in 1..=1000".to_string());
+        }
+    }
+    if let Some(d) = obj.get("dry_run") {
+        if !d.is_boolean() {
+            return Err("dry_run must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_funding_radar_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(v) = obj.get("abs_rate_warn_pct") {
+        let f = v
+            .as_f64()
+            .ok_or_else(|| "abs_rate_warn_pct must be a number".to_string())?;
+        if !f.is_finite() || !(0.01..=5.0).contains(&f) {
+            return Err("abs_rate_warn_pct must be in 0.01..=5.0".to_string());
+        }
+    }
+    if let Some(v) = obj.get("poll_interval_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "poll_interval_sec must be an integer".to_string())?;
+        if !(30..=3600).contains(&n) {
+            return Err("poll_interval_sec must be in 30..=3600".to_string());
+        }
+    }
+    if let Some(v) = obj.get("cooldown_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "cooldown_sec must be an integer".to_string())?;
+        if !(60..=86400).contains(&n) {
+            return Err("cooldown_sec must be in 60..=86400".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_r2_pitr_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(v) = obj.get("min_interval_sec") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "min_interval_sec must be an integer".to_string())?;
+        if n > 86400 {
+            return Err("min_interval_sec must be in 0..=86400".to_string());
+        }
+    }
+    if let Some(v) = obj.get("max_versions") {
+        let n = v
+            .as_u64()
+            .ok_or_else(|| "max_versions must be an integer".to_string())?;
+        if !(1..=200).contains(&n) {
+            return Err("max_versions must be in 1..=200".to_string());
         }
     }
     Ok(())
@@ -302,12 +468,113 @@ impl PluginRegistry {
                 id: "venue.binance_futures".to_string(),
                 kind: PluginKind::ExecutionVenue,
                 name: "币安合约".to_string(),
+                version: "1.1.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "position_mode": "one_way",
+                "allow_hedge_coexistence": true,
+            }),
+            validator: Some(validate_binance_venue_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "venue.router".to_string(),
+                kind: PluginKind::ExecutionVenue,
+                name: "执行路由".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "default_venue": "venue.binance_futures",
+                "same_exchange_copy": false,
+                "symbol_routes": {},
+            }),
+            validator: Some(validate_venue_router_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "venue.okx_swap".to_string(),
+                kind: PluginKind::ExecutionVenue,
+                name: "OKX 合约".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: false,
+                configurable: true,
+            },
+            default_config: json!({
+                "td_mode": "cross",
+                "position_mode": "net",
+                "dry_run": true,
+            }),
+            validator: Some(validate_okx_swap_venue_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "venue.hyperliquid".to_string(),
+                kind: PluginKind::ExecutionVenue,
+                name: "Hyperliquid 执行".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: false,
+                configurable: true,
+            },
+            default_config: json!({
+                "exchange_url": "https://api.hyperliquid.xyz/exchange",
+                "wallet_address": "",
+                "slippage_bps": 50,
+                "dry_run": true,
+            }),
+            validator: Some(validate_hyperliquid_venue_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "sentinel.price_alerts".to_string(),
+                kind: PluginKind::Sentinel,
+                name: "价格警报".to_string(),
                 version: "1.0.0".to_string(),
                 default_enabled: true,
                 configurable: false,
             },
             default_config: json!({}),
             validator: None,
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "sentinel.funding_radar".to_string(),
+                kind: PluginKind::Sentinel,
+                name: "资金费率哨兵".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "abs_rate_warn_pct": 0.08,
+                "poll_interval_sec": 300,
+                "cooldown_sec": 3600,
+            }),
+            validator: Some(validate_funding_radar_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "backup.r2_pitr".to_string(),
+                kind: PluginKind::System,
+                name: "R2 版本快照".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "min_interval_sec": 300,
+                "max_versions": 24,
+            }),
+            validator: Some(validate_r2_pitr_config),
         });
 
         reg.register_descriptor(DescriptorPlugin {
@@ -505,6 +772,8 @@ impl PluginRegistry {
                 PluginKind::Strategy => 2,
                 PluginKind::SignalSource => 3,
                 PluginKind::ExecutionVenue => 4,
+                PluginKind::Sentinel => 5,
+                PluginKind::System => 6,
             };
             order(a.kind).cmp(&order(b.kind)).then_with(|| a.id.cmp(&b.id))
         });

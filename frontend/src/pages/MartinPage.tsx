@@ -21,6 +21,7 @@ import { useTheme } from "@/lib/theme";
 import { BottomSheet } from "@/components/BottomSheet";
 import { MartinBacktestSheet } from "@/components/MartinBacktestSheet";
 import { MartinSlotSheet } from "@/components/MartinSlotSheet";
+import { PriceAlertsSheet } from "@/components/PriceAlertsSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
@@ -28,6 +29,7 @@ import { GlassPopover } from "@/components/motion/GlassPopover";
 import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
 import {
   AlertTriangle,
+  Bell,
   CandlestickChart,
   FlaskConical,
   Grid3x3,
@@ -289,6 +291,7 @@ export function MartinPage() {
   const [activeSlot, setActiveSlot] = useState("default");
   const [showBacktest, setShowBacktest] = useState(false);
   const [showNewSlot, setShowNewSlot] = useState(false);
+  const [showPriceAlerts, setShowPriceAlerts] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
@@ -327,6 +330,12 @@ export function MartinPage() {
     queryKey: ["martinState", activeSlot],
     queryFn: () => api.getMartinState(activeSlot),
     refetchInterval: appActive ? 2000 : false,
+  });
+
+  const activeSymbol = state?.symbol || "HYPEUSDT";
+  const { data: priceAlerts = [] } = useQuery({
+    queryKey: ["priceAlerts", activeSymbol],
+    queryFn: () => api.getPriceAlerts(activeSymbol, false),
   });
 
   const {
@@ -643,7 +652,21 @@ export function MartinPage() {
         });
       }
     }
-  }, [state, klines]);
+
+    for (const pa of priceAlerts) {
+      if (pa.triggered) continue;
+      const numPx = Number(pa.target_price);
+      if (!Number.isFinite(numPx) || numPx <= 0) continue;
+      const isAbove = pa.condition === "ABOVE";
+      addLevelLine({
+        price: numPx,
+        color: isAbove ? "#10b981" : "#f43f5e",
+        dashed: true,
+        lineWidth: 1.5,
+        label: `${isAbove ? "↑" : "↓"} ${pa.target_price}`,
+      });
+    }
+  }, [state, klines, priceAlerts]);
 
   const confirmMeta: Record<
     MartinConfirmAction,
@@ -737,6 +760,21 @@ export function MartinPage() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 text-xs">
+            <button
+              type="button"
+              onClick={() => setShowPriceAlerts(true)}
+              title="价格警报"
+              aria-label="价格警报"
+              className="relative inline-flex items-center justify-center min-w-10 min-h-10 sm:min-w-8 sm:min-h-8 w-10 h-10 sm:w-8 sm:h-8 rounded-xl sm:rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-700 dark:text-gray-200 transition-colors"
+            >
+              <Bell className="w-4 h-4" />
+              {priceAlerts.length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-amber-500 text-white text-[9px] font-mono font-bold flex items-center justify-center">
+                  {priceAlerts.length}
+                </span>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => setShowBacktest(true)}
@@ -858,6 +896,13 @@ export function MartinPage() {
         open={showNewSlot}
         onClose={() => setShowNewSlot(false)}
         onCreated={(id) => setActiveSlot(id)}
+      />
+      <PriceAlertsSheet
+        open={showPriceAlerts}
+        onClose={() => setShowPriceAlerts(false)}
+        symbol={activeSymbol}
+        currentPrice={livePrice ?? state?.position?.mark_price ?? null}
+        alerts={priceAlerts}
       />
 
       {/* Position Detail (Unified Responsive Card) */}

@@ -1187,6 +1187,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "dotenvy",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "hex",

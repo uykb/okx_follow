@@ -100,11 +100,31 @@ impl RiskGuardPlugin for MartinConflictGuard {
                 })
                 .unwrap_or_default();
 
+            let hedge_coexist = self
+                .registry
+                .upgrade()
+                .map(|reg| {
+                    let vcfg = reg.get_config("venue.binance_futures");
+                    let pm = vcfg
+                        .get("position_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("one_way");
+                    let allow = vcfg
+                        .get("allow_hedge_coexistence")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    pm == "hedge" && allow && mode == "opposite_only"
+                })
+                .unwrap_or(false);
+
             for slot in &positions {
                 if !slot.symbol.eq_ignore_ascii_case(&sym_up) {
                     continue;
                 }
-                if slot.has_active_position && !slot.side.eq_ignore_ascii_case(copy_side) {
+                if slot.has_active_position
+                    && !slot.side.eq_ignore_ascii_case(copy_side)
+                    && !hedge_coexist
+                {
                     return GuardVerdict::Reject {
                         code: "MARTIN_OPPOSITE_CONFLICT".to_string(),
                         reason: format!(

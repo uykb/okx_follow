@@ -7479,3 +7479,612 @@ async fn test_phase3_analytics_overview_and_6d_trader_scoring() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
+    use okx_sentinel_backend::{
+        plugins::{GuardVerdict, RiskCheckContext},
+        services::execution_router::{ExecutionRequest, VENUE_HYPERLIQUID, VENUE_OKX_SWAP},
+    };
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("p4_venue.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // Enable Binance Hedge Mode & opposite-only conflict guard coexistence
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/venue.binance_futures")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": { "position_mode": "hedge", "allow_hedge_coexistence": true }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/risk.martin_conflict")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": { "mode": "opposite_only" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Enable OKX swap & Hyperliquid venues (dry_run) and router rules
+    for (id, body) in [
+        (
+            "venue.okx_swap",
+            json!({ "enabled": true, "config": { "td_mode": "cross", "position_mode": "net", "dry_run": true } }),
+        ),
+        (
+            "venue.hyperliquid",
+            json!({ "enabled": true, "config": { "dry_run": true } }),
+        ),
+        (
+            "venue.router",
+            json!({
+                "enabled": true,
+                "config": {
+                    "default_venue": "venue.binance_futures",
+                    "same_exchange_copy": true,
+                    "symbol_routes": { "HYPEUSDT": "venue.hyperliquid" }
+                }
+            }),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/plugins/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Check venues endpoint
+    let venues_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/execution/venues")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(venues_resp.status(), StatusCode::OK);
+    let venues_json: Value =
+        serde_json::from_slice(&venues_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(venues_json["data"]["venues"].as_array().unwrap().len(), 3);
+
+    // Route preview: BTC from okx -> venue.okx_swap
+    let rp_okx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/execution/route-preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "symbol": "BTCUSDT", "source_exchange": "okx", "pos_side": "short" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rp_okx_json: Value =
+        serde_json::from_slice(&rp_okx.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rp_okx_json["data"]["venue_id"], VENUE_OKX_SWAP);
+
+    // Route preview: HYPE from okx -> explicit symbol_routes venue.hyperliquid
+    let rp_hl = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/execution/route-preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "symbol": "HYPEUSDT", "source_exchange": "okx", "pos_side": "long" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rp_hl_json: Value =
+        serde_json::from_slice(&rp_hl.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rp_hl_json["data"]["venue_id"], VENUE_HYPERLIQUID);
+
+    // Route preview: ETH from binance -> venue.binance_futures with Hedge Mode LONG
+    let rp_bn = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/execution/route-preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "symbol": "ETHUSDT", "source_exchange": "binance", "pos_side": "long" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let rp_bn_json: Value =
+        serde_json::from_slice(&rp_bn.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rp_bn_json["data"]["venue_id"], "venue.binance_futures");
+    assert_eq!(rp_bn_json["data"]["position_side"], "LONG");
+
+    // Dry-run execution through OKX Swap and Hyperliquid
+    let okx_exec = state
+        .execution_router
+        .execute(
+            VENUE_OKX_SWAP,
+            &ExecutionRequest {
+                symbol: "BTCUSDT".to_string(),
+                inst_id: "BTC-USDT-SWAP".to_string(),
+                order_side: "BUY".to_string(),
+                pos_side: "long".to_string(),
+                quantity: Decimal::from(1),
+                price: None,
+                time_in_force: None,
+                reduce_only: false,
+                leverage: Some(5),
+                client_order_id: Some("cid123".to_string()),
+                source_exchange: "okx".to_string(),
+            },
+        )
+        .await;
+    assert!(okx_exec.success);
+    assert_eq!(okx_exec.data["dry_run"], true);
+
+    let hl_exec = state
+        .execution_router
+        .execute(
+            VENUE_HYPERLIQUID,
+            &ExecutionRequest {
+                symbol: "HYPEUSDT".to_string(),
+                inst_id: "HYPE-USDT-SWAP".to_string(),
+                order_side: "SELL".to_string(),
+                pos_side: "short".to_string(),
+                quantity: Decimal::from(10),
+                price: Some(Decimal::from(25)),
+                time_in_force: Some("GTC".to_string()),
+                reduce_only: false,
+                leverage: Some(3),
+                client_order_id: Some("hlcid".to_string()),
+                source_exchange: "hyperliquid".to_string(),
+            },
+        )
+        .await;
+    assert!(hl_exec.success);
+    assert_eq!(hl_exec.data["coin"], "HYPE");
+
+    // Hedge mode opposite-side coexistence allows Martin(long) vs CopyTrade(short)
+    sqlx::query("UPDATE martin_state SET state = 'HOLDING', grid_placed = 1 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let verdict = state
+        .plugins
+        .evaluate_risk_guards(&RiskCheckContext {
+            trader_id: 1,
+            binance_symbol: "HYPEUSDT".to_string(),
+            pos_side: "short".to_string(),
+            order_side: "SELL".to_string(),
+            order_notional_usd: Decimal::from(100),
+            reduce_only: false,
+            event_type: "OPEN".to_string(),
+        })
+        .await;
+    assert_eq!(verdict, GuardVerdict::Approve);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase4_price_alerts_and_funding_radar() {
+    use axum::Router;
+    // Mock Binance premiumIndex endpoint returning extreme funding rate
+    let mock_bn = Router::new().route(
+        "/fapi/v1/premiumIndex",
+        axum::routing::get(|| async {
+            axum::Json(json!([
+                {
+                    "symbol": "BTCUSDT",
+                    "markPrice": "95000.0",
+                    "lastFundingRate": "0.0015",
+                    "nextFundingTime": 1735689600000i64
+                },
+                {
+                    "symbol": "ETHUSDT",
+                    "markPrice": "3400.0",
+                    "lastFundingRate": "0.0001",
+                    "nextFundingTime": 1735689600000i64
+                }
+            ]))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_bn).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("p4_sentinels.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.binance_futures_base_url = format!("http://{addr}");
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // Create price alert (ABOVE 94000 on BTCUSDT)
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/price-alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "symbol": "BTCUSDT",
+                        "condition": "ABOVE",
+                        "target_price": "94000",
+                        "note": "突破阻力"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let alert_id = created["data"]["id"].as_i64().unwrap();
+
+    // Inject mock live price above target into okx_ws cache
+    state
+        .okx_ws
+        .seed_ticker("BTC-USDT-SWAP", Decimal::from(95000), Some(Decimal::from(95000)))
+        .await;
+
+    let fired = state.sentinels.evaluate_price_alerts().await;
+    assert_eq!(fired, 1);
+
+    // Check triggered flag and app_notifications entry
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/price-alerts?symbol=BTCUSDT&include_triggered=true")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json["data"][0]["triggered"], true);
+
+    let alert_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM app_notifications WHERE category = 'price_alert'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alert_cnt, 1);
+
+    // Delete alert
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/price-alerts/{alert_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    // Funding rate radar detects extreme BTCUSDT funding rate (0.15%)
+    let fr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/funding-rates?limit=10")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fr_resp.status(), StatusCode::OK);
+    let fr_json: Value =
+        serde_json::from_slice(&fr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(fr_json["data"]["extreme_count"], 1);
+    assert_eq!(fr_json["data"]["items"][0]["symbol"], "BTCUSDT");
+    assert_eq!(fr_json["data"]["items"][0]["is_extreme"], true);
+    assert!(fr_json["data"]["items"][0]["annualized_pct"].as_f64().unwrap() > 100.0);
+
+    let scan_alerted = state.sentinels.scan_funding_extremes().await;
+    assert_eq!(scan_alerted, 1);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase4_r2_compressed_pitr_rollback_and_sse_state_delta() {
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, Query as AxumQuery, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use okx_sentinel_backend::services::r2_backup::{restore_if_missing, RestoreOutcome};
+    use tokio::sync::RwLock;
+
+    #[derive(Clone, Default)]
+    struct PitrS3 {
+        #[allow(clippy::type_complexity)]
+        objects: Arc<RwLock<HashMap<String, (Vec<u8>, HashMap<String, String>)>>>,
+    }
+
+    async fn mock_put(
+        AxumState(st): AxumState<PitrS3>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap) {
+        let mut meta = HashMap::new();
+        for h in ["x-amz-meta-sha256", "x-amz-meta-raw-sha256", "x-amz-meta-raw-bytes"] {
+            if let Some(v) = headers.get(h).and_then(|x| x.to_str().ok()) {
+                meta.insert(h.to_string(), v.to_string());
+            }
+        }
+        st.objects.write().await.insert(key, (body.to_vec(), meta));
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert("etag", "\"mock-etag\"".parse().unwrap());
+        (StatusCode::OK, resp_h)
+    }
+
+    async fn mock_get(
+        AxumState(st): AxumState<PitrS3>,
+        AxumPath(key): AxumPath<String>,
+        AxumQuery(q): AxumQuery<HashMap<String, String>>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        if q.get("list-type").map(|s| s.as_str()) == Some("2") {
+            let prefix = q.get("prefix").cloned().unwrap_or_default();
+            let guard = st.objects.read().await;
+            let mut xml = String::from("<ListBucketResult>");
+            let bucket_prefix = format!("{key}/");
+            for (obj_key, (bytes, _)) in guard.iter() {
+                if let Some(rel) = obj_key.strip_prefix(&bucket_prefix) {
+                    if rel.starts_with(&prefix) {
+                        xml.push_str(&format!(
+                            "<Contents><Key>{rel}</Key><Size>{}</Size><LastModified>2026-12-28T03:00:00Z</LastModified><ETag>&quot;mock&quot;</ETag></Contents>",
+                            bytes.len()
+                        ));
+                    }
+                }
+            }
+            xml.push_str("</ListBucketResult>");
+            return (StatusCode::OK, HeaderMap::new(), xml.into_bytes());
+        }
+
+        let guard = st.objects.read().await;
+        match guard.get(&key) {
+            Some((bytes, meta)) => {
+                let mut h = HeaderMap::new();
+                for (k, v) in meta {
+                    if let (Ok(hn), Ok(hv)) = (
+                        axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+                        v.parse(),
+                    ) {
+                        h.insert(hn, hv);
+                    }
+                }
+                (StatusCode::OK, h, bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    async fn mock_delete(
+        AxumState(st): AxumState<PitrS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> StatusCode {
+        st.objects.write().await.remove(&key);
+        StatusCode::NO_CONTENT
+    }
+
+    let mock_s3 = PitrS3::default();
+    let s3_app = Router::new()
+        .route("/*key", put(mock_put).get(mock_get).delete(mock_delete))
+        .with_state(mock_s3.clone());
+    let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_addr = s3_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(s3_listener, s3_app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_file = tmp_dir.path().join("p4_pitr.db");
+    let db_path = db_file.to_string_lossy().to_string();
+    let db_url = format!("sqlite://{db_path}");
+
+    let mut s = test_settings(&db_url);
+    s.r2_endpoint = format!("http://{s3_addr}");
+    s.r2_bucket = "bkt".to_string();
+    s.r2_access_key_id = "ak".to_string();
+    s.r2_secret_access_key = "sk".to_string();
+    s.r2_object_key = "okx-sentinel/app.db".to_string();
+
+    let pool = create_pool(&db_url).await.unwrap();
+    let state = AppState::build(pool.clone(), s.clone());
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    // Seed v1 with Alpha trader
+    sqlx::query(
+        "INSERT INTO monitored_traders (exchange, unique_code, nick_name, is_active, poll_interval) VALUES ('okx', 'ALPHA1', 'Alpha', 1, 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(state.r2_backup.sync_if_needed(true, "manual_force").await.unwrap());
+
+    // Add Beta trader and archive v2
+    sqlx::query(
+        "INSERT INTO monitored_traders (exchange, unique_code, nick_name, is_active, poll_interval) VALUES ('okx', 'BETA2', 'Beta', 1, 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(state.r2_backup.sync_if_needed(true, "manual_force").await.unwrap());
+
+    // List versioned snapshots
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/backups")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let items = list_json["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let v1_key = items[1]["key"].as_str().unwrap().to_string();
+    assert!(v1_key.ends_with(".db.gz"));
+
+    // Verify stored version object has gzip magic bytes [0x1f, 0x8b]
+    {
+        let guard = mock_s3.objects.read().await;
+        let full_key = format!("bkt/{v1_key}");
+        let (raw, _) = guard.get(&full_key).unwrap();
+        assert_eq!(&raw[..2], &[0x1f, 0x8b]);
+    }
+
+    // Roll back to v1 -> Beta disappears, Alpha remains
+    let rb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/system/backups/rollback")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "key": v1_key }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status(), StatusCode::OK);
+
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT nick_name FROM monitored_traders ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(names, vec!["Alpha".to_string()]);
+
+    // Verify SSE state_delta frame is emitted on ?include_deltas=true with NO id: field
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts/stream?include_deltas=true")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut body = sse_resp.into_body();
+    state.emit_state_delta("copytrade", "fill", Some("BTCUSDT"));
+    let frame = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        body.frame(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let text = String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap();
+    assert!(text.contains("event: state_delta"), "got: {text}");
+    assert!(text.contains("BTCUSDT"), "got: {text}");
+    assert!(!text.contains("\nid:"), "state_delta must not pollute Last-Event-ID: {text}");
+
+    // Verify transparent gzip restore_if_missing works on a .db.gz object key
+    drop(body);
+    drop(app);
+    pool.close().await;
+    drop(state);
+    let restored_path = tmp_dir.path().join("restored_gz.db");
+    let restored_path_str = restored_path.to_string_lossy().to_string();
+    let mut gz_settings = s.clone();
+    gz_settings.r2_object_key = v1_key;
+    match restore_if_missing(&gz_settings, &restored_path_str).await {
+        RestoreOutcome::Restored { bytes, .. } => assert!(bytes >= 4096),
+        other => panic!("expected transparent gzip restore, got {other:?}"),
+    }
+}

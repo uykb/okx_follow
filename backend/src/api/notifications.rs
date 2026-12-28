@@ -18,7 +18,7 @@ use crate::{
     db::row_to_event,
     error::AppError,
     models::{PageResult, PositionEvent, ResponseEnvelope},
-    services::notifier::{AppNotification, AppNotifier},
+    services::notifier::{AppNotification, AppNotifier, StateDeltaEvent},
     AppState,
 };
 
@@ -102,6 +102,8 @@ pub struct AlertsQuery {
     pub before_id: Option<i64>,
     #[serde(default = "default_alerts_limit")]
     pub limit: i64,
+    #[serde(default, deserialize_with = "crate::api::deserialize_flexible_bool")]
+    pub include_deltas: bool,
 }
 
 fn default_alerts_limit() -> i64 {
@@ -134,6 +136,7 @@ async fn list_alerts(
 struct AlertStreamState {
     backlog: VecDeque<AppNotification>,
     rx: tokio::sync::broadcast::Receiver<AppNotification>,
+    delta_rx: Option<tokio::sync::broadcast::Receiver<StateDeltaEvent>>,
     notifier: Arc<AppNotifier>,
     last_sent_id: i64,
 }
@@ -146,6 +149,11 @@ fn make_alert_sse_event(alert: &AppNotification) -> Event {
         .data(data)
 }
 
+fn make_delta_sse_event(delta: &StateDeltaEvent) -> Event {
+    let data = serde_json::to_string(delta).unwrap_or_else(|_| "{}".to_string());
+    Event::default().event("state_delta").data(data)
+}
+
 async fn stream_alerts(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -153,6 +161,11 @@ async fn stream_alerts(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     // Subscribe BEFORE querying backlog so no alert slips between replay and live stream.
     let rx = state.notifier.subscribe_app_alerts();
+    let delta_rx = if q.include_deltas {
+        Some(state.state_delta_tx.subscribe())
+    } else {
+        None
+    };
     let last_event_id = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -174,6 +187,7 @@ async fn stream_alerts(
     let init = AlertStreamState {
         backlog,
         rx,
+        delta_rx,
         notifier: state.notifier.clone(),
         last_sent_id: since_id,
     };
@@ -187,43 +201,96 @@ async fn stream_alerts(
         }
 
         loop {
-            match st.rx.recv().await {
-                Ok(alert) => {
-                    if alert.id > 0 && alert.id <= st.last_sent_id {
-                        continue;
-                    }
-                    if alert.id > st.last_sent_id {
-                        st.last_sent_id = alert.id;
-                    }
-                    return Some((Ok(make_alert_sse_event(&alert)), st));
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        skipped,
-                        last_sent_id = st.last_sent_id,
-                        "Alert SSE stream lagged; recovering missed alerts from SQLite"
-                    );
-                    if let Ok((mut missed, _)) =
-                        st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
-                    {
-                        if st.last_sent_id == 0 {
-                            missed.reverse();
-                        }
-                        for item in missed {
-                            if item.id > st.last_sent_id {
-                                st.backlog.push_back(item);
+            if let Some(ref mut drx) = st.delta_rx {
+                tokio::select! {
+                    alert_res = st.rx.recv() => match alert_res {
+                        Ok(alert) => {
+                            if alert.id > 0 && alert.id <= st.last_sent_id {
+                                continue;
                             }
+                            if alert.id > st.last_sent_id {
+                                st.last_sent_id = alert.id;
+                            }
+                            return Some((Ok(make_alert_sse_event(&alert)), st));
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                last_sent_id = st.last_sent_id,
+                                "Alert SSE stream lagged; recovering missed alerts from SQLite"
+                            );
+                            if let Ok((mut missed, _)) =
+                                st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
+                            {
+                                if st.last_sent_id == 0 {
+                                    missed.reverse();
+                                }
+                                for item in missed {
+                                    if item.id > st.last_sent_id {
+                                        st.backlog.push_back(item);
+                                    }
+                                }
+                            }
+                            if let Some(alert) = st.backlog.pop_front() {
+                                if alert.id > st.last_sent_id {
+                                    st.last_sent_id = alert.id;
+                                }
+                                return Some((Ok(make_alert_sse_event(&alert)), st));
+                            }
+                            continue;
+                        }
+                        Err(RecvError::Closed) => return None,
+                    },
+                    delta_res = drx.recv() => match delta_res {
+                        Ok(delta) => {
+                            return Some((Ok(make_delta_sse_event(&delta)), st));
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => {
+                            st.delta_rx = None;
+                            continue;
                         }
                     }
-                    if let Some(alert) = st.backlog.pop_front() {
+                }
+            } else {
+                match st.rx.recv().await {
+                    Ok(alert) => {
+                        if alert.id > 0 && alert.id <= st.last_sent_id {
+                            continue;
+                        }
                         if alert.id > st.last_sent_id {
                             st.last_sent_id = alert.id;
                         }
                         return Some((Ok(make_alert_sse_event(&alert)), st));
                     }
-                    continue;
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            last_sent_id = st.last_sent_id,
+                            "Alert SSE stream lagged; recovering missed alerts from SQLite"
+                        );
+                        if let Ok((mut missed, _)) =
+                            st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
+                        {
+                            if st.last_sent_id == 0 {
+                                missed.reverse();
+                            }
+                            for item in missed {
+                                if item.id > st.last_sent_id {
+                                    st.backlog.push_back(item);
+                                }
+                            }
+                        }
+                        if let Some(alert) = st.backlog.pop_front() {
+                            if alert.id > st.last_sent_id {
+                                st.last_sent_id = alert.id;
+                            }
+                            return Some((Ok(make_alert_sse_event(&alert)), st));
+                        }
+                        continue;
+                    }
+                    Err(RecvError::Closed) => return None,
                 }
-                Err(RecvError::Closed) => return None,
             }
         }
     });

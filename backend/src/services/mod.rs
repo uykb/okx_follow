@@ -1,6 +1,7 @@
 pub mod analytics;
 pub mod copytrade;
 pub mod detector;
+pub mod execution_router;
 pub mod locks;
 pub mod martin;
 pub mod martin_backtest;
@@ -12,4 +13,5 @@ pub mod pending;
 pub mod r2_backup;
 pub mod risk;
 pub mod rules;
+pub mod sentinels;
 pub mod sync;

@@ -13,6 +13,8 @@ import {
   CopyTradeStatus,
   DeadOutboxJob,
   ExchangeTestResponse,
+  ExecutionVenuesResponse,
+  FundingRadarSnapshot,
   HealthResponse,
   MartinBacktestRequest,
   MartinBacktestResult,
@@ -24,7 +26,9 @@ import {
   PageResult,
   PluginItem,
   PluginUpdatePayload,
+  PriceAlertItem,
   R2BackupStatus,
+  R2SnapshotsResponse,
   RiskStatus,
   RuntimeConfigResponse,
   RuntimeConfigUpdatePayload,
@@ -706,4 +710,49 @@ export const api = {
 
   getTraderScores: (days = 30) =>
     request<TraderScoreCard[]>(`/api/v1/analytics/traders?days=${days}`),
+
+  getPriceAlerts: (symbol?: string, includeTriggered = false) => {
+    const qs = new URLSearchParams();
+    if (symbol) qs.set("symbol", symbol);
+    if (includeTriggered) qs.set("include_triggered", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<PriceAlertItem[]>(`/api/v1/price-alerts${suffix}`);
+  },
+
+  createPriceAlert: (payload: {
+    symbol: string;
+    condition: "ABOVE" | "BELOW";
+    target_price: string | number;
+    note?: string;
+  }) =>
+    request<PriceAlertItem>("/api/v1/price-alerts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deletePriceAlert: (id: number) =>
+    request<{ deleted: boolean; id: number }>(`/api/v1/price-alerts/${id}`, {
+      method: "DELETE",
+    }),
+
+  getFundingRates: (limit = 12, thresholdPct?: number) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (thresholdPct !== undefined) qs.set("threshold_pct", String(thresholdPct));
+    return request<FundingRadarSnapshot>(`/api/v1/funding-rates?${qs.toString()}`);
+  },
+
+  getR2Snapshots: () => request<R2SnapshotsResponse>("/api/v1/system/backups"),
+
+  rollbackR2Snapshot: (key: string) =>
+    request<{
+      rolled_back_key: string;
+      restored_bytes: number;
+      tables_restored: number;
+      sha256: string;
+    }>("/api/v1/system/backups/rollback", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    }),
+
+  getExecutionVenues: () => request<ExecutionVenuesResponse>("/api/v1/execution/venues"),
 };

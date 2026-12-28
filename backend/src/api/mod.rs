@@ -5,6 +5,7 @@ pub mod martin;
 pub mod notifications;
 pub mod plugins;
 pub mod positions;
+pub mod sentinels;
 pub mod system;
 pub mod traders;
 pub mod webhooks;
@@ -214,6 +215,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(system::router())
         .merge(plugins::router())
         .merge(analytics::router())
+        .merge(sentinels::router())
         .merge(auth::audit_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),

@@ -645,6 +645,28 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS price_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            condition TEXT NOT NULL CHECK (condition IN ('ABOVE', 'BELOW')),
+            target_price TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            triggered INTEGER NOT NULL DEFAULT 0,
+            triggered_at TEXT,
+            created_at TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_price_alerts_active ON price_alerts (triggered, symbol)",
+    )
+    .execute(pool)
+    .await?;
+
     prune_historical_tables(pool).await;
 
     Ok(())

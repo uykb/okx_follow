@@ -345,6 +345,7 @@ async fn main() {
         .martin_manager
         .load_and_spawn_slots(bg_cancel.clone())
         .await;
+    state.sentinels.spawn_background(bg_cancel.clone());
 
     {
         let tpsl_state = state.clone();
@@ -366,7 +367,17 @@ async fn main() {
         });
     }
 
-    if config_store.boot_mode() == BootMode::Ready && state.binance.has_credentials() {
+    let binance_pos_mode = state
+        .plugins
+        .get_config("venue.binance_futures")
+        .get("position_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("one_way")
+        .to_string();
+    if config_store.boot_mode() == BootMode::Ready
+        && state.binance.has_credentials()
+        && binance_pos_mode == "one_way"
+    {
         if let Ok(true) = state.binance.check_position_mode_dual().await {
             tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but engine uses BOTH one-way mode!");
             state

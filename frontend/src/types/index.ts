@@ -667,7 +667,9 @@ export type PluginKind =
   | "signal_source"
   | "execution_venue"
   | "strategy"
-  | "scheduler";
+  | "scheduler"
+  | "sentinel"
+  | "system";
 
 export interface PluginItem {
   id: string;
@@ -738,4 +740,57 @@ export interface TraderScoreCard {
   realized_pnl: number;
   win_rate_pct: number;
   avg_slippage_bps: number;
+}
+
+export interface PriceAlertItem {
+  id: number;
+  symbol: string;
+  condition: "ABOVE" | "BELOW" | string;
+  target_price: string;
+  note: string;
+  triggered: boolean;
+  triggered_at: string | null;
+  created_at: string;
+}
+
+export interface FundingRateItem {
+  symbol: string;
+  funding_rate: number;
+  rate_pct: number;
+  annualized_pct: number;
+  mark_price: number;
+  next_funding_time: number;
+  is_extreme: boolean;
+}
+
+export interface FundingRadarSnapshot {
+  items: FundingRateItem[];
+  extreme_count: number;
+  threshold_pct: number;
+  updated_at: string;
+}
+
+export interface R2SnapshotVersion {
+  key: string;
+  name: string;
+  size_bytes: number;
+  last_modified: string;
+  etag: string | null;
+  compressed: boolean;
+}
+
+export interface R2SnapshotsResponse {
+  enabled: boolean;
+  items: R2SnapshotVersion[];
+  pitr_config: Record<string, any>;
+}
+
+export interface ExecutionVenuesResponse {
+  router: Record<string, any>;
+  venues: Array<{
+    id: string;
+    name: string;
+    enabled: boolean;
+    config: Record<string, any>;
+  }>;
 }

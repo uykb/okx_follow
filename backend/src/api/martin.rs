@@ -125,6 +125,7 @@ async fn create_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
 
     Ok((
         StatusCode::CREATED,
@@ -168,6 +169,7 @@ async fn update_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(
         serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
@@ -207,6 +209,7 @@ async fn delete_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted": true,
@@ -444,6 +447,7 @@ async fn pause_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(
         json!({ "paused": true, "slot_id": sid }),
     )))
@@ -475,6 +479,7 @@ async fn resume_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(
         json!({ "paused": false, "slot_id": sid }),
     )))
@@ -509,6 +514,7 @@ async fn emergency_close_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(res)))
 }
 

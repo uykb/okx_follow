@@ -529,6 +529,73 @@ async fn trigger_manual_backup(
     }))))
 }
 
+async fn list_r2_backups(
+    State(state): State<AppState>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let enabled = state.r2_backup.is_enabled();
+    let items = if enabled {
+        state
+            .r2_backup
+            .list_snapshots()
+            .await
+            .map_err(AppError::Internal)?
+    } else {
+        Vec::new()
+    };
+    let pitr_config = state.plugins.get_config("backup.r2_pitr");
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "enabled": enabled,
+        "items": items,
+        "pitr_config": pitr_config,
+    }))))
+}
+
+#[derive(Deserialize)]
+struct RollbackBackupDTO {
+    pub key: String,
+}
+
+async fn rollback_r2_backup(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Json(payload): Json<RollbackBackupDTO>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let result = state
+        .r2_backup
+        .rollback_snapshot(&payload.key)
+        .await
+        .map_err(|e| {
+            if e.contains("非法") {
+                AppError::bad_request(40020, e)
+            } else {
+                AppError::Internal(e)
+            }
+        })?;
+
+    // Re-hydrate in-memory config & plugin states after rollback
+    let _ = state.config.hydrate_from_db(&state.pool).await;
+    state.plugins.load_from_db().await;
+    state.emit_state_delta("all", "rollback", None);
+
+    let ip = extract_client_ip(&headers);
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "R2_PITR_ROLLBACK",
+        "system",
+        Some(&payload.key),
+        None,
+        Some(result.clone()),
+        "SUCCESS",
+    )
+    .await;
+
+    Ok(Json(ResponseEnvelope::ok(result)))
+}
+
 async fn build_system_config_response(state: &AppState) -> Value {
     let cfg = state.config.snapshot();
     let r2_status = state.r2_backup.status().await;
@@ -1409,6 +1476,8 @@ pub fn router() -> Router<AppState> {
         .route("/settings", get(get_settings).put(update_settings))
         .route("/system/diagnostics", get(get_diagnostics))
         .route("/system/backup", post(trigger_manual_backup))
+        .route("/system/backups", get(list_r2_backups))
+        .route("/system/backups/rollback", post(rollback_r2_backup))
         .route("/system/app-update", get(get_app_update))
         .route("/system/app-update/download", get(download_app_update_proxy))
         .route(

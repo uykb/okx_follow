@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 use crate::{
-    collectors::limiter::AsyncRateLimiter,
+    collectors::{binance::OrderExecutionResult, limiter::AsyncRateLimiter},
     config::Settings,
     error::AppError,
     models::{StandardPositionDTO, TraderProfileDTO},
@@ -345,12 +345,21 @@ impl OKXExchangeAdapter {
         method: &str,
         request_path: &str,
     ) -> Vec<(&'static str, String)> {
+        Self::generate_auth_headers_with_body(cfg, method, request_path, "")
+    }
+
+    fn generate_auth_headers_with_body(
+        cfg: &Settings,
+        method: &str,
+        request_path: &str,
+        body: &str,
+    ) -> Vec<(&'static str, String)> {
         if cfg.okx_api_key.is_empty() || cfg.okx_secret_key.is_empty() || cfg.okx_passphrase.is_empty()
         {
             return vec![];
         }
         let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-        let message = format!("{}{}{}", ts, method.to_uppercase(), request_path);
+        let message = format!("{}{}{}{}", ts, method.to_uppercase(), request_path, body);
         let mut mac =
             HmacSha256::new_from_slice(cfg.okx_secret_key.as_bytes()).expect("HMAC accepts any key");
         mac.update(message.as_bytes());
@@ -361,6 +370,144 @@ impl OKXExchangeAdapter {
             ("OK-ACCESS-TIMESTAMP", ts),
             ("OK-ACCESS-PASSPHRASE", cfg.okx_passphrase.clone()),
         ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_swap_order(
+        &self,
+        inst_id: &str,
+        side: &str,
+        pos_side: &str,
+        td_mode: &str,
+        quantity: Decimal,
+        price: Option<Decimal>,
+        reduce_only: bool,
+        client_order_id: Option<&str>,
+    ) -> OrderExecutionResult {
+        let cfg = self.config.snapshot();
+        if cfg.okx_api_key.is_empty() || cfg.okx_secret_key.is_empty() || cfg.okx_passphrase.is_empty()
+        {
+            return OrderExecutionResult {
+                success: false,
+                data: serde_json::json!({}),
+                error: Some("Missing OKX API credentials".to_string()),
+                raw: serde_json::json!({}),
+            };
+        }
+
+        let norm_inst = {
+            let up = inst_id.trim().to_uppercase();
+            if up.ends_with("-SWAP") {
+                up
+            } else if let Some(base) = up.strip_suffix("USDT") {
+                format!("{base}-USDT-SWAP")
+            } else if let Some(base) = up.strip_suffix("USDC") {
+                format!("{base}-USDC-SWAP")
+            } else {
+                up
+            }
+        };
+        let norm_td = if td_mode.eq_ignore_ascii_case("isolated") {
+            "isolated"
+        } else {
+            "cross"
+        };
+        let norm_side = if side.eq_ignore_ascii_case("sell") {
+            "sell"
+        } else {
+            "buy"
+        };
+        let norm_pos = pos_side.trim().to_ascii_lowercase();
+        let mut body_map = serde_json::Map::new();
+        body_map.insert("instId".to_string(), Value::String(norm_inst));
+        body_map.insert("tdMode".to_string(), Value::String(norm_td.to_string()));
+        body_map.insert("side".to_string(), Value::String(norm_side.to_string()));
+        body_map.insert(
+            "sz".to_string(),
+            Value::String(quantity.normalize().to_string()),
+        );
+        if let Some(px) = price.filter(|p| *p > Decimal::ZERO) {
+            body_map.insert("ordType".to_string(), Value::String("limit".to_string()));
+            body_map.insert("px".to_string(), Value::String(px.normalize().to_string()));
+        } else {
+            body_map.insert("ordType".to_string(), Value::String("market".to_string()));
+        }
+        if matches!(norm_pos.as_str(), "long" | "short") {
+            body_map.insert("posSide".to_string(), Value::String(norm_pos));
+        } else if reduce_only {
+            body_map.insert("reduceOnly".to_string(), Value::Bool(true));
+        }
+        if let Some(cid) = client_order_id {
+            let clean: String = cid
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(32)
+                .collect();
+            if !clean.is_empty() {
+                body_map.insert("clOrdId".to_string(), Value::String(clean));
+            }
+        }
+
+        let body_str = serde_json::to_string(&Value::Object(body_map)).unwrap_or_else(|_| "{}".to_string());
+        let path = "/api/v5/trade/order";
+        let url = format!("{}{}", cfg.okx_base_url, path);
+        let rl = self.current_rate_limiter(&cfg);
+        rl.acquire().await;
+
+        let timeout_dur = Duration::from_secs_f64(cfg.okx_request_timeout.max(2.0));
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(timeout_dur)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .body(body_str.clone());
+        for (k, v) in Self::generate_auth_headers_with_body(&cfg, "POST", path, &body_str) {
+            req = req.header(k, v);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let payload: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+                let okx_code = payload.get("code").and_then(|c| c.as_str()).unwrap_or("");
+                let first = payload
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let item_code = first.get("sCode").and_then(|c| c.as_str()).unwrap_or("0");
+                if status.is_success() && okx_code == "0" && item_code == "0" {
+                    OrderExecutionResult {
+                        success: true,
+                        data: first,
+                        error: None,
+                        raw: payload,
+                    }
+                } else {
+                    let msg = first
+                        .get("sMsg")
+                        .and_then(|m| m.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| payload.get("msg").and_then(|m| m.as_str()))
+                        .unwrap_or("OKX swap order failed")
+                        .to_string();
+                    OrderExecutionResult {
+                        success: false,
+                        data: first,
+                        error: Some(msg),
+                        raw: payload,
+                    }
+                }
+            }
+            Err(e) => OrderExecutionResult {
+                success: false,
+                data: serde_json::json!({}),
+                error: Some(e.to_string()),
+                raw: serde_json::json!({}),
+            },
+        }
     }
 
     async fn request_json(

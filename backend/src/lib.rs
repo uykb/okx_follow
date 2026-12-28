@@ -31,16 +31,18 @@ use crate::{
     scheduler::Scheduler,
     services::{
         copytrade::CopyTradeService,
+        execution_router::ExecutionRouter,
         locks::SymbolLockRegistry,
         martin::MartinStrategyService,
         martin_manager::MartinSlotManager,
         metrics::MetricsRegistry,
-        notifier::AppNotifier,
+        notifier::{AppNotifier, StateDeltaEvent},
         outbox::OutboxWorker,
         pending::PendingOrderService,
         r2_backup::R2BackupService,
         risk::RiskEngine,
         rules::CopyRuleEngine,
+        sentinels::SentinelsService,
         sync::SyncService,
     },
 };
@@ -64,6 +66,8 @@ pub struct AppState {
     pub metrics: Arc<MetricsRegistry>,
     pub pending_service: Arc<PendingOrderService>,
     pub r2_backup: Arc<R2BackupService>,
+    pub execution_router: Arc<ExecutionRouter>,
+    pub sentinels: Arc<SentinelsService>,
     pub copytrade: Arc<CopyTradeService>,
     pub martin: Arc<MartinStrategyService>,
     pub martin_manager: Arc<MartinSlotManager>,
@@ -77,11 +81,21 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
+    pub state_delta_tx: broadcast::Sender<StateDeltaEvent>,
 }
 
 impl AppState {
     pub fn settings_snapshot(&self) -> Arc<Settings> {
         self.config.snapshot()
+    }
+
+    pub fn emit_state_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
+        let _ = self.state_delta_tx.send(StateDeltaEvent {
+            topic: topic.to_string(),
+            action: action.to_string(),
+            symbol: symbol.map(|s| s.to_string()),
+            ts: Utc::now().to_rfc3339(),
+        });
     }
 
     pub fn build(pool: SqlitePool, settings: Settings) -> Self {
@@ -119,25 +133,52 @@ impl AppState {
             )
             .with_user_stream(user_stream.clone()),
         );
-        let r2_backup = Arc::new(R2BackupService::with_config(
-            pool.clone(),
-            config.clone(),
-            Some(notifier.clone()),
-        ));
-        let copytrade = Arc::new(CopyTradeService::with_config(
-            pool.clone(),
-            config.clone(),
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .user_agent("OKX-Sentinel-Backend/1.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let (state_delta_tx, _) = broadcast::channel(256);
+
+        let r2_backup = Arc::new(
+            R2BackupService::with_config(pool.clone(), config.clone(), Some(notifier.clone()))
+                .with_plugins(plugins.clone()),
+        );
+        let execution_router = ExecutionRouter::new(
+            plugins.clone(),
+            binance.clone(),
             okx.clone(),
+            http_client.clone(),
+        );
+        let sentinels = SentinelsService::new(
+            pool.clone(),
+            config.clone(),
             okx_ws.clone(),
             binance.clone(),
             notifier.clone(),
-            pending_service.clone(),
-            symbol_locks.clone(),
-            risk.clone(),
-            outbox.clone(),
-            rules.clone(),
-            metrics.clone(),
-        ));
+            plugins.clone(),
+            r2_backup.clone(),
+            state_delta_tx.clone(),
+            http_client.clone(),
+        );
+        let copytrade = Arc::new(
+            CopyTradeService::with_config(
+                pool.clone(),
+                config.clone(),
+                okx.clone(),
+                okx_ws.clone(),
+                binance.clone(),
+                notifier.clone(),
+                pending_service.clone(),
+                symbol_locks.clone(),
+                risk.clone(),
+                outbox.clone(),
+                rules.clone(),
+                metrics.clone(),
+            )
+            .with_execution_router(execution_router.clone())
+            .with_state_delta_tx(state_delta_tx.clone()),
+        );
         let martin = Arc::new(
             MartinStrategyService::with_config(
                 pool.clone(),
@@ -173,12 +214,6 @@ impl AppState {
             plugins.clone(),
         ));
 
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .user_agent("OKX-Sentinel-Backend/1.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         Self {
             pool,
             config,
@@ -197,6 +232,8 @@ impl AppState {
             metrics,
             pending_service,
             r2_backup,
+            execution_router,
+            sentinels,
             copytrade,
             martin,
             martin_manager,
@@ -213,6 +250,7 @@ impl AppState {
             http_client,
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
+            state_delta_tx,
         }
     }
 }

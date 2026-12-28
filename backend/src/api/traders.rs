@@ -159,6 +159,7 @@ async fn create_trader(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("traders", "updated", None);
 
     Ok((
         StatusCode::CREATED,
@@ -334,6 +335,7 @@ async fn update_trader(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("traders", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(to_response_dto(updated))))
 }
@@ -395,6 +397,7 @@ async fn delete_trader(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("traders", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(
         json!({ "deleted": true, "id": trader_id }),

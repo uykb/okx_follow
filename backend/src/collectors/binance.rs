@@ -909,6 +909,7 @@ impl BinanceApi for BinanceFuturesClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Box::pin(async move {
+            let is_one_way = pos_side_up == "BOTH";
             let mut params = vec![
                 ("symbol", sym.clone()),
                 ("side", side_up.clone()),
@@ -916,7 +917,7 @@ impl BinanceApi for BinanceFuturesClient {
                 ("quantity", quantity.normalize().to_string()),
                 ("positionSide", pos_side_up),
             ];
-            if reduce_only {
+            if reduce_only && is_one_way {
                 params.push(("reduceOnly", "true".to_string()));
             }
             if let Some(cid) = cid_opt {
@@ -985,6 +986,7 @@ impl BinanceApi for BinanceFuturesClient {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         Box::pin(async move {
+            let is_one_way = pos_side_up == "BOTH";
             let mut params = vec![
                 ("symbol", sym),
                 ("side", side_up),
@@ -994,7 +996,7 @@ impl BinanceApi for BinanceFuturesClient {
                 ("price", price.normalize().to_string()),
                 ("positionSide", pos_side_up),
             ];
-            if reduce_only {
+            if reduce_only && is_one_way {
                 params.push(("reduceOnly", "true".to_string()));
             }
             if let Some(cid) = cid_opt {

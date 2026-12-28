@@ -18,6 +18,7 @@ rust_decimal = { version = "1", features = ["serde", "serde-with-str"] }
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+flate2 = "1"
 base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

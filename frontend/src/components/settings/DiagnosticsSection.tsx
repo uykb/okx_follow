@@ -1,6 +1,19 @@
-import { AlertTriangle, ChevronDown, CloudUpload, Database, FileDown, RefreshCw } from "lucide-react";
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  ChevronDown,
+  CloudUpload,
+  Database,
+  FileDown,
+  History,
+  RefreshCw,
+} from "lucide-react";
+import { api } from "@/lib/api";
 import { formatGMT8DateTime } from "@/lib/date";
-import { DiagnosticsSummaryResult } from "@/lib/native";
+import { confirmBiometricIfEnabled, DiagnosticsSummaryResult } from "@/lib/native";
+import { BottomSheet } from "@/components/BottomSheet";
+import { emitIsland } from "@/components/motion/DynamicIsland";
 import { SystemDiagnostics } from "@/types";
 
 interface DiagnosticsSectionProps {
@@ -36,6 +49,35 @@ export function DiagnosticsSection({
   formatUptime,
   formatBytes,
 }: DiagnosticsSectionProps) {
+  const qc = useQueryClient();
+  const [rollbackKey, setRollbackKey] = useState<string | null>(null);
+
+  const r2Enabled = Boolean(diagnostics?.r2_backup?.enabled);
+  const { data: backups, isFetching: fetchingBackups } = useQuery({
+    queryKey: ["r2Snapshots"],
+    queryFn: api.getR2Snapshots,
+    enabled: open && r2Enabled,
+  });
+
+  const rollbackMutation = useMutation({
+    mutationFn: async (key: string) => {
+      const auth = await confirmBiometricIfEnabled("回滚 R2 快照", "验证身份以恢复数据库快照");
+      if (!auth.authenticated) throw new Error("已取消验证");
+      return api.rollbackR2Snapshot(key);
+    },
+    onSuccess: () => {
+      setRollbackKey(null);
+      void qc.invalidateQueries({ refetchType: "active" });
+      emitIsland({ message: "快照回滚完成", tone: "success", durationMs: 2200 });
+    },
+    onError: (err: Error) => {
+      setRollbackKey(null);
+      if (err.message !== "已取消验证") {
+        emitIsland({ message: err.message || "回滚失败", tone: "error" });
+      }
+    },
+  });
+
   return (
     <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
       <button
@@ -194,8 +236,85 @@ export function DiagnosticsSection({
               </button>
             )}
           </div>
+
+          {r2Enabled && (
+            <div className="pt-2 border-t border-surface-border space-y-2">
+              <div className="flex items-center justify-between text-xs font-semibold text-gray-900 dark:text-white">
+                <span className="inline-flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5" />
+                  <span>版本快照</span>
+                </span>
+                <span className="text-[11px] font-mono text-gray-400">
+                  {fetchingBackups ? "..." : `${backups?.items?.length ?? 0}`}
+                </span>
+              </div>
+              {backups && backups.items.length > 0 && (
+                <div className="divide-y divide-surface-border rounded-xl border border-surface-border overflow-hidden">
+                  {backups.items.slice(0, 8).map((snap) => (
+                    <div
+                      key={snap.key}
+                      className="px-3 py-2 flex items-center justify-between gap-2 bg-surface-subtle/50 text-[11px] font-mono"
+                    >
+                      <div className="min-w-0 flex items-center gap-2">
+                        <span className="truncate text-gray-800 dark:text-gray-100">
+                          {snap.last_modified
+                            ? formatGMT8DateTime(snap.last_modified)
+                            : snap.name}
+                        </span>
+                        <span className="text-gray-400 shrink-0">
+                          {formatBytes(snap.size_bytes)}
+                        </span>
+                        {snap.compressed && (
+                          <span className="px-1 py-0.5 rounded text-[9px] bg-surface border border-surface-border text-gray-500 shrink-0">
+                            GZ
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={rollbackMutation.isPending}
+                        onClick={() => setRollbackKey(snap.key)}
+                        className="px-2 py-1 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-[11px] font-sans font-semibold text-gray-800 dark:text-gray-100 shrink-0"
+                      >
+                        回滚
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
+
+      <BottomSheet
+        open={Boolean(rollbackKey)}
+        onClose={() => setRollbackKey(null)}
+        title="确认回滚快照"
+      >
+        <div className="space-y-3 text-xs">
+          <div className="font-mono text-gray-500 dark:text-gray-400 break-all">
+            {rollbackKey}
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRollbackKey(null)}
+              className="px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle font-semibold text-gray-700 dark:text-gray-200"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={rollbackMutation.isPending || !rollbackKey}
+              onClick={() => rollbackKey && rollbackMutation.mutate(rollbackKey)}
+              className="px-4 py-2 rounded-xl bg-[#f6465d] hover:bg-[#e11d48] text-white font-bold disabled:opacity-50"
+            >
+              {rollbackMutation.isPending ? "回滚中..." : "确认回滚"}
+            </button>
+          </div>
+        </div>
+      </BottomSheet>
     </section>
   );
 }

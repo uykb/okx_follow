@@ -14,6 +14,7 @@ import { App as CapApp } from "@capacitor/app";
 import { Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { handleBackStack } from "@/lib/backStack";
+import { useStateDeltaSync } from "@/lib/useStateDeltaSync";
 import { formatGMT8Time } from "@/lib/date";
 import {
   authenticateBiometric,
@@ -205,7 +206,17 @@ function AuthGuard() {
     return <Navigate to={`/login${from}`} replace />;
   }
 
-  return <Outlet />;
+  return (
+    <>
+      <StateDeltaSyncMount />
+      <Outlet />
+    </>
+  );
+}
+
+function StateDeltaSyncMount() {
+  useStateDeltaSync(true);
+  return null;
 }
 
 function BiometricLockOverlay({

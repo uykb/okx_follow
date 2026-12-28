@@ -1,7 +1,7 @@
 use axum::{
     extract::{Extension, Path, State},
     http::HeaderMap,
-    routing::{get, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use serde::Deserialize;
@@ -74,12 +74,66 @@ async fn update_plugin(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("plugins", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(updated)))
+}
+
+async fn list_execution_venues(
+    State(state): State<AppState>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    Ok(Json(ResponseEnvelope::ok(
+        state.execution_router.list_venues().await,
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+struct RoutePreviewDTO {
+    pub symbol: String,
+    #[serde(default = "default_source_exchange")]
+    pub source_exchange: String,
+    #[serde(default = "default_pos_side")]
+    pub pos_side: String,
+}
+
+fn default_source_exchange() -> String {
+    "okx".to_string()
+}
+
+fn default_pos_side() -> String {
+    "long".to_string()
+}
+
+async fn preview_execution_route(
+    State(state): State<AppState>,
+    Json(payload): Json<RoutePreviewDTO>,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let venue_id = state
+        .execution_router
+        .resolve_venue_id(&payload.symbol, &payload.source_exchange)
+        .await;
+    let position_side = if venue_id == crate::services::execution_router::VENUE_BINANCE_FUTURES {
+        state
+            .execution_router
+            .resolve_binance_position_side(&payload.pos_side)
+            .await
+    } else if payload.pos_side.eq_ignore_ascii_case("short") {
+        "SHORT"
+    } else {
+        "LONG"
+    };
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "symbol": payload.symbol.trim().to_uppercase(),
+        "source_exchange": payload.source_exchange.trim().to_ascii_lowercase(),
+        "venue_id": venue_id,
+        "position_side": position_side,
+    }))))
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/plugins", get(list_plugins))
         .route("/plugins/:id", put(update_plugin))
+        .route("/execution/venues", get(list_execution_venues))
+        .route("/execution/route-preview", post(preview_execution_route))
 }

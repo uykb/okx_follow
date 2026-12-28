@@ -12,6 +12,14 @@ use tokio::sync::broadcast;
 use crate::{error::AppError, models::PositionEvent};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateDeltaEvent {
+    pub topic: String,
+    pub action: String,
+    pub symbol: Option<String>,
+    pub ts: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppNotification {
     pub id: i64,
     pub category: String,
@@ -26,7 +34,8 @@ pub struct AppNotification {
 
 pub fn route_for_category(category: &str) -> &'static str {
     match category {
-        "martin" => "/martin",
+        "martin" | "price_alert" => "/martin",
+        "funding_rate" => "/analytics",
         "copytrade" | "risk" => "/copytrade",
         "signal" => "/positions",
         _ => "/alerts",

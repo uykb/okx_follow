@@ -760,6 +760,7 @@ async fn pause_copytrade(
         ))
         .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -795,6 +796,7 @@ async fn resume_copytrade(
         ))
         .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -830,6 +832,7 @@ async fn reset_risk_circuit(
         ))
         .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "circuit_broken": cfg.circuit_broken }))))
 }
 
@@ -871,6 +874,7 @@ async fn emergency_close_positions(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(result)))
 }
@@ -943,6 +947,7 @@ async fn retry_dead_outbox_job(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "retried": true,
@@ -981,6 +986,7 @@ async fn dismiss_dead_outbox_job(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "dismissed": true,
@@ -1049,6 +1055,7 @@ async fn update_copy_rules(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "direction_filter": updated.direction_filter,
@@ -1104,6 +1111,7 @@ async fn upsert_trader_copy_rule(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(updated)))
 }
@@ -1135,6 +1143,7 @@ async fn delete_trader_copy_rule(
     )
     .await;
     state.r2_backup.trigger_sync();
+    state.emit_state_delta("copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted": deleted,

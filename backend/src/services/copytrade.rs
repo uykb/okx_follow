@@ -26,9 +26,10 @@ use crate::{
     models::{CopyTradePosition, PositionEvent},
     services::{
         detector::ChangeDetector,
+        execution_router::{ExecutionRequest, ExecutionRouter, VENUE_BINANCE_FUTURES},
         locks::SymbolLockRegistry,
         metrics::MetricsRegistry,
-        notifier::NotifierBackend,
+        notifier::{NotifierBackend, StateDeltaEvent},
         outbox::OutboxWorker,
         pending::PendingOrderService,
         risk::{RiskEngine, RiskVerdict},
@@ -49,6 +50,8 @@ pub struct CopyTradeService {
     outbox: Arc<OutboxWorker>,
     rules: Arc<CopyRuleEngine>,
     metrics: Arc<MetricsRegistry>,
+    execution_router: Option<Arc<ExecutionRouter>>,
+    state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
     orphan_strikes: Mutex<HashMap<(i64, String), u8>>,
 }
 
@@ -112,8 +115,46 @@ impl CopyTradeService {
             outbox,
             rules,
             metrics,
+            execution_router: None,
+            state_delta_tx: None,
             orphan_strikes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_execution_router(mut self, router: Arc<ExecutionRouter>) -> Self {
+        self.execution_router = Some(router);
+        self
+    }
+
+    pub fn with_state_delta_tx(
+        mut self,
+        tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    ) -> Self {
+        self.state_delta_tx = Some(tx);
+        self
+    }
+
+    fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent {
+                topic: topic.to_string(),
+                action: action.to_string(),
+                symbol: symbol.map(|s| s.to_string()),
+                ts: Utc::now().to_rfc3339(),
+            });
+        }
+    }
+
+    async fn resolve_trader_source_exchange(&self, trader_id: i64) -> String {
+        sqlx::query_scalar::<_, String>(
+            "SELECT exchange FROM monitored_traders WHERE id = ?1 LIMIT 1",
+        )
+        .bind(trader_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "okx".to_string())
     }
 
     pub fn compute_tp_sl_prices(
@@ -869,17 +910,54 @@ impl CopyTradeService {
             if event.event_type == "ADD" { "a" } else { "o" },
             &event.dedup_id,
         );
-        let order_res = self
-            .binance
-            .place_market_order_with_cid(
-                binance_symbol,
-                order_side,
-                formatted_qty,
-                "BOTH",
-                false,
-                Some(&mkt_cid),
-            )
-            .await;
+        let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
+        let open_pos_side_label = if order_side == "SELL" { "short" } else { "long" };
+        let order_res = if let Some(ref router) = self.execution_router {
+            let target_venue = router
+                .resolve_venue_id(binance_symbol, &source_exchange)
+                .await;
+            if target_venue == VENUE_BINANCE_FUTURES {
+                let pos_side_param = router
+                    .resolve_binance_position_side(open_pos_side_label)
+                    .await;
+                self.binance
+                    .place_market_order_with_cid(
+                        binance_symbol,
+                        order_side,
+                        formatted_qty,
+                        pos_side_param,
+                        false,
+                        Some(&mkt_cid),
+                    )
+                    .await
+            } else {
+                let req = ExecutionRequest {
+                    symbol: binance_symbol.to_string(),
+                    inst_id: event.inst_id.clone(),
+                    order_side: order_side.to_string(),
+                    pos_side: open_pos_side_label.to_string(),
+                    quantity: formatted_qty,
+                    price: None,
+                    time_in_force: None,
+                    reduce_only: false,
+                    leverage: Some(actual_leverage),
+                    client_order_id: Some(mkt_cid.clone()),
+                    source_exchange: source_exchange.clone(),
+                };
+                router.execute(&target_venue, &req).await
+            }
+        } else {
+            self.binance
+                .place_market_order_with_cid(
+                    binance_symbol,
+                    order_side,
+                    formatted_qty,
+                    "BOTH",
+                    false,
+                    Some(&mkt_cid),
+                )
+                .await
+        };
 
         let now_str = Utc::now().to_rfc3339();
         if order_res.success {
@@ -1018,19 +1096,56 @@ impl CopyTradeService {
             if let Some(rem_qty) = pending_limit_qty {
                 let tif = &cfg.copy_limit_time_in_force;
                 let lim_req_cid = make_client_order_id("l", &event.dedup_id);
-                let limit_res = self
-                    .binance
-                    .place_limit_order_with_cid(
-                        binance_symbol,
-                        order_side,
-                        rem_qty,
-                        limit_price,
-                        "BOTH",
-                        tif,
-                        false,
-                        Some(&lim_req_cid),
-                    )
-                    .await;
+                let limit_res = if let Some(ref router) = self.execution_router {
+                    let target_venue = router
+                        .resolve_venue_id(binance_symbol, &source_exchange)
+                        .await;
+                    if target_venue == VENUE_BINANCE_FUTURES {
+                        let pos_side_param = router
+                            .resolve_binance_position_side(open_pos_side_label)
+                            .await;
+                        self.binance
+                            .place_limit_order_with_cid(
+                                binance_symbol,
+                                order_side,
+                                rem_qty,
+                                limit_price,
+                                pos_side_param,
+                                tif,
+                                false,
+                                Some(&lim_req_cid),
+                            )
+                            .await
+                    } else {
+                        let req = ExecutionRequest {
+                            symbol: binance_symbol.to_string(),
+                            inst_id: event.inst_id.clone(),
+                            order_side: order_side.to_string(),
+                            pos_side: open_pos_side_label.to_string(),
+                            quantity: rem_qty,
+                            price: Some(limit_price),
+                            time_in_force: Some(tif.to_string()),
+                            reduce_only: false,
+                            leverage: Some(actual_leverage),
+                            client_order_id: Some(lim_req_cid.clone()),
+                            source_exchange: source_exchange.clone(),
+                        };
+                        router.execute(&target_venue, &req).await
+                    }
+                } else {
+                    self.binance
+                        .place_limit_order_with_cid(
+                            binance_symbol,
+                            order_side,
+                            rem_qty,
+                            limit_price,
+                            "BOTH",
+                            tif,
+                            false,
+                            Some(&lim_req_cid),
+                        )
+                        .await
+                };
                 let limit_action = if event.event_type == "ADD" {
                     "LIMIT_ADD"
                 } else {
@@ -1323,6 +1438,18 @@ impl CopyTradeService {
             error: Some("Not attempted".to_string()),
             raw: json!({}),
         };
+        let closing_pos_side = if close_side.eq_ignore_ascii_case("SELL") {
+            "long"
+        } else {
+            "short"
+        };
+        let pos_side_param = if let Some(ref router) = self.execution_router {
+            router
+                .resolve_binance_position_side(closing_pos_side)
+                .await
+        } else {
+            "BOTH"
+        };
         for (attempt, delay) in backoff_ms.iter().enumerate() {
             if *delay > 0 {
                 sleep(Duration::from_millis(*delay)).await;
@@ -1333,12 +1460,13 @@ impl CopyTradeService {
                     binance_symbol,
                     close_side,
                     close_qty,
-                    "BOTH",
+                    pos_side_param,
                     true,
                     client_order_id,
                 )
                 .await;
             if res.success {
+                self.emit_delta("copytrade", "close", Some(binance_symbol));
                 return res;
             }
             let is_reduce_rejected = res.raw.get("code").and_then(|c| c.as_i64()) == Some(-2022)
