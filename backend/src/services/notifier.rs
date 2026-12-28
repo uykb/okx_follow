@@ -91,7 +91,9 @@ pub fn infer_severity_and_category(plain_text: &str) -> (&'static str, &'static 
     };
 
     let lower = plain_text.to_lowercase();
-    let category = if plain_text.contains("马丁")
+    let category = if plain_text.contains("信号源") {
+        "signal"
+    } else if plain_text.contains("马丁")
         || lower.contains("hypeusdt")
         || lower.contains("martin")
     {

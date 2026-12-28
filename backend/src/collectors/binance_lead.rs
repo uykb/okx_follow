@@ -457,6 +457,15 @@ pub fn apply_shadow_reconciliation(
         }
     }
 
+    // Backfill latest known symbol leverage onto all already-open shadow positions
+    for pos in state.positions.values_mut() {
+        if let Some(&lev) = symbol_leverage.get(&pos.symbol) {
+            if lev > Decimal::ZERO {
+                pos.leverage = lev;
+            }
+        }
+    }
+
     if state.seen_fingerprints.len() > MAX_SEEN_FINGERPRINTS {
         let drop_cnt = state.seen_fingerprints.len() - MAX_SEEN_FINGERPRINTS;
         state.seen_fingerprints.drain(0..drop_cnt);
@@ -512,6 +521,8 @@ struct PortfolioPollCache {
 fn is_rate_limit_error(err: &AppError) -> bool {
     let s = err.to_string();
     s.contains("90801003")
+        || s.contains("11012005")
+        || s.contains("currently busy")
         || s.contains("Too many requests")
         || s.contains("HTTP 429")
         || s.contains("429 Too Many Requests")
@@ -546,36 +557,58 @@ impl BinanceLeadAdapter {
         self.poll_cache.lock().await.remove(portfolio_id.trim());
     }
 
-    async fn apply_rate_limit_backoff(&self, portfolio_id: &str, err: &AppError) -> Option<Vec<StandardPositionDTO>> {
-        let mut cache = self.poll_cache.lock().await;
-        let entry = cache.entry(portfolio_id.to_string()).or_insert_with(|| PortfolioPollCache {
-            last_fetch_at: Instant::now() - Duration::from_secs(600),
-            last_full_reconcile_at: Instant::now() - Duration::from_secs(600),
-            last_detail_trade_time: 0,
-            last_positions: Vec::new(),
-            backoff_until: None,
-            consecutive_429: 0,
-        });
-        entry.consecutive_429 = entry.consecutive_429.saturating_add(1);
-        let backoff_secs = match entry.consecutive_429 {
-            1 => 30u64,
-            2 => 60,
-            3 => 120,
-            _ => 300,
+    async fn apply_rate_limit_backoff(
+        &self,
+        portfolio_id: &str,
+        err: &AppError,
+    ) -> Option<Vec<StandardPositionDTO>> {
+        let mut fallback_positions = {
+            let mut cache = self.poll_cache.lock().await;
+            let entry = cache
+                .entry(portfolio_id.to_string())
+                .or_insert_with(|| PortfolioPollCache {
+                    last_fetch_at: Instant::now() - Duration::from_secs(600),
+                    last_full_reconcile_at: Instant::now() - Duration::from_secs(600),
+                    last_detail_trade_time: 0,
+                    last_positions: Vec::new(),
+                    backoff_until: None,
+                    consecutive_429: 0,
+                });
+            entry.consecutive_429 = entry.consecutive_429.saturating_add(1);
+            let backoff_secs = match entry.consecutive_429 {
+                1 => 15u64,
+                2 => 30,
+                3 => 60,
+                _ => 120,
+            };
+            entry.backoff_until = Some(Instant::now() + Duration::from_secs(backoff_secs));
+            tracing::warn!(
+                portfolio_id,
+                backoff_secs,
+                consecutive_429 = entry.consecutive_429,
+                error = %err,
+                "Binance bapi transient throttle/busy; backing off and serving cached positions if available"
+            );
+            if !entry.last_positions.is_empty() {
+                Some(entry.last_positions.clone())
+            } else {
+                None
+            }
         };
-        entry.backoff_until = Some(Instant::now() + Duration::from_secs(backoff_secs));
-        tracing::warn!(
-            portfolio_id,
-            backoff_secs,
-            consecutive_429 = entry.consecutive_429,
-            error = %err,
-            "Binance bapi rate limited; backing off and serving cached positions if available"
-        );
-        if !entry.last_positions.is_empty() {
-            Some(entry.last_positions.clone())
-        } else {
-            None
+
+        // On cold boot after restart, seed cache from persisted SQLite shadow ledger
+        if fallback_positions.is_none() {
+            let ledger = self.load_ledger(portfolio_id).await;
+            if ledger.initialized && !ledger.drift_flag {
+                let dtos = shadow_positions_to_dtos(&ledger);
+                let mut cache = self.poll_cache.lock().await;
+                if let Some(entry) = cache.get_mut(portfolio_id) {
+                    entry.last_positions = dtos.clone();
+                }
+                fallback_positions = Some(dtos);
+            }
         }
+        fallback_positions
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
@@ -843,7 +876,7 @@ impl BinanceLeadAdapter {
         {
             Ok(d) => d,
             Err(err) => {
-                if is_rate_limit_error(&err) {
+                if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
                         return Ok(cached);
                     }
@@ -881,7 +914,7 @@ impl BinanceLeadAdapter {
             {
                 Ok(d) => d,
                 Err(err) => {
-                    if is_rate_limit_error(&err) {
+                    if min_poll_sec > 0 && is_rate_limit_error(&err) {
                         if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
                             return Ok(cached);
                         }
@@ -961,7 +994,7 @@ impl BinanceLeadAdapter {
         {
             Ok(d) => d,
             Err(err) => {
-                if is_rate_limit_error(&err) {
+                if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
                         return Ok(cached);
                     }
@@ -982,7 +1015,7 @@ impl BinanceLeadAdapter {
         {
             Ok(d) => d,
             Err(err) => {
-                if is_rate_limit_error(&err) {
+                if min_poll_sec > 0 && is_rate_limit_error(&err) {
                     if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
                         return Ok(cached);
                     }
@@ -1143,6 +1176,20 @@ mod tests {
         apply_shadow_reconciliation(&mut st, &reduce, &closed);
         assert!(!st.drift_flag);
         assert_eq!(st.positions.get("BTCUSDT_short").unwrap().qty, Decimal::from(3));
+
+        // Existing open position with stale leverage=1 gets backfilled when position-history updates
+        st.positions.get_mut("BTCUSDT_short").unwrap().leverage = Decimal::ONE;
+        let closed_10x = vec![LeadClosedPositionItem {
+            symbol: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            closed_ms: 10_000,
+            leverage: Decimal::from(10),
+        }];
+        apply_shadow_reconciliation(&mut st, &[], &closed_10x);
+        assert_eq!(
+            st.positions.get("BTCUSDT_short").unwrap().leverage,
+            Decimal::from(10)
+        );
 
         // Over-reduce sets drift_flag in incremental mode
         let bad_reduce = vec![LeadOrderItem {

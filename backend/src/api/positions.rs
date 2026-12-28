@@ -115,7 +115,7 @@ async fn get_trader_positions(
                 } else {
                     Decimal::ONE
                 };
-                let notional = qty * open_px;
+                let notional = qty * mark_px;
                 let margin = if lev > Decimal::ZERO {
                     notional / lev
                 } else {
