@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
   AlertTriangle,
   Bot,
@@ -60,8 +60,30 @@ type ConfirmActionType = "pause" | "resume" | "reset_circuit" | "emergency_close
 
 export function CopyTradePage() {
   const queryClient = useQueryClient();
-  const appActive = useAppActive();
   const [tab, setTab] = useState<"positions" | "pending" | "orders">("positions");
+  const riskInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: false,
+  });
+  const statusInterval = useSseAwareInterval({
+    fallbackMs: 3_000,
+    connectedMs: 30_000,
+  });
+  const positionsInterval = useSseAwareInterval({
+    enabled: tab === "positions",
+    fallbackMs: 3_000,
+    connectedMs: 30_000,
+  });
+  const pendingInterval = useSseAwareInterval({
+    enabled: tab === "pending",
+    fallbackMs: 3_000,
+    connectedMs: false,
+  });
+  const ordersInterval = useSseAwareInterval({
+    enabled: tab === "orders",
+    fallbackMs: 3_000,
+    connectedMs: false,
+  });
   const [posStatus, setPosStatus] = useState<string>("all");
   const [showRiskSheet, setShowRiskSheet] = useState(false);
   const [showStrategySheet, setShowStrategySheet] = useState(false);
@@ -85,7 +107,7 @@ export function CopyTradePage() {
   const { data: riskStatus } = useQuery({
     queryKey: ["copytradeRisk"],
     queryFn: api.getRiskStatus,
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: riskInterval,
   });
 
   const { data: copyRules } = useQuery({
@@ -253,7 +275,7 @@ export function CopyTradePage() {
   const { data: status } = useQuery({
     queryKey: ["copytradeStatus"],
     queryFn: api.getCopyTradeStatus,
-    refetchInterval: appActive ? 3000 : false,
+    refetchInterval: statusInterval,
   });
 
   const { data: tradersData } = useQuery({
@@ -265,21 +287,21 @@ export function CopyTradePage() {
   const { data: positionsData, isLoading: loadingPos } = useQuery({
     queryKey: ["copytradePositions"],
     queryFn: () => api.getCopyTradePositions({ status: "all", page: 1, page_size: 100 }),
-    refetchInterval: appActive && tab === "positions" ? 3000 : false,
+    refetchInterval: positionsInterval,
   });
 
   const { data: pendingData, isLoading: loadingPending } = useQuery({
     queryKey: ["copytradePendingOrders"],
     queryFn: () => api.getCopyTradePendingOrders({ page: 1, page_size: 50 }),
     enabled: tab === "pending",
-    refetchInterval: appActive && tab === "pending" ? 3000 : false,
+    refetchInterval: pendingInterval,
   });
 
   const { data: ordersData, isLoading: loadingOrders } = useQuery({
     queryKey: ["copytradeOrders"],
     queryFn: () => api.getCopyTradeOrders({ page: 1, page_size: COPY_ORDERS_ROLLING_LIMIT }),
     enabled: tab === "orders",
-    refetchInterval: appActive && tab === "orders" ? 3000 : false,
+    refetchInterval: ordersInterval,
   });
 
   const allPositions = positionsData?.items || [];

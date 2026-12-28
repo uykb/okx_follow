@@ -55,6 +55,7 @@ export const DELTA_TOPIC_QUERY_KEYS: Record<string, ReadonlyArray<readonly strin
     queryKeys.copytradePendingOrders,
     queryKeys.copytradeRisk,
     queryKeys.traderCopyRules,
+    queryKeys.deadOutboxJobs,
     queryKeys.appSnapshot,
   ],
   risk: [queryKeys.copytradeRisk, queryKeys.copytradeStatus, queryKeys.appSnapshot],
@@ -62,9 +63,13 @@ export const DELTA_TOPIC_QUERY_KEYS: Record<string, ReadonlyArray<readonly strin
   traders: [
     queryKeys.traders,
     queryKeys.positions,
+    queryKeys.notifications,
+    queryKeys.recentEvents,
     queryKeys.analyticsTraders,
     queryKeys.appSnapshot,
   ],
+  notifications: [queryKeys.notifications, queryKeys.recentEvents, queryKeys.appSnapshot],
+  alert: [queryKeys.appAlerts, queryKeys.appSnapshot],
   price_alerts: [queryKeys.priceAlerts],
   plugins: [
     queryKeys.plugins,

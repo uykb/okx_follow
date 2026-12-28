@@ -16,6 +16,7 @@ import {
 } from "klinecharts";
 import { api, openAuthorizedSseStream } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { confirmBiometricIfEnabled } from "@/lib/native";
 import {
   MARTIN_ALERTS_ROLLING_LIMIT,
@@ -328,16 +329,25 @@ export function MartinPage() {
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<Chart | null>(null);
 
+  const martinSlotsInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: 45_000,
+  });
+  const martinStateInterval = useSseAwareInterval({
+    fallbackMs: 2_000,
+    connectedMs: 15_000,
+  });
+
   const { data: slots = [] } = useQuery({
     queryKey: ["martinSlots"],
     queryFn: api.getMartinSlots,
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: martinSlotsInterval,
   });
 
   const { data: state } = useQuery({
     queryKey: ["martinState", activeSlot],
     queryFn: () => api.getMartinState(activeSlot),
-    refetchInterval: appActive ? 2000 : false,
+    refetchInterval: martinStateInterval,
   });
 
   const activeSymbol = state?.symbol || "HYPEUSDT";

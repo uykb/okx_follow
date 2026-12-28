@@ -14,7 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
@@ -83,7 +83,10 @@ function getSeverityMeta(severity: string) {
 export function AlertsPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const appActive = useAppActive();
+  const alertsListInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: false,
+  });
   const [mainTab, setMainTab] = useState<"messages" | "price" | "funding">("messages");
   const [category, setCategory] = useState<CategoryKey>("all");
   const [clearSheetOpen, setClearSheetOpen] = useState(false);
@@ -144,7 +147,7 @@ export function AlertsPage() {
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["appAlerts", "list"],
     queryFn: () => api.getAppAlerts({ since_id: 0, limit: 100 }),
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: alertsListInterval,
   });
 
   const markAllReadMutation = useMutation({

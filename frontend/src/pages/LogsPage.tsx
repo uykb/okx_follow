@@ -1,12 +1,11 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
-  ChevronDown,
   Clock,
   Flag,
   RefreshCw,
@@ -14,7 +13,6 @@ import {
 } from "lucide-react";
 import { formatGMT8DateTime } from "@/lib/date";
 import { SIGNAL_LOGS_ROLLING_LIMIT, toRollingList } from "@/lib/rollingList";
-import { GlassAccordion } from "@/components/motion/GlassAccordion";
 
 function renderEventBadge(eventType: string, posSide: string) {
   const isLong = posSide.toLowerCase() === "long";
@@ -74,14 +72,16 @@ function renderEventBadge(eventType: string, posSide: string) {
 
 export function LogsPage() {
   const [statusFilter, setStatusFilter] = useState<"ALL" | "SENT" | "FAILED">("ALL");
-  const [open, setOpen] = useState(true);
   const [expandedErrorId, setExpandedErrorId] = useState<number | null>(null);
-  const appActive = useAppActive();
+  const notificationsInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: false,
+  });
 
   const { data: logsData, isLoading } = useQuery({
     queryKey: ["notifications"],
     queryFn: () => api.getNotifications({ page: 1, page_size: SIGNAL_LOGS_ROLLING_LIMIT }),
-    refetchInterval: appActive ? 3000 : false,
+    refetchInterval: notificationsInterval,
   });
 
   const allEvents = useMemo(
@@ -116,11 +116,7 @@ export function LogsPage() {
 
   return (
     <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-      <div
-        className={`px-4 py-2.5 bg-surface-subtle flex flex-wrap items-center justify-between gap-2 ${
-          open ? "border-b border-surface-border" : ""
-        }`}
-      >
+      <div className="px-3.5 py-2.5 border-b border-surface-border bg-surface-subtle">
         <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-surface border border-surface-border text-xs">
           {(
             [
@@ -143,39 +139,19 @@ export function LogsPage() {
             </button>
           ))}
         </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-[11px] font-mono text-gray-400">
-            滚动保留 {SIGNAL_LOGS_ROLLING_LIMIT} 条
-          </span>
-          <button
-            type="button"
-            aria-expanded={open}
-            onClick={() => setOpen((prev) => !prev)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-[11px] font-semibold text-gray-600 dark:text-gray-300 transition-colors"
-          >
-            <span>{open ? "折叠" : "展开"}</span>
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                open ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-        </div>
       </div>
 
-      <GlassAccordion open={open}>
-        {isLoading ? (
-          <div className="p-6 text-center text-xs text-gray-400">加载日志中...</div>
-        ) : numberedEvents.length === 0 ? (
-          <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            暂无推送记录
-          </div>
-        ) : (
-          <div
-            data-no-ptr="true"
-            className="max-h-[420px] sm:max-h-[480px] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
-          >
+      {isLoading ? (
+        <div className="p-6 text-center text-xs text-gray-400">加载日志中...</div>
+      ) : numberedEvents.length === 0 ? (
+        <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
+          暂无推送记录
+        </div>
+      ) : (
+        <div
+          data-no-ptr="true"
+          className="max-h-[calc(100dvh-295px)] min-h-[360px] sm:max-h-[calc(100dvh-250px)] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
+        >
             {numberedEvents.map(({ seq, item: ev }) => {
               const errorExpanded = expandedErrorId === ev.id;
               return (
@@ -247,8 +223,7 @@ export function LogsPage() {
               );
             })}
           </div>
-        )}
-      </GlassAccordion>
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { readClipboardText } from "@/lib/native";
 import {
   AlertCircle,
@@ -21,7 +21,10 @@ import { CopyActionButton } from "@/components/motion/CopyActionButton";
 
 export function TradersPage() {
   const queryClient = useQueryClient();
-  const appActive = useAppActive();
+  const tradersInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: 60_000,
+  });
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [pendingDeleteTrader, setPendingDeleteTrader] = useState<Trader | null>(null);
   const [editingRuleTrader, setEditingRuleTrader] = useState<Trader | null>(null);
@@ -36,7 +39,7 @@ export function TradersPage() {
   const { data: tradersData, isLoading } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
-    refetchInterval: appActive ? 3000 : false,
+    refetchInterval: tradersInterval,
   });
 
   const createMutation = useMutation({

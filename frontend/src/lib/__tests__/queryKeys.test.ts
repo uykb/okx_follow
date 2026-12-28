@@ -34,8 +34,10 @@ describe("queryKeys", () => {
     const canonicalKeys = new Set<readonly string[]>(Object.values(queryKeys));
 
     expect(Object.keys(DELTA_TOPIC_QUERY_KEYS).sort()).toEqual([
+      "alert",
       "copytrade",
       "martin",
+      "notifications",
       "plugins",
       "price_alerts",
       "risk",

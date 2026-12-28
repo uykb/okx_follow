@@ -1,8 +1,6 @@
-import { useState } from "react";
-import { ChevronDown, Clock } from "lucide-react";
+import { Clock } from "lucide-react";
 import { formatGMT8DateTime } from "@/lib/date";
 import { COPY_ORDERS_ROLLING_LIMIT, toRollingList } from "@/lib/rollingList";
-import { GlassAccordion } from "@/components/motion/GlassAccordion";
 import { CopyTradeOrder, CopyTradePendingOrder } from "@/types";
 
 interface CopyOrdersPanelProps {
@@ -24,8 +22,6 @@ export function CopyOrdersPanel({
   getPendingStatusClass,
   getOrderStatusClass,
 }: CopyOrdersPanelProps) {
-  const [ordersOpen, setOrdersOpen] = useState(true);
-
   if (mode === "pending") {
     return (
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -123,46 +119,17 @@ export function CopyOrdersPanel({
 
   return (
     <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-      <div
-        className={`px-4 py-2.5 bg-surface-subtle flex items-center justify-between gap-2 ${
-          ordersOpen ? "border-b border-surface-border" : ""
-        }`}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-xs font-bold text-gray-900 dark:text-white">
-            执行流水 ({numberedOrders.length})
-          </span>
-          <span className="text-[11px] font-mono text-gray-400">
-            滚动保留 {COPY_ORDERS_ROLLING_LIMIT} 条
-          </span>
+      {loading ? (
+        <div className="p-6 text-center text-xs text-gray-400">加载中...</div>
+      ) : numberedOrders.length === 0 ? (
+        <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
+          暂无执行记录
         </div>
-        <button
-          type="button"
-          aria-expanded={ordersOpen}
-          onClick={() => setOrdersOpen((prev) => !prev)}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-[11px] font-semibold text-gray-600 dark:text-gray-300 transition-colors shrink-0"
+      ) : (
+        <div
+          data-no-ptr="true"
+          className="max-h-[62dvh] min-h-[340px] sm:max-h-[68dvh] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
         >
-          <span>{ordersOpen ? "折叠" : "展开"}</span>
-          <ChevronDown
-            className={`w-3.5 h-3.5 transition-transform duration-200 ${
-              ordersOpen ? "rotate-180" : ""
-            }`}
-          />
-        </button>
-      </div>
-
-      <GlassAccordion open={ordersOpen}>
-        {loading ? (
-          <div className="p-6 text-center text-xs text-gray-400">加载中...</div>
-        ) : numberedOrders.length === 0 ? (
-          <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
-            暂无执行记录
-          </div>
-        ) : (
-          <div
-            data-no-ptr="true"
-            className="max-h-[360px] sm:max-h-[420px] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
-          >
             {numberedOrders.map(({ seq, item: o }) => (
               <div
                 key={o.id}
@@ -216,8 +183,7 @@ export function CopyOrdersPanel({
               </div>
             ))}
           </div>
-        )}
-      </GlassAccordion>
+      )}
     </div>
   );
 }

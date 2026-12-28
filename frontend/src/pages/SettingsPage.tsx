@@ -33,6 +33,7 @@ import { SessionsSection } from "@/components/settings/SessionsSection";
 import { PluginsSection } from "@/plugins/PluginsSection";
 import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { formatGMT8DateTime } from "@/lib/date";
 import {
   AlertServiceStatus,
@@ -270,10 +271,15 @@ export function SettingsPage() {
     });
   }, [native]);
 
+  const healthInterval = useSseAwareInterval({
+    fallbackMs: 10_000,
+    connectedMs: 60_000,
+  });
+
   const { data: health } = useQuery({
     queryKey: ["health"],
     queryFn: api.checkHealth,
-    refetchInterval: appActive ? 10000 : false,
+    refetchInterval: healthInterval,
     retry: false,
   });
 

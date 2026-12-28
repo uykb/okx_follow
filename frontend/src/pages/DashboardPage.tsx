@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -15,13 +15,16 @@ import { formatGMT8DateTime } from "@/lib/date";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 
 export function DashboardPage() {
-  const appActive = useAppActive();
+  const snapshotInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: 45_000,
+  });
 
   // Single consolidated poll replaces 5 parallel polling loops.
   const { data: snapshot } = useQuery({
     queryKey: ["appSnapshot"],
     queryFn: api.getAppSnapshot,
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: snapshotInterval,
   });
 
   const { data: tradersData } = useQuery({
@@ -41,7 +44,7 @@ export function DashboardPage() {
   const { data: martinSlots = [] } = useQuery({
     queryKey: ["martinSlots"],
     queryFn: api.getMartinSlots,
-    refetchInterval: appActive ? 5000 : false,
+    refetchInterval: snapshotInterval,
   });
 
   const traders = tradersData?.items || [];

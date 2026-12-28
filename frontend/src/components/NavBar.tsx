@@ -1,7 +1,7 @@
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { clearQueryCache } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -50,12 +50,21 @@ export function NavBar() {
   }, []);
 
   const isLogin = location.pathname === "/login";
-  const appActive = useAppActive();
+  const healthInterval = useSseAwareInterval({
+    enabled: !isLogin,
+    fallbackMs: 10_000,
+    connectedMs: 60_000,
+  });
+  const alertsBadgeInterval = useSseAwareInterval({
+    enabled: !isLogin,
+    fallbackMs: 10_000,
+    connectedMs: false,
+  });
 
   const { isSuccess } = useQuery({
     queryKey: ["health"],
     queryFn: api.checkHealth,
-    refetchInterval: appActive && !isLogin ? 5000 : false,
+    refetchInterval: healthInterval,
     retry: false,
     enabled: !isLogin,
   });
@@ -79,7 +88,7 @@ export function NavBar() {
   const { data: alertsData } = useQuery({
     queryKey: ["appAlerts", "badge"],
     queryFn: () => api.getAppAlerts({ since_id: 0, limit: 1 }),
-    refetchInterval: appActive && !isLogin ? 10000 : false,
+    refetchInterval: alertsBadgeInterval,
     staleTime: 5000,
     retry: false,
     enabled: !isLogin,

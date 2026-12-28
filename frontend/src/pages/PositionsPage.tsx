@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
-import { useAppActive } from "@/lib/appVisibility";
+import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -181,7 +181,10 @@ interface MergedPositionGroup {
 
 export function PositionsPage() {
   const [searchParams] = useSearchParams();
-  const appActive = useAppActive();
+  const tradersInterval = useSseAwareInterval({
+    fallbackMs: 5_000,
+    connectedMs: 60_000,
+  });
   const initialTraderId = searchParams.get("traderId");
 
   const [selectedTraderId, setSelectedTraderId] = useState<number | null>(
@@ -202,19 +205,24 @@ export function PositionsPage() {
   const { data: tradersData } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
-    refetchInterval: appActive ? 3000 : false,
+    refetchInterval: tradersInterval,
   });
 
   const traders = tradersData?.items || [];
   const currentTraderId = selectedTraderId || (traders[0] ? traders[0].id : null);
   const currentTrader = traders.find((t) => t.id === currentTraderId);
+  const positionsInterval = useSseAwareInterval({
+    enabled: !!currentTraderId,
+    fallbackMs: 3_000,
+    connectedMs: 30_000,
+  });
 
   const { data: positionsData, isLoading } = useQuery({
     queryKey: ["positions", currentTraderId, filterStatus],
     queryFn: () =>
       currentTraderId ? api.getTraderPositions(currentTraderId, filterStatus) : null,
     enabled: !!currentTraderId,
-    refetchInterval: appActive ? 3000 : false,
+    refetchInterval: positionsInterval,
   });
 
   const positions = positionsData?.positions || [];
