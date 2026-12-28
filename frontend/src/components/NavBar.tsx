@@ -16,7 +16,6 @@ import {
   LogOut,
   Moon,
   RefreshCw,
-  Settings,
   Sun,
 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -103,7 +102,6 @@ export function NavBar() {
       { href: "/positions", matchPaths: ["/positions", "/traders", "/logs", "/analytics", "/signals"] },
       { href: "/copytrade", matchPaths: ["/copytrade"] },
       { href: "/martin", matchPaths: ["/martin"] },
-      { href: "/settings", matchPaths: ["/settings"] },
     ].find((item) => item.matchPaths.includes(location.pathname))?.href ?? "";
 
   const desktopSpring = useSpringIndicator<HTMLElement>(activeNavHref);
@@ -170,14 +168,6 @@ export function NavBar() {
       matchPaths: ["/martin"],
       dot: martinDot,
     },
-    {
-      href: "/settings",
-      desktopLabel: "设置",
-      mobileLabel: "设置",
-      icon: Settings,
-      matchPaths: ["/settings"],
-      dot: null,
-    },
   ];
 
   const isItemActive = (paths: string[]) => paths.includes(location.pathname);
@@ -212,11 +202,20 @@ export function NavBar() {
       <header className="border-b border-surface-border bg-surface/85 backdrop-blur-xl sticky top-0 z-50 shadow-sm transition-colors">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between">
           <div className="flex items-center space-x-4 sm:space-x-8">
-            <Link to="/" className="flex items-center space-x-2.5 sm:space-x-3 group">
+            <Link
+              to="/settings"
+              aria-label="打开设置中心"
+              title="设置中心"
+              className="flex items-center space-x-2.5 sm:space-x-3 group"
+            >
               <img
                 src={appIconUrl}
                 alt="CoinSent"
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover shadow ring-1 ring-black/10 dark:ring-white/15 group-hover:scale-105 transition-transform"
+                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover shadow group-hover:scale-105 transition-all ${
+                  location.pathname === "/settings"
+                    ? "ring-2 ring-black dark:ring-white"
+                    : "ring-1 ring-black/10 dark:ring-white/15"
+                }`}
               />
               <span className="font-extrabold text-gray-900 dark:text-white tracking-tight text-sm sm:text-base block">
                 CoinSent
@@ -351,7 +350,7 @@ export function NavBar() {
         <nav
           ref={mobileSpring.containerRef}
           aria-label="主导航"
-          className="relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid grid-cols-5 gap-0.5"
+          className="relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid grid-cols-4 gap-0.5"
         >
           {mobileSpring.ready && (
             <span
