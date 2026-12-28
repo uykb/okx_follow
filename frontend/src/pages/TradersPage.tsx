@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
+import { readClipboardText } from "@/lib/native";
 import {
   AlertCircle,
   ClipboardPaste,
@@ -104,11 +105,7 @@ export function TradersPage() {
 
   const handlePasteFromClipboard = async () => {
     try {
-      if (!navigator.clipboard?.readText) {
-        emitIsland({ message: "当前环境不支持一键读取剪贴板，请手动粘贴", tone: "warning" });
-        return;
-      }
-      const text = (await navigator.clipboard.readText()).trim();
+      const text = (await readClipboardText()).trim();
       if (!text) {
         emitIsland({ message: "剪贴板为空", tone: "warning", durationMs: 1600 });
         return;
@@ -116,8 +113,12 @@ export function TradersPage() {
       setFormData((prev) => ({ ...prev, unique_code: text }));
       setFormError(null);
       emitIsland({ message: "已从剪贴板填入交易员链接/代码", tone: "success", durationMs: 1800 });
-    } catch {
-      emitIsland({ message: "无法读取剪贴板，请检查权限或手动粘贴", tone: "warning" });
+    } catch (err: any) {
+      if (err?.message === "UNSUPPORTED") {
+        emitIsland({ message: "当前环境不支持一键读取剪贴板，请手动粘贴", tone: "warning" });
+      } else {
+        emitIsland({ message: "无法读取剪贴板，请检查权限或手动粘贴", tone: "warning" });
+      }
     }
   };
 

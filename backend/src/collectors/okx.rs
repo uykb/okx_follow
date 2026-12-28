@@ -643,28 +643,34 @@ impl OKXExchangeAdapter {
     pub async fn verify_orbit_trader(&self, author_id: &str) -> TraderProfileDTO {
         let cfg = self.config.snapshot();
         let url = format!("{}/orbit/user/{}", cfg.okx_base_url, author_id);
-        if let Some(data) = self.scrape_app_state(&url).await {
-            let orbit = &data["appContext"]["initialProps"]["orbit"];
-            let detail = &orbit["authorDetail"];
-            let user_info = &orbit["profileUserInfo"];
-            let nick = detail
-                .get("nickName")
-                .or_else(|| user_info.get("nickName"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("实盘_{}", &author_id[author_id.len().saturating_sub(4)..]));
-            let avatar = detail
-                .get("portrait")
-                .or_else(|| user_info.get("portrait"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            return TraderProfileDTO {
-                unique_code: author_id.to_string(),
-                nick_name: nick,
-                is_valid: true,
-                avatar_url: avatar,
-            };
+        if let Ok(resp) = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(html) = resp.text().await {
+                    let avatar = extract_app_state_json(&html)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|data| {
+                            data["appContext"]["initialProps"]["orbit"]["authorDetail"]
+                                .get("portrait")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        });
+                    if let Some(nick) = extract_orbit_nickname_from_html(&html) {
+                        return TraderProfileDTO {
+                            unique_code: author_id.to_string(),
+                            nick_name: nick,
+                            is_valid: true,
+                            avatar_url: avatar,
+                        };
+                    }
+                }
+            }
         }
 
         if !cfg.okx_api_key.is_empty() {
@@ -911,11 +917,14 @@ impl OKXExchangeAdapter {
                 .map(|a| !a.is_empty())
                 .unwrap_or(false)
             {
+                let (nick, avatar) = self
+                    .try_lookup_lead_trader_nick(&cleaned_code, &format!("带单交易员_{tail}"))
+                    .await;
                 return TraderProfileDTO {
                     unique_code: cleaned_code.clone(),
-                    nick_name: format!("带单交易员_{tail}"),
+                    nick_name: nick,
                     is_valid: true,
-                    avatar_url: None,
+                    avatar_url: avatar,
                 };
             }
         }
@@ -931,11 +940,14 @@ impl OKXExchangeAdapter {
                 .map(|a| !a.is_empty())
                 .unwrap_or(false)
             {
+                let (nick, avatar) = self
+                    .try_lookup_lead_trader_nick(&cleaned_code, &format!("现货带单_{tail}"))
+                    .await;
                 return TraderProfileDTO {
                     unique_code: cleaned_code.clone(),
-                    nick_name: format!("现货带单_{tail}"),
+                    nick_name: nick,
                     is_valid: true,
-                    avatar_url: None,
+                    avatar_url: avatar,
                 };
             }
         }
@@ -975,6 +987,34 @@ impl OKXExchangeAdapter {
             is_valid: false,
             avatar_url: None,
         }
+    }
+
+    async fn try_lookup_lead_trader_nick(
+        &self,
+        code: &str,
+        fallback: &str,
+    ) -> (String, Option<String>) {
+        if let Some(info) = self.lead_traders_cache.read().await.1.get(code).cloned() {
+            let nick = if info.nick_name.is_empty() {
+                fallback.to_string()
+            } else {
+                info.nick_name
+            };
+            return (nick, info.avatar_url);
+        }
+        if let Ok(dir) =
+            tokio::time::timeout(Duration::from_secs(4), self.get_lead_traders_directory()).await
+        {
+            if let Some(info) = dir.get(code) {
+                let nick = if info.nick_name.is_empty() {
+                    fallback.to_string()
+                } else {
+                    info.nick_name.clone()
+                };
+                return (nick, info.avatar_url.clone());
+            }
+        }
+        (fallback.to_string(), None)
     }
 
     pub async fn get_ticker_price(&self, inst_id: &str) -> Option<Decimal> {
@@ -1030,9 +1070,121 @@ fn extract_app_state_json(html: &str) -> Option<&str> {
     None
 }
 
+fn decode_basic_html_entities(raw: &str) -> String {
+    raw.replace("&#x27;", "'")
+        .replace("&#X27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn extract_tag_inner_ascii_ci(html: &str, open_prefix: &str, close_tag: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start_idx = lower.find(open_prefix)?;
+    let gt_rel = lower[start_idx..].find('>')?;
+    let content_start = start_idx + gt_rel + 1;
+    let end_rel = lower[content_start..].find(close_tag)?;
+    Some(html[content_start..content_start + end_rel].to_string())
+}
+
+fn extract_meta_content(html: &str, attr_needle: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<meta") {
+        let tag_start = search_from + rel;
+        let Some(gt_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + gt_rel;
+        let tag_orig = &html[tag_start..=tag_end];
+        let tag_low = &lower[tag_start..=tag_end];
+        search_from = tag_end + 1;
+        if !tag_low.contains(attr_needle) {
+            continue;
+        }
+        let Some(c_idx) = tag_low.find("content=") else {
+            continue;
+        };
+        let after = &tag_orig[c_idx + "content=".len()..];
+        let quote = after.chars().next()?;
+        if quote == '"' || quote == '\'' {
+            let inner = &after[quote.len_utf8()..];
+            if let Some(end) = inner.find(quote) {
+                return Some(inner[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_orbit_profile_title(raw_title: &str) -> Option<String> {
+    let decoded = decode_basic_html_entities(raw_title);
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let nick = if let Some(idx) = lower.find("'s profile") {
+        trimmed[..idx].trim()
+    } else {
+        let idx = trimmed.find("的个人资料")?;
+        trimmed[..idx].trim()
+    };
+    if nick.is_empty()
+        || nick.eq_ignore_ascii_case("okx")
+        || nick == "欧易"
+        || nick.eq_ignore_ascii_case("trade crypto")
+    {
+        return None;
+    }
+    Some(nick.to_string())
+}
+
+fn extract_orbit_nickname_from_html(html: &str) -> Option<String> {
+    // 1. Legacy appState JSON payload
+    if let Some(json_str) = extract_app_state_json(html) {
+        if let Ok(data) = serde_json::from_str::<Value>(json_str) {
+            let orbit = &data["appContext"]["initialProps"]["orbit"];
+            let detail = &orbit["authorDetail"];
+            let user_info = &orbit["profileUserInfo"];
+            if let Some(nick) = detail
+                .get("nickName")
+                .or_else(|| user_info.get("nickName"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(nick);
+            }
+        }
+    }
+
+    // 2. Modern SSR <title>, og:title, or twitter:title metadata
+    for candidate in [
+        extract_tag_inner_ascii_ci(html, "<title", "</title>"),
+        extract_meta_content(html, "property=\"og:title\"")
+            .or_else(|| extract_meta_content(html, "property='og:title'")),
+        extract_meta_content(html, "name=\"twitter:title\"")
+            .or_else(|| extract_meta_content(html, "name='twitter:title'")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(nick) = parse_orbit_profile_title(&candidate) {
+            return Some(nick);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{extract_app_state_json, extract_param_value};
+    use super::{
+        extract_app_state_json, extract_orbit_nickname_from_html, extract_param_value,
+    };
 
     #[test]
     fn test_extract_param_variants() {
@@ -1068,5 +1220,35 @@ mod tests {
 
         let h3 = r#"<html><script id="other">{}</script></html>"#;
         assert_eq!(extract_app_state_json(h3), None);
+    }
+
+    #[test]
+    fn test_extract_orbit_nickname_from_html_variants() {
+        let en = r#"<html><head><title>逍遥散人（元婴中期）&#x27;s Profile | OKX</title></head></html>"#;
+        assert_eq!(
+            extract_orbit_nickname_from_html(en),
+            Some("逍遥散人（元婴中期）".to_string())
+        );
+
+        let zh = r#"<html><head><title>逍遥散人（元婴中期） 的个人资料 | 欧易</title></head></html>"#;
+        assert_eq!(
+            extract_orbit_nickname_from_html(zh),
+            Some("逍遥散人（元婴中期）".to_string())
+        );
+
+        let og = r#"<html><head><meta property="og:title" content="Alice &amp; Bob&#39;s Profile | OKX"/></head></html>"#;
+        assert_eq!(
+            extract_orbit_nickname_from_html(og),
+            Some("Alice & Bob".to_string())
+        );
+
+        let generic = r#"<html><head><title> Trade Crypto Trading Profile | OKX</title></head></html>"#;
+        assert_eq!(extract_orbit_nickname_from_html(generic), None);
+
+        let legacy = r#"<html><script id="appState">{"appContext":{"initialProps":{"orbit":{"authorDetail":{"nickName":"LegacyNick"}}}}}</script></html>"#;
+        assert_eq!(
+            extract_orbit_nickname_from_html(legacy),
+            Some("LegacyNick".to_string())
+        );
     }
 }

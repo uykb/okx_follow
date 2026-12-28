@@ -91,6 +91,7 @@ interface AlertBridgePlugin {
     authToken?: string;
   }): Promise<ApkInstallResult>;
   openExternalUrl(options: { url: string }): Promise<{ opened: boolean }>;
+  readClipboard(): Promise<{ text: string }>;
   addListener(
     eventName: "deepLink",
     listenerFunc: (event: { route: string }) => void
@@ -114,7 +115,7 @@ const AUTO_CHECK_UPDATE_KEY = "okx_auto_check_update";
 const DEVICE_ID_KEY = "okx_device_id";
 
 export const WEB_APP_VERSION =
-  (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.5.1";
+  (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.5.2";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
@@ -715,4 +716,15 @@ export async function openExternalUrl(url: string): Promise<void> {
     }
   }
   window.open(trimmed, "_blank", "noopener,noreferrer");
+}
+
+export async function readClipboardText(): Promise<string> {
+  if (isNativeApp()) {
+    const res = await AlertBridge.readClipboard();
+    return res?.text ?? "";
+  }
+  if (navigator.clipboard?.readText) {
+    return (await navigator.clipboard.readText()) ?? "";
+  }
+  throw new Error("UNSUPPORTED");
 }

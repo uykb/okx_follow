@@ -3,6 +3,7 @@ package com.uykb.okxsentinel;
 import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -978,5 +979,36 @@ public class AlertBridgePlugin extends Plugin {
                 getContext(),
                 Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void readClipboard(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject out = new JSObject();
+            out.put("text", "");
+            call.resolve(out);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                String text = "";
+                if (cm != null && cm.hasPrimaryClip()) {
+                    ClipData clip = cm.getPrimaryClip();
+                    if (clip != null && clip.getItemCount() > 0) {
+                        CharSequence cs = clip.getItemAt(0).coerceToText(activity);
+                        if (cs != null) {
+                            text = cs.toString();
+                        }
+                    }
+                }
+                JSObject out = new JSObject();
+                out.put("text", text);
+                call.resolve(out);
+            } catch (Exception ex) {
+                call.reject("读取剪贴板失败: " + ex.getMessage(), ex);
+            }
+        });
     }
 }
