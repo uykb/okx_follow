@@ -7169,3 +7169,313 @@ async fn test_phase2_local_tp_sl_trigger_closes_position() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_phase3_hyperliquid_parser_and_address_validation() {
+    use okx_sentinel_backend::collectors::hyperliquid::{
+        is_valid_hl_address, parse_clearinghouse_positions, HyperliquidAdapter,
+    };
+    use okx_sentinel_backend::plugins::PluginRegistry;
+
+    assert!(is_valid_hl_address("0x1234567890abcdef1234567890abcdef12345678"));
+    assert!(!is_valid_hl_address("0x1234"));
+    assert!(!is_valid_hl_address("not_an_address"));
+
+    let sample = json!({
+        "assetPositions": [
+            {
+                "position": {
+                    "coin": "HYPE",
+                    "szi": "12.5",
+                    "entryPx": "24.5",
+                    "unrealizedPnl": "31.2",
+                    "leverage": { "type": "cross", "value": 10 }
+                }
+            },
+            {
+                "position": {
+                    "coin": "BTC",
+                    "szi": "-0.1",
+                    "entryPx": "90000",
+                    "unrealizedPnl": "-15.0",
+                    "leverage": { "type": "isolated", "value": 20 }
+                }
+            },
+            {
+                "position": {
+                    "coin": "ETH",
+                    "szi": "0",
+                    "entryPx": "3000"
+                }
+            }
+        ]
+    });
+    let parsed = parse_clearinghouse_positions(&sample);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].inst_id, "HYPE-USDT-SWAP");
+    assert_eq!(parsed[0].pos_side, "long");
+    assert_eq!(parsed[0].sub_pos_id, "hl_HYPE_long");
+    assert_eq!(parsed[1].inst_id, "BTC-USDT-SWAP");
+    assert_eq!(parsed[1].pos_side, "short");
+    assert_eq!(parsed[1].margin_mode, "isolated");
+
+    // Mock Hyperliquid HTTP endpoint
+    let mock_app = axum::Router::new().route(
+        "/info",
+        axum::routing::post(move || {
+            let body = sample.clone();
+            async move { axum::Json(body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let pool = create_pool(&db_path).await.unwrap();
+    let reg = PluginRegistry::new(pool.clone());
+    let adapter = HyperliquidAdapter::new(reg).with_base_url(format!("http://{addr}/info"));
+
+    let live = adapter
+        .get_current_positions("0x1234567890abcdef1234567890abcdef12345678")
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 2);
+
+    server.abort();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase3_webhook_hmac_and_secret_signal_dispatch() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    let body_str = r#"{"source":"tradingview","action":"BUY","symbol":"ETHUSDT.P","price":2000,"signal_id":"tv_001"}"#;
+
+    // 1. Fail-closed when secret not configured -> 403
+    let r_unconf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/signal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body_str))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unconf.status(), StatusCode::FORBIDDEN);
+
+    // 2. Protected /api/v1/traders must STILL require Bearer token -> 401
+    let r_prot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_prot.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Configure webhook secret via plugins API
+    let cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.webhook")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"enabled":true,"config":{"secret":"wh-test-secret","auto_copytrade":false}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+    // 4. Bad signature -> 401
+    let r_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/signal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-sentinel-signature", "sha256=deadbeef")
+                .body(Body::from(body_str))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Valid HMAC-SHA256 accepted -> 202
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"wh-test-secret").unwrap();
+    mac.update(body_str.as_bytes());
+    let sig_hex = hex::encode(mac.finalize().into_bytes());
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/signal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-sentinel-signature", format!("sha256={sig_hex}"))
+                .body(Body::from(body_str))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::ACCEPTED);
+    let ok_json: Value =
+        serde_json::from_slice(&r_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["data"]["inst_id"], "ETH-USDT-SWAP");
+    assert_eq!(ok_json["data"]["event_type"], "OPEN");
+    assert_eq!(ok_json["data"]["duplicate"], false);
+
+    // 6. Duplicate signal_id returns 200 duplicate=true
+    let r_dup = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/webhooks/signal")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-webhook-secret", "wh-test-secret")
+                .body(Body::from(body_str))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status(), StatusCode::OK);
+    let dup_json: Value =
+        serde_json::from_slice(&r_dup.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_json["data"]["duplicate"], true);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_phase3_analytics_overview_and_6d_trader_scoring() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let opened_str = (now - chrono::Duration::hours(6)).to_rfc3339();
+
+    // Add a second losing trader
+    sqlx::query(
+        "INSERT INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES (2, 'default', 'hyperliquid', '0x1111111111111111111111111111111111111111', 'HL_LOSER', 1, 5, ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Trader 1: winning trades with low slippage
+    for (idx, pnl) in [120.0, 80.0, -20.0].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, realized_pnl, created_at, closed_at, updated_at, is_deleted) VALUES ('default', 1, ?1, 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '0.1', '2000', 10, '200', 'closed', ?2, ?3, ?4, ?4, 0)",
+        )
+        .bind(format!("W_{idx}"))
+        .bind(pnl.to_string())
+        .bind(&opened_str)
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO copy_trade_orders (user_id, trader_id, sub_pos_id, action, binance_symbol, side, quantity, slippage_bps, status, raw_response, created_at, updated_at, is_deleted) VALUES ('default', 1, 'W_0', 'OPEN', 'ETHUSDT', 'BUY', '0.1', '2.0', 'FILLED', '{}', ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Trader 2: losing trades with high slippage
+    for (idx, pnl) in [-50.0, -40.0, -30.0].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, realized_pnl, created_at, closed_at, updated_at, is_deleted) VALUES ('default', 2, ?1, 'BTC-USDT-SWAP', 'BTCUSDT', 'short', '0.01', '60000', 10, '600', 'closed', ?2, ?3, ?4, ?4, 0)",
+        )
+        .bind(format!("L_{idx}"))
+        .bind(pnl.to_string())
+        .bind(&opened_str)
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO copy_trade_orders (user_id, trader_id, sub_pos_id, action, binance_symbol, side, quantity, slippage_bps, status, raw_response, created_at, updated_at, is_deleted) VALUES ('default', 2, 'L_0', 'OPEN', 'BTCUSDT', 'SELL', '0.01', '45.0', 'FILLED', '{}', ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state);
+    let admin_tok = login_bearer(&app, "test_password").await;
+
+    let ov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/analytics/overview?days=30")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    let ov: Value =
+        serde_json::from_slice(&ov_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ov["data"]["total_realized_pnl"], 60.0);
+    assert_eq!(ov["data"]["win_trades"], 2);
+    assert_eq!(ov["data"]["loss_trades"], 4);
+    assert_eq!(ov["data"]["symbol_breakdown"].as_array().unwrap().len(), 2);
+
+    let tr_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/analytics/traders?days=30")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tr_resp.status(), StatusCode::OK);
+    let tr: Value =
+        serde_json::from_slice(&tr_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let list = tr["data"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["trader_id"], 1);
+    assert!(
+        list[0]["overall_score"].as_f64().unwrap() > list[1]["overall_score"].as_f64().unwrap()
+    );
+
+    pool.close().await;
+}

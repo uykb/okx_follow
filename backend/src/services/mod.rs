@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod copytrade;
 pub mod detector;
 pub mod locks;

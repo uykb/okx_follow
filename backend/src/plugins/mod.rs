@@ -124,6 +124,39 @@ pub struct PluginRegistry {
     strategy_providers: RwLock<Vec<Arc<dyn StrategyPositionProvider>>>,
 }
 
+fn validate_hyperliquid_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(u) = obj.get("info_url") {
+        let s = u
+            .as_str()
+            .ok_or_else(|| "info_url must be a string".to_string())?
+            .trim();
+        if !s.starts_with("http://") && !s.starts_with("https://") {
+            return Err("info_url must start with http:// or https://".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_webhook_config(cfg: &Value) -> Result<(), String> {
+    let Some(obj) = cfg.as_object() else {
+        return Err("config must be a JSON object".to_string());
+    };
+    if let Some(s) = obj.get("secret") {
+        if !s.is_string() {
+            return Err("secret must be a string".to_string());
+        }
+    }
+    if let Some(a) = obj.get("auto_copytrade") {
+        if !a.is_boolean() {
+            return Err("auto_copytrade must be a boolean".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_adaptive_polling_config(cfg: &Value) -> Result<(), String> {
     let Some(obj) = cfg.as_object() else {
         return Err("config must be a JSON object".to_string());
@@ -231,6 +264,37 @@ impl PluginRegistry {
             },
             default_config: json!({}),
             validator: None,
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "source.hyperliquid".to_string(),
+                kind: PluginKind::SignalSource,
+                name: "Hyperliquid 巨鲸".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "info_url": "https://api.hyperliquid.xyz/info",
+            }),
+            validator: Some(validate_hyperliquid_config),
+        });
+
+        reg.register_descriptor(DescriptorPlugin {
+            meta: PluginMeta {
+                id: "source.webhook".to_string(),
+                kind: PluginKind::SignalSource,
+                name: "Webhook 信号".to_string(),
+                version: "1.0.0".to_string(),
+                default_enabled: true,
+                configurable: true,
+            },
+            default_config: json!({
+                "secret": "",
+                "auto_copytrade": true,
+            }),
+            validator: Some(validate_webhook_config),
         });
 
         reg.register_descriptor(DescriptorPlugin {

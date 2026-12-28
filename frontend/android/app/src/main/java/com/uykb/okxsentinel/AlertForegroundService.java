@@ -521,6 +521,33 @@ public class AlertForegroundService extends Service {
         int notifyId = id > 0L
                 ? (int) (10000L + (id % 50000L))
                 : (int) (10000L + (Math.abs(System.currentTimeMillis()) % 50000L));
+
+        if (isCritical || "warning".equalsIgnoreCase(severity) || "/copytrade".equals(route)) {
+            Intent pauseIntent = new Intent(ctx, AlertActionReceiver.class);
+            pauseIntent.setAction(AlertActionReceiver.ACTION_PAUSE_COPYTRADE);
+            pauseIntent.putExtra(AlertActionReceiver.EXTRA_ALERT_ID, id);
+            pauseIntent.putExtra(AlertActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+            PendingIntent pausePi = PendingIntent.getBroadcast(
+                    ctx,
+                    notifyId + 200000,
+                    pauseIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+            builder.addAction(0, "暂停跟单", pausePi);
+        }
+        if (id > 0L && id < 9000L) {
+            Intent ackIntent = new Intent(ctx, AlertActionReceiver.class);
+            ackIntent.setAction(AlertActionReceiver.ACTION_ACK_ALERT);
+            ackIntent.putExtra(AlertActionReceiver.EXTRA_ALERT_ID, id);
+            ackIntent.putExtra(AlertActionReceiver.EXTRA_NOTIFY_ID, notifyId);
+            PendingIntent ackPi = PendingIntent.getBroadcast(
+                    ctx,
+                    notifyId + 300000,
+                    ackIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+            builder.addAction(0, "已读", ackPi);
+        }
         try {
             NotificationManagerCompat nm = NotificationManagerCompat.from(ctx);
             nm.notify(notifyId, builder.build());

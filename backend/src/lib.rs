@@ -21,6 +21,7 @@ use crate::{
     collectors::{
         binance::{BinanceApi, BinanceFuturesClient},
         binance_ws::BinanceUserStreamHub,
+        hyperliquid::HyperliquidAdapter,
         okx::OKXExchangeAdapter,
         okx_ws::OkxWsClient,
     },
@@ -50,6 +51,7 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub okx: Arc<OKXExchangeAdapter>,
     pub okx_ws: Arc<OkxWsClient>,
+    pub hyperliquid: Arc<HyperliquidAdapter>,
     pub binance: Arc<dyn BinanceApi>,
     pub binance_client: Arc<BinanceFuturesClient>,
     pub notifier: Arc<AppNotifier>,
@@ -95,6 +97,7 @@ impl AppState {
         let notifier = Arc::new(AppNotifier::with_pool(pool.clone()));
         let symbol_locks = Arc::new(SymbolLockRegistry::new());
         let plugins = PluginRegistry::new(pool.clone());
+        let hyperliquid = Arc::new(HyperliquidAdapter::new(plugins.clone()));
         let user_stream = BinanceUserStreamHub::new();
         let risk = Arc::new(RiskEngine::with_plugins(pool.clone(), plugins.clone()));
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
@@ -153,15 +156,18 @@ impl AppState {
             martin.clone(),
         );
         plugins.register_strategy_provider(martin_manager.clone());
-        let sync_service = Arc::new(SyncService::with_config(
-            pool.clone(),
-            config.clone(),
-            okx.clone(),
-            okx_ws.clone(),
-            copytrade.clone(),
-            notifier.clone(),
-            metrics.clone(),
-        ));
+        let sync_service = Arc::new(
+            SyncService::with_config(
+                pool.clone(),
+                config.clone(),
+                okx.clone(),
+                okx_ws.clone(),
+                copytrade.clone(),
+                notifier.clone(),
+                metrics.clone(),
+            )
+            .with_hyperliquid(hyperliquid.clone(), plugins.clone()),
+        );
         let scheduler = Arc::new(Scheduler::with_plugins(
             sync_service.clone(),
             plugins.clone(),
@@ -178,6 +184,7 @@ impl AppState {
             config,
             okx,
             okx_ws,
+            hyperliquid,
             binance,
             binance_client,
             notifier,

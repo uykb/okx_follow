@@ -18,6 +18,8 @@ import {
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
 import { confirmBiometricIfEnabled } from "@/lib/native";
 import { BottomSheet } from "@/components/BottomSheet";
+import { CopyOrdersPanel } from "@/components/copytrade/CopyOrdersPanel";
+import { DeadJobsSheet } from "@/components/copytrade/DeadJobsSheet";
 import { TraderRulesPanel } from "@/components/TraderRulesPanel";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -1107,226 +1109,37 @@ export function CopyTradePage() {
           )}
         </div>
       ) : tab === "pending" ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {loadingPending ? (
-            <div className="md:col-span-2 bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
-              加载挂单队列中...
-            </div>
-          ) : pendingOrders.length === 0 ? (
-            <div className="md:col-span-2 bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm leading-relaxed">
-              暂无剩余挂单记录（优势价位将 100% 市价跟随，劣势价位自动拆半并挂单补均价）。
-            </div>
-          ) : (
-            pendingOrders.map((po) => (
-              <div
-                key={po.id}
-                className="bg-surface rounded-xl border border-surface-border p-4 shadow-sm space-y-3"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono font-extrabold text-base text-gray-900 dark:text-white">
-                        {po.binance_symbol}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold border ${getSideBadgeClass(
-                          po.side === "BUY"
-                        )}`}
-                      >
-                        {po.side} · {po.time_in_force}
-                      </span>
-                    </div>
-                    {po.inst_id && (
-                      <div className="text-[11px] font-mono text-gray-400 mt-0.5">
-                        {po.inst_id}
-                      </div>
-                    )}
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${getPendingStatusClass(
-                      po.status
-                    )}`}
-                  >
-                    {po.status}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5 pt-2.5 border-t border-surface-border text-xs">
-                  <div>
-                    <span className="text-[11px] text-gray-400 block">触发参考价</span>
-                    <span className="font-mono text-gray-700 dark:text-gray-300">
-                      {po.trigger_price}
-                    </span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-[11px] text-gray-400 block">限价挂单价</span>
-                    <span className="font-mono font-bold text-gray-900 dark:text-white">
-                      {po.limit_price}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-[11px] text-gray-400 block">目标 / 市价已成</span>
-                    <span className="font-mono text-gray-800 dark:text-gray-200">
-                      {po.total_target_qty} / {po.filled_market_qty}
-                    </span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-[11px] text-gray-400 block">待补挂单 / 已补齐</span>
-                    <span className="font-mono text-gray-800 dark:text-gray-200">
-                      {po.pending_qty} /{" "}
-                      <span className="text-[#008a52] dark:text-[#00c076] font-semibold">
-                        {po.filled_limit_qty}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-
-                {po.error_message && (
-                  <div className="text-xs text-gray-600 dark:text-gray-300 bg-surface-subtle border border-surface-border rounded-lg p-2 break-words">
-                    {po.error_message}
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-surface-border flex items-center justify-between text-[11px] font-mono text-gray-500 dark:text-gray-400">
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="w-3 h-3 text-gray-400 shrink-0" />
-                    过期 {formatGMT8DateTime(po.expire_at)}
-                  </span>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
+        <CopyOrdersPanel
+          mode="pending"
+          pendingOrders={pendingOrders}
+          orders={orders}
+          loading={loadingPending}
+          getSideBadgeClass={getSideBadgeClass}
+          getPendingStatusClass={getPendingStatusClass}
+          getOrderStatusClass={getOrderStatusClass}
+        />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {loadingOrders ? (
-            <div className="md:col-span-2 bg-surface p-6 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
-              加载审计流水中...
-            </div>
-          ) : orders.length === 0 ? (
-            <div className="md:col-span-2 bg-surface p-8 rounded-xl border border-surface-border text-center text-gray-400 text-sm">
-              暂无执行记录。
-            </div>
-          ) : (
-            orders.map((o) => (
-              <div
-                key={o.id}
-                className="bg-surface rounded-xl border border-surface-border p-4 shadow-sm space-y-2.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                    <span className="font-mono text-xs font-bold text-gray-400">#{o.id}</span>
-                    <span className="px-1.5 py-0.5 rounded text-[11px] font-mono font-bold bg-surface-hover text-gray-800 dark:text-gray-200 border border-surface-border">
-                      {o.action}
-                    </span>
-                    <span className="font-mono font-extrabold text-sm text-gray-900 dark:text-white">
-                      {o.binance_symbol}
-                    </span>
-                  </div>
-                  <span
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${getOrderStatusClass(
-                      o.status
-                    )}`}
-                  >
-                    {o.status}
-                  </span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border text-xs">
-                  <div>
-                    <span className="text-[11px] text-gray-400 block">买卖 / 数量</span>
-                    <span className="font-mono font-semibold text-gray-900 dark:text-white">
-                      {o.side} · {o.quantity}
-                    </span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-[11px] text-gray-400 block">成交均价</span>
-                    <span className="font-mono font-bold text-gray-900 dark:text-white">
-                      {o.price || "-"}
-                    </span>
-                  </div>
-                </div>
-
-                {o.error_message && (
-                  <div className="text-xs text-gray-600 dark:text-gray-300 bg-surface-subtle border border-surface-border rounded-lg p-2.5 break-words leading-relaxed">
-                    {o.error_message}
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-surface-border flex items-center gap-1 text-[11px] font-mono text-gray-500 dark:text-gray-400">
-                  <Clock className="w-3 h-3 text-gray-400 shrink-0" />
-                  <span>{formatGMT8DateTime(o.created_at)}</span>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
+        <CopyOrdersPanel
+          mode="orders"
+          pendingOrders={pendingOrders}
+          orders={orders}
+          loading={loadingOrders}
+          getSideBadgeClass={getSideBadgeClass}
+          getPendingStatusClass={getPendingStatusClass}
+          getOrderStatusClass={getOrderStatusClass}
+        />
       )}
 
-      <BottomSheet
+      <DeadJobsSheet
         open={showDeadJobsSheet}
         onClose={() => setShowDeadJobsSheet(false)}
-        title={`死信队列 (${deadJobs?.length ?? status?.dead_jobs_count ?? 0})`}
-        subtitle="失败超过重试上限的任务可在此重试或忽略。"
-        maxWidthClass="sm:max-w-lg"
-      >
-        {loadingDeadJobs ? (
-          <div className="py-6 text-center text-xs text-gray-400">加载死信任务中...</div>
-        ) : !deadJobs || deadJobs.length === 0 ? (
-          <div className="py-6 text-center text-xs text-gray-400">当前没有待处理的死信任务。</div>
-        ) : (
-          <div className="space-y-3">
-            {deadJobs.map((job) => (
-              <div
-                key={job.id}
-                className="rounded-xl border border-surface-border bg-surface-subtle p-3 space-y-2 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="font-mono font-bold text-gray-500 dark:text-gray-400">
-                      #{job.id}
-                    </span>
-                    <span className="px-1.5 py-0.5 rounded bg-surface border border-surface-border font-mono font-semibold text-gray-800 dark:text-gray-200">
-                      {job.job_type}
-                    </span>
-                    <span className="font-mono text-[11px] text-gray-400">
-                      {job.attempts}/{job.max_attempts} 次
-                    </span>
-                  </div>
-                  <span className="font-mono text-[10px] text-gray-400">
-                    {formatGMT8ShortDate(job.updated_at)}
-                  </span>
-                </div>
-                {job.last_error && (
-                  <p className="font-mono text-[11px] text-[#e11d48] dark:text-[#f6465d] break-all leading-relaxed bg-[#fef1f2] dark:bg-[#f6465d]/10 border border-[#fed4d8] dark:border-[#f6465d]/25 rounded-lg p-2">
-                    {job.last_error}
-                  </p>
-                )}
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    disabled={dismissJobMutation.isPending || retryJobMutation.isPending}
-                    onClick={() => dismissJobMutation.mutate(job.id)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-gray-700 dark:text-gray-200 font-semibold disabled:opacity-50"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>忽略</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={retryJobMutation.isPending || dismissJobMutation.isPending}
-                    onClick={() => retryJobMutation.mutate(job.id)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black font-semibold disabled:opacity-50"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>重试</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </BottomSheet>
+        deadJobs={deadJobs}
+        fallbackCount={status?.dead_jobs_count}
+        loading={loadingDeadJobs}
+        busy={dismissJobMutation.isPending || retryJobMutation.isPending}
+        onRetry={(id) => retryJobMutation.mutate(id)}
+        onDismiss={(id) => dismissJobMutation.mutate(id)}
+      />
 
       <BottomSheet
         open={Boolean(pendingConfirm)}

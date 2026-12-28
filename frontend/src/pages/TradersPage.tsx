@@ -253,7 +253,7 @@ export function TradersPage() {
       <BottomSheet
         open={isModalOpen}
         onClose={() => setIsModalOpen(false)}
-        title="添加 OKX 监控交易员"
+        title="添加监控交易员"
         disabled={createMutation.isPending}
       >
         <div className="space-y-4">
@@ -265,10 +265,33 @@ export function TradersPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { id: "okx", label: "OKX" },
+                  { id: "hyperliquid", label: "Hyperliquid" },
+                ] as const
+              ).map((ex) => (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={() => setFormData({ ...formData, exchange: ex.id })}
+                  className={`py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    formData.exchange === ex.id
+                      ? "bg-black text-white border-black dark:bg-white dark:text-black dark:border-white"
+                      : "bg-surface-subtle text-gray-600 dark:text-gray-300 border-surface-border"
+                  }`}
+                >
+                  {ex.label}
+                </button>
+              ))}
+            </div>
+
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label className="block text-gray-700 dark:text-gray-300 text-xs font-semibold">
-                  OKX 交易员代码 / 主页分享链接 <span className="text-red-500">*</span>
+                  {formData.exchange === "hyperliquid" ? "钱包地址" : "交易员代码 / 链接"}{" "}
+                  <span className="text-red-500">*</span>
                 </label>
                 <button
                   type="button"
@@ -276,13 +299,17 @@ export function TradersPage() {
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surface-subtle hover:bg-surface-hover border border-surface-border text-[11px] font-semibold text-gray-700 dark:text-gray-200 transition-colors active:scale-95"
                 >
                   <ClipboardPaste className="w-3 h-3" />
-                  <span>从剪贴板粘贴</span>
+                  <span>粘贴</span>
                 </button>
               </div>
               <input
                 type="text"
                 required
-                placeholder="支持 uniqueCode、authorId、实盘短链 (oyidl.co) 或 okx:// 链接"
+                placeholder={
+                  formData.exchange === "hyperliquid"
+                    ? "0x..."
+                    : "uniqueCode / authorId / 分享链接"
+                }
                 value={formData.unique_code}
                 onChange={(e) => setFormData({ ...formData, unique_code: e.target.value })}
                 className="w-full px-3 py-2 bg-surface-subtle border border-surface-border rounded-lg text-gray-900 dark:text-white font-mono text-xs placeholder:text-gray-400 dark:placeholder:text-gray-500 focus:outline-none focus:border-black dark:focus:border-white transition-colors"

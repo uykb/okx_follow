@@ -1,4 +1,5 @@
 import {
+  AnalyticsOverview,
   AppAlertsResponse,
   AppSnapshot,
   AppUpdateInfo,
@@ -33,6 +34,7 @@ import {
   TraderCopyRule,
   TraderCreatePayload,
   TraderPositionsData,
+  TraderScoreCard,
   TraderUpdatePayload,
 } from "@/types";
 
@@ -698,4 +700,10 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+
+  getAnalyticsOverview: (days = 30) =>
+    request<AnalyticsOverview>(`/api/v1/analytics/overview?days=${days}`),
+
+  getTraderScores: (days = 30) =>
+    request<TraderScoreCard[]>(`/api/v1/analytics/traders?days=${days}`),
 };

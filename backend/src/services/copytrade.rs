@@ -469,7 +469,14 @@ impl CopyTradeService {
         if !self.is_trader_target(trader_unique_code) {
             return;
         }
+        self.process_event_inner(event, trader_name).await;
+    }
 
+    pub async fn process_webhook_event(&self, event: &PositionEvent, trader_name: &str) {
+        self.process_event_inner(event, trader_name).await;
+    }
+
+    async fn process_event_inner(&self, event: &PositionEvent, trader_name: &str) {
         let binance_symbol = Self::convert_okx_inst_to_binance_with_aliases(
             &event.inst_id,
             &self.config.snapshot().stock_token_aliases,

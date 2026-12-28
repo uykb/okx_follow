@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod auth;
 pub mod copytrade;
 pub mod martin;
@@ -6,6 +7,7 @@ pub mod plugins;
 pub mod positions;
 pub mod system;
 pub mod traders;
+pub mod webhooks;
 
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
@@ -211,6 +213,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(martin::router())
         .merge(system::router())
         .merge(plugins::router())
+        .merge(analytics::router())
         .merge(auth::audit_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -221,7 +224,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(root_status))
         .route("/health", get(health_check))
         .nest("/api/auth", auth::router())
-        .nest("/api/v1", protected_v1)
+        .nest("/api/v1", webhooks::public_router().merge(protected_v1))
         .layer(compression)
         .layer(cors)
         .layer(TraceLayer::new_for_http())

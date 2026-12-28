@@ -64,6 +64,9 @@ const SettingsPage = lazy(() =>
 const MartinPage = lazy(() =>
   import("@/pages/MartinPage").then((m) => ({ default: m.MartinPage }))
 );
+const AnalyticsPage = lazy(() =>
+  import("@/pages/AnalyticsPage").then((m) => ({ default: m.AnalyticsPage }))
+);
 
 function RouteLoadingFallback() {
   return (
@@ -533,6 +536,7 @@ function AppRoutesShell() {
                 <Route path="/traders" element={<TradersPage />} />
                 <Route path="/positions" element={<PositionsPage />} />
                 <Route path="/logs" element={<LogsPage />} />
+                <Route path="/analytics" element={<AnalyticsPage />} />
               </Route>
               <Route path="/copytrade" element={<CopyTradePage />} />
               <Route path="/alerts" element={<AlertsPage />} />

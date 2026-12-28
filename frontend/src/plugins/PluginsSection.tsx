@@ -79,6 +79,8 @@ export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
         payload[f.key] = num;
       } else if (f.type === "boolean") {
         payload[f.key] = Boolean(raw);
+      } else if (f.type === "string") {
+        payload[f.key] = String(raw ?? "").trim();
       } else if (f.type === "string_list") {
         payload[f.key] = String(raw || "")
           .split(/[,\s]+/)
@@ -171,7 +173,9 @@ export function PluginsSection({ open, onToggle }: PluginsSectionProps) {
                           <div
                             key={f.key}
                             className={
-                              f.type === "string_list" ? "col-span-2 space-y-1" : "space-y-1"
+                              f.type === "string_list" || f.type === "string"
+                                ? "col-span-2 space-y-1"
+                                : "space-y-1"
                             }
                           >
                             <label className="text-[11px] text-gray-500 dark:text-gray-400 block">

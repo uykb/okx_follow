@@ -72,13 +72,23 @@ async fn create_trader(
         ));
     }
 
-    let profile = state.okx.verify_trader(&payload.unique_code).await;
+    let exchange_norm = payload.exchange.trim().to_ascii_lowercase();
+    let profile = match exchange_norm.as_str() {
+        "okx" => state.okx.verify_trader(&payload.unique_code).await,
+        "hyperliquid" => state.hyperliquid.verify_address(&payload.unique_code).await,
+        other => {
+            return Err(AppError::bad_request(
+                42200,
+                format!("Unsupported exchange '{other}' (expected 'okx' or 'hyperliquid')"),
+            ));
+        }
+    };
     if !profile.is_valid {
         return Err(AppError::bad_request(
             40002,
             format!(
                 "Trader '{}' verification failed on {}",
-                payload.unique_code, payload.exchange
+                payload.unique_code, exchange_norm
             ),
         ));
     }
@@ -86,7 +96,7 @@ async fn create_trader(
     let existing: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM monitored_traders WHERE exchange = ?1 AND unique_code = ?2 AND is_deleted = 0 LIMIT 1",
     )
-    .bind(&payload.exchange)
+    .bind(&exchange_norm)
     .bind(&profile.unique_code)
     .fetch_optional(&state.pool)
     .await?;
@@ -94,7 +104,7 @@ async fn create_trader(
     if existing.is_some() {
         return Err(AppError::conflict(format!(
             "Trader '{}' already registered on exchange '{}'",
-            profile.unique_code, payload.exchange
+            profile.unique_code, exchange_norm
         )));
     }
 
@@ -120,7 +130,7 @@ async fn create_trader(
         ) RETURNING *
         "#,
     )
-    .bind(&payload.exchange)
+    .bind(&exchange_norm)
     .bind(&profile.unique_code)
     .bind(&nick_name)
     .bind(poll_interval)

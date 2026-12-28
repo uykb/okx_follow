@@ -1,4 +1,4 @@
-export type PluginFieldType = "number" | "select" | "boolean" | "string_list";
+export type PluginFieldType = "number" | "select" | "boolean" | "string" | "string_list";
 
 export interface PluginFieldSchema {
   key: string;
@@ -105,6 +105,25 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
       step: "0.1",
       min: 0.1,
       max: 50,
+    },
+  ],
+  "source.hyperliquid": [
+    {
+      key: "info_url",
+      label: "Info URL",
+      type: "string",
+    },
+  ],
+  "source.webhook": [
+    {
+      key: "secret",
+      label: "签名密钥",
+      type: "string",
+    },
+    {
+      key: "auto_copytrade",
+      label: "自动跟单",
+      type: "boolean",
     },
   ],
 };

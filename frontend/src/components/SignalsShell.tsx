@@ -2,7 +2,7 @@ import { Link, Outlet, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
-import { Bell, LineChart, Users } from "lucide-react";
+import { BarChart3, Bell, LineChart, Users } from "lucide-react";
 
 interface SignalsTab {
   href: string;
@@ -33,6 +33,7 @@ export function SignalsShell({ children }: { children?: React.ReactNode }) {
     { href: "/positions", label: "实时持仓", icon: LineChart, count: positionsCount },
     { href: "/traders", label: "交易员", icon: Users, count: tradersCount },
     { href: "/logs", label: "推送流水", icon: Bell },
+    { href: "/analytics", label: "归因", icon: BarChart3 },
   ];
 
   return (

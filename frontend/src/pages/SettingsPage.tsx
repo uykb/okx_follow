@@ -28,6 +28,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, buildApiUrl } from "@/lib/api";
+import { DiagnosticsSection } from "@/components/settings/DiagnosticsSection";
+import { SessionsSection } from "@/components/settings/SessionsSection";
 import { PluginsSection } from "@/plugins/PluginsSection";
 import { useAppActive } from "@/lib/appVisibility";
 import { formatGMT8DateTime } from "@/lib/date";
@@ -1492,148 +1494,22 @@ export function SettingsPage() {
       </SettingsSection>
 
       {/* 2.7 System Diagnostics & R2 Backup */}
-      <SettingsSection
-        icon={<Database className="w-4 h-4" />}
-        title="系统诊断与 R2 备份"
+      <DiagnosticsSection
         open={Boolean(openSections.diagnostics)}
         onToggle={() => toggleSection("diagnostics")}
-        badge={
-          <span className="text-[10px] font-mono text-gray-400">
-            {diagnostics?.r2_backup?.enabled
-              ? `R2 · ${diagnostics.r2_backup.sync_count}`
-              : "R2 未启"}
-          </span>
-        }
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs text-gray-500 dark:text-gray-400">服务运行状态与存储快照</span>
-          <button
-            type="button"
-            disabled={fetchingDiagnostics}
-            onClick={() => void refetchDiagnostics()}
-            className="p-1.5 rounded-lg border border-surface-border bg-surface-subtle hover:bg-surface-hover text-gray-600 dark:text-gray-300"
-            aria-label="刷新系统诊断"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${fetchingDiagnostics ? "animate-spin" : ""}`} />
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[11px] text-gray-400 block">运行时长</span>
-            <span className="font-mono font-bold text-gray-900 dark:text-white">
-              {diagnostics ? formatUptime(diagnostics.uptime_sec) : "-"}
-            </span>
-          </div>
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[11px] text-gray-400 block">OKX WS</span>
-            <span
-              className={`font-semibold ${
-                diagnostics?.okx_ws?.connected
-                  ? "text-[#008a52] dark:text-[#00c076]"
-                  : "text-gray-500 dark:text-gray-400"
-              }`}
-            >
-              {diagnostics?.okx_ws
-                ? diagnostics.okx_ws.connected
-                  ? `在线 (${diagnostics.okx_ws.subscribed_count})`
-                  : "未连接"
-                : "-"}
-            </span>
-          </div>
-          <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5">
-            <span className="text-[11px] text-gray-400 block">R2 备份</span>
-            <span className="font-mono font-semibold text-gray-900 dark:text-white">
-              {diagnostics?.r2_backup?.enabled
-                ? `已同步 ${diagnostics.r2_backup.sync_count} 次`
-                : "未启用"}
-            </span>
-          </div>
-        </div>
-
-        {diagnostics?.db_counts && (
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 text-[11px] font-mono">
-            {[
-              { label: "提醒", val: diagnostics.db_counts.app_notifications },
-              { label: "事件", val: diagnostics.db_counts.position_events },
-              { label: "跟单仓", val: diagnostics.db_counts.copy_trade_positions },
-              { label: "待补", val: diagnostics.db_counts.outbox_pending },
-              { label: "死信", val: diagnostics.db_counts.outbox_dead },
-              { label: "会话", val: diagnostics.db_counts.active_sessions },
-            ].map((item) => (
-              <div
-                key={item.label}
-                className="rounded-lg bg-surface-subtle border border-surface-border px-2 py-1.5 text-center"
-              >
-                <div className="text-[10px] text-gray-400">{item.label}</div>
-                <div className="font-bold text-gray-900 dark:text-white">{item.val}</div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {diagnostics?.r2_backup?.last_sync_at && (
-          <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-            上次备份：{formatGMT8DateTime(diagnostics.r2_backup.last_sync_at)} ·{" "}
-            {formatBytes(diagnostics.r2_backup.last_sync_bytes)}
-          </div>
-        )}
-
-        {diagnostics?.r2_backup?.conflict_detected && (
-          <div className="rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/40 px-3 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-2">
-            <div className="flex items-start gap-2 font-bold">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-              <span>检测到 R2 数据库存在外部手工修改冲突 (HTTP 412)</span>
-            </div>
-            <p className="text-[11px] leading-relaxed">
-              为保护您手动上传的 app.db 不被覆盖，自动上传已暂停。若要加载远端最新库请重启 Koyeb 容器；若确定保留当前内存状态可点击下方强制覆写。
-            </p>
-            <button
-              type="button"
-              onClick={() => setConfirmForceOverwriteR2(true)}
-              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold"
-            >
-              强制覆写 R2
-            </button>
-          </div>
-        )}
-
-        {diagnostics?.r2_backup?.last_error && (
-          <div className="rounded-xl bg-[#fef1f2] dark:bg-[#f6465d]/12 border border-[#fed4d8] dark:border-[#f6465d]/30 px-3 py-2 text-[11px] font-mono text-[#e11d48] dark:text-[#f6465d] break-all">
-            R2 错误: {diagnostics.r2_backup.last_error}
-          </div>
-        )}
-
-        {native && diagSummary && (
-          <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-            本机日志：{diagSummary.logLines} 行 · 崩溃记录：{diagSummary.crashCount}
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={manualBackupMutation.isPending}
-            onClick={() => manualBackupMutation.mutate(false)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
-          >
-            <CloudUpload className={`w-3.5 h-3.5 ${manualBackupMutation.isPending ? "animate-pulse" : ""}`} />
-            <span>{manualBackupMutation.isPending ? "同步中..." : "立即同步 R2"}</span>
-          </button>
-
-          {native && (
-            <button
-              type="button"
-              disabled={exportingDiag}
-              onClick={() => void handleExportDiagnostics()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-800 dark:text-gray-100 transition-colors disabled:opacity-50"
-            >
-              <FileDown className="w-3.5 h-3.5" />
-              <span>{exportingDiag ? "导出中..." : "导出诊断日志"}</span>
-            </button>
-          )}
-        </div>
-      </SettingsSection>
+        native={native}
+        diagnostics={diagnostics}
+        fetchingDiagnostics={fetchingDiagnostics}
+        onRefresh={() => void refetchDiagnostics()}
+        diagSummary={diagSummary}
+        manualBackupPending={manualBackupMutation.isPending}
+        onManualBackup={() => manualBackupMutation.mutate(false)}
+        onConfirmForceOverwrite={() => setConfirmForceOverwriteR2(true)}
+        exportingDiag={exportingDiag}
+        onExportDiagnostics={() => void handleExportDiagnostics()}
+        formatUptime={formatUptime}
+        formatBytes={formatBytes}
+      />
 
       {/* 3. Security & Privacy */}
       <SettingsSection
@@ -1704,73 +1580,16 @@ export function SettingsPage() {
       </SettingsSection>
 
       {/* 4. Logged-in Devices */}
-      <SettingsSection
-        icon={<Smartphone className="w-4 h-4" />}
-        title="已登录设备"
+      <SessionsSection
         open={Boolean(openSections.sessions)}
         onToggle={() => toggleSection("sessions")}
-        badge={
-          <span className="text-[10px] font-mono text-gray-400">{sessions.length} 台</span>
-        }
-      >
-        {otherSessionsCount > 0 && (
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={() => setConfirmLogoutOthers(true)}
-              className="text-xs font-semibold text-[#e11d48] dark:text-[#f6465d] hover:underline"
-            >
-              下线其他设备
-            </button>
-          </div>
-        )}
-
-        {loadingSessions ? (
-          <div className="text-xs text-gray-400 py-3">加载设备列表中...</div>
-        ) : sessions.length === 0 ? (
-          <div className="text-xs text-gray-400 py-3">暂无会话记录</div>
-        ) : (
-          <div className="divide-y divide-surface-border">
-            {sessions.map((s) => (
-              <div key={s.id} className="py-2.5 flex items-center justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-bold text-gray-900 dark:text-white truncate">
-                      {s.device_name || s.platform || "未知设备"}
-                    </span>
-                    {s.is_current && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-bold">
-                        当前设备
-                      </span>
-                    )}
-                    {s.platform && (
-                      <span className="px-1.5 py-0.5 rounded bg-surface-subtle border border-surface-border text-[10px] font-mono text-gray-500 dark:text-gray-400">
-                        {s.platform}
-                        {s.app_version ? ` v${s.app_version}` : ""}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400">
-                    {s.ip_addr || "-"} · 最近活跃 {formatGMT8DateTime(s.last_seen_at || s.created_at)}
-                  </div>
-                </div>
-                {!s.is_current && (
-                  <button
-                    type="button"
-                    disabled={revokeSessionMutation.isPending}
-                    onClick={() => revokeSessionMutation.mutate(s.id)}
-                    className="p-1.5 rounded-lg text-gray-400 hover:text-[#e11d48] dark:hover:text-[#f6465d] hover:bg-red-50 dark:hover:bg-[#f6465d]/12 transition-colors shrink-0"
-                    title="下线该设备"
-                    aria-label="下线该设备"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </SettingsSection>
+        sessions={sessions}
+        loading={loadingSessions}
+        otherSessionsCount={otherSessionsCount}
+        revokePending={revokeSessionMutation.isPending}
+        onRevoke={(id) => revokeSessionMutation.mutate(id)}
+        onConfirmLogoutOthers={() => setConfirmLogoutOthers(true)}
+      />
 
       {/* 5. Version & Update Check */}
       <SettingsSection

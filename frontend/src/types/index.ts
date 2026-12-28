@@ -683,3 +683,59 @@ export interface PluginUpdatePayload {
   enabled?: boolean;
   config?: Record<string, any>;
 }
+
+export interface DailyPnlPoint {
+  date: string;
+  pnl: number;
+  trades: number;
+}
+
+export interface SymbolAttribution {
+  symbol: string;
+  trades: number;
+  win_rate_pct: number;
+  realized_pnl: number;
+  avg_slippage_bps: number;
+}
+
+export interface AnalyticsOverview {
+  days: number;
+  total_realized_pnl: number;
+  win_trades: number;
+  loss_trades: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  avg_slippage_bps: number;
+  p50_slippage_bps: number;
+  p95_slippage_bps: number;
+  filled_orders: number;
+  skipped_orders: number;
+  failed_orders: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  daily_pnl: DailyPnlPoint[];
+  symbol_breakdown: SymbolAttribution[];
+}
+
+export interface TraderDimensionScores {
+  win_rate: number;
+  profit_factor: number;
+  stability: number;
+  slippage_friendliness: number;
+  holding_discipline: number;
+  activity: number;
+}
+
+export interface TraderScoreCard {
+  trader_id: number;
+  exchange: string;
+  nick_name: string;
+  unique_code: string;
+  overall_score: number;
+  dimensions: TraderDimensionScores;
+  trades_count: number;
+  open_positions: number;
+  realized_pnl: number;
+  win_rate_pct: number;
+  avg_slippage_bps: number;
+}
