@@ -1,72 +1,87 @@
 # OKX Sentinel
 
-基于 **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2 快照)** 纯后端 API（`debian:bookworm-slim`）与 **React 18 + Capacitor 7 独立 Android APK** 构建的 OKX 交易员信号监控、本机实时告警、币安 USDⓈ-M 合约自动跟单与 `HYPEUSDT` 马丁网格系统（`v0.7.0`）。
+A headless trading backend built with **Rust (Axum + Tokio + SQLx/SQLite WAL + Cloudflare R2)** and a standalone **React 18 + Capacitor 7 Android APK** for multi-venue signal tracking, real-time native alerts, automated copy-trading, and multi-slot Martingale grid strategies (`v0.7.0`).
 
-## 核心能力
+## Core Capabilities
 
-- **Level 0 单变量启动 + 明文 SQLite 配置热更新**：Koyeb 生产环境仅需配置 **1 个环境变量 `SENTINEL_BOOT`**（`okxs1:<base64url>`，含 R2 连接信息）；管理员口令（PBKDF2-SHA256）、OKX/币安凭证、跟单策略与别名映射全部持久化在 R2 `app.db` 的 `runtime_configs` 表中，支持 App 内热更新、`If-Match: ETag` 防覆盖保护及滚动发布初始指纹防误报。
-- **高可靠信号采集与共享推送**：OKX REST 按交易员加锁轮询（无变化跳过空写事务 + 30s 节流 `last_polled_at`），OKX Public WS 实时价缓存（自动退订清理）；后端共享 K 线中心与 `ETag`/`304` 协商缓存，全站响应启用 gzip 压缩（自动排除 SSE）。
-- **跟单规则、风控与补偿队列**：`copy_rules` 方向/黑白名单过滤（`REDUCE`/`CLOSE` 豁免）；有利价市价全跟、不利价市价+限价拆单；4 层防漏平、人工暂停/连败熔断及 `outbox_jobs` 死信队列 retry/dismiss。
-- **`HYPEUSDT` 马丁网格（双向隔离）**：首仓余额 `6%`（下限 `6 USDT`）Maker 挂单超时回退市价，建仓后布置 9 层安全买单与均价 `+0.80%` 全额止盈单；`martin_` 与 `okx_` 前缀严格隔离，合并 5s REST 轮询（权重减半），支持生物识别保护一键全平。
-- **Android 15 后台保活与应用内自动更新**：`specialUse` 前台服务（`IMPORTANCE_MIN` 静默保活通道）+ `WorkManager` 15 分钟兜底巡检 + `BootReceiver` / `onTimeout` / HTTP 401 主动通知；Keystore AES-GCM 凭证加密、生物识别锁、防截屏（`FLAG_SECURE`）、原生 `SplashScreen` 适配与 SHA-256 强制校验的 GitHub Release 应用内更新。
+- **Multi-Source Signal Tracking**: Native tracking for **OKX** copy traders (with SSR nickname auto-detection), **Binance Futures Lead** (`auto` mode supporting both public positions and hidden-position `order-history` + `position-history` Shadow Ledger inference with drift fail-closed protection, canonical `v2|` order fingerprints, `lastTradeTime` gating, and rate-limit backoff), **Hyperliquid** whale wallets, and **TradingView / custom Webhooks**. Features adaptive polling (`burst` / `normal` / `eco`), recyclable trader slot numbers (`slot_no`), and initial baseline alert suppression so pre-existing positions never spam false `OPEN` notifications.
+- **Seamless Signal-to-CopyTrade Engine**: One-tap target picker strip inside CopyTrade, bidirectional `Follow / Following` controls on trader cards, per-trader rule overrides (`multiplier`, `direction`, `reverse copy`, local `TP/SL`, symbol whitelist/blacklist), and source attribution tags on every position and order. Limit-order fills run over the **Binance User Data Stream** in real time; a unified symbol normalizer (`services/symbols.rs`) handles `1000x` / `k-` prefixes, Webhook suffixes (`-PERP`, `:USDT`, `USDC`, `USD`), and stock-token aliases.
+- **Multi-Venue Execution Router & 3D Risk Guards**: Configurable `ExecutionRouter` supporting **Binance USDⓈ-M Futures** (One-Way & Hedge Mode), **OKX Swap**, and **Hyperliquid**, with non-Binance close routing and pre-check bypass. Hard risk guards enforce **Martingale/copy-trade conflict protection**, **per-symbol & total exposure caps**, and **daily loss circuit breakers**, backed by 4-layer exchange-aware orphan reconciliation and an `outbox_jobs` dead-letter queue with retry/dismiss controls.
+- **Multi-Slot Martingale Grid & Backtest Sandbox**: Manage multiple isolated symbol slots (`martin_` prefix strictly separated from copy-trading) with full create/edit/delete support, live K-line charting with overlaid grid/TP/alert lines, a Rust historical K-line backtest engine, and biometric-protected emergency close.
+- **Modular 3-Tier Plugin Architecture**: Backed by `PluginRegistry` (`runtime_configs["plugins.registry"]`) with explicit `core` and `ui_scope` metadata separating **Core** always-on capabilities (`source.okx`, `source.binance_lead`, `source.hyperliquid`, `scheduler.adaptive_polling`, `risk.local_tpsl_monitor`, `venue.binance_futures`), **Domain** modules mounted directly in their business sheets (`risk.*`, `backup.r2_pitr`), and **Optional Extensions** (`source.webhook`, `sentinel.*`, `venue.{router,okx_swap,hyperliquid}`) rendered via a shared `<PluginSchemaForm />`.
+- **Analytics, Sentinels & Resilience**: 6D trader quantitative scoring, daily PnL, slippage/latency attribution (`P50`/`P95`), unified **Alerts Hub** (`Messages / Price Alerts / Funding Radar`), Level-0 single-env **`SENTINEL_BOOT`** startup with hot-reloadable SQLite `runtime_configs`, **R2 gzip-compressed versioned PITR snapshots** with one-click rollback and `If-Match` ETag conflict guard, plus foreground **SSE `state_delta`** incremental sync.
+- **Android 15 Native Experience**: `specialUse` foreground keep-alive service (`IMPORTANCE_MIN` silent channel), `WorkManager` 15-minute watchdog, Home Screen Widget and quick-pause notification action, native clipboard paste bridge, Keystore AES-GCM token storage, Biometric app/action lock, `FLAG_SECURE` privacy screen, and SHA-256 verified GitHub Release in-app APK updater.
 
-## 目录结构
+## Project Structure
 
 ```text
 OKXgd/
-├── .env.example                       # 环境变量模板（严禁提交真实 .env）
-├── Dockerfile                         # 两阶段纯 Rust + debian:bookworm-slim
+├── .env.example                       # Environment template (never commit real .env)
+├── Dockerfile                         # Two-stage Rust + debian:bookworm-slim build
 ├── .github/workflows/
 │   ├── backend-ci.yml                 # cargo clippy + cargo test
-│   └── android-apk.yml                # Gradle 缓存 + 单元测试 + Release 强签名构建
+│   └── android-apk.yml                # Gradle cache + unit tests + signed Release APK
 ├── backend/src/
 │   ├── main.rs / lib.rs / config.rs / config_store.rs / scheduler.rs / models/
-│   ├── db/mod.rs                      # SQLite WAL 每连接 PRAGMA、复合索引、PASSIVE checkpoint
-│   ├── api/                           # mod / auth (Bearer) / traders / positions / copytrade / martin / notifications / system
-│   ├── collectors/                    # okx (无 regex) / okx_ws / binance / binance_ws / limiter
-│   └── services/                      # sync / detector / copytrade / martin / pending / r2_backup / risk / rules / outbox / locks / metrics / notifier
+│   ├── db/mod.rs                      # SQLite WAL per-connection PRAGMAs, 21 tables, indexes
+│   ├── plugins/                       # mod.rs (PluginRegistry + tiers) / risk_guards.rs
+│   ├── api/                           # auth / traders / positions / copytrade / martin / webhooks / analytics / sentinels / notifications / plugins / system
+│   ├── collectors/                    # okx / okx_ws / binance / binance_lead / binance_ws / binance_user_stream / hyperliquid / limiter
+│   └── services/                      # sync / detector / symbols / copytrade / execution_router / martin / martin_manager / martin_backtest / analytics / sentinels / pending / r2_backup / risk / rules / outbox / locks / metrics / notifier
 └── frontend/
-    ├── capacitor.config.ts            # Capacitor 7 配置 (com.uykb.okxsentinel)
-    ├── android/                       # Android 15 原生工程 (specialUse FGS / WorkManager / Biometric / Updater)
-    └── src/                           # App (ErrorBoundary + Lazy routes) / pages/ / components/ / lib/
+    ├── capacitor.config.ts            # Capacitor 7 config (com.uykb.okxsentinel)
+    ├── android/                       # Android 15 native project (FGS / Watchdog / Widget / Biometric / Updater)
+    └── src/
+        ├── App.tsx / pages/           # Dashboard, Signals (Positions/Traders/Logs/Analytics), CopyTrade, Martin, Alerts, Settings
+        ├── plugins/                   # registry.ts / PluginSchemaForm.tsx / PluginsSection.tsx
+        ├── components/                # copytrade/ / settings/ / motion/ / Martin & PriceAlert sheets
+        └── lib/                       # api / useStateDeltaSync / queryCache / native / date / theme
 ```
 
-## 核心 API
+## Core API Endpoints
 
-| 路径 | 权限 | 说明 |
+| Path | Auth | Description |
 | :--- | :--- | :--- |
-| `GET /` · `GET /health` | 公开 | 服务状态、版本、`public_ip` 与 `data.r2_backup` |
-| `POST /api/auth/login` · `bootstrap` · `logout` · `GET /me` | 公开 / Bearer | 管理员 Bearer 会话与首次启动初始化 |
-| `GET /api/v1/auth/sessions` · `DELETE /:id` · `POST /auth/logout-all` | Bearer | 多设备会话管理 |
-| `GET /api/v1/app/snapshot` | Bearer | 首页聚合快照 |
-| `GET / DELETE /api/v1/alerts` · `DELETE /:id` · `POST /read` · `/:id/ack` · `/test` · `GET /stream` | Bearer | 告警中心、单删/清理、已读/确认与 SSE 实时推送 |
-| `GET / PUT /api/v1/settings` · `GET / PUT /api/v1/system/config` | Bearer | 运行期设置、交易所 API 凭证与策略热更新 |
-| `GET /api/v1/system/app-update` · `/download` · `diagnostics` · `POST /backup` | Bearer | 应用内 APK 更新发现/流式代理、诊断与手动 R2 备份 |
-| `GET / POST /api/v1/traders` · `PATCH / DELETE /:id` · `POST /:id/sync` | Bearer | 监控交易员管理 |
-| `GET /api/v1/traders/:id/positions` · `GET /api/v1/notifications` | Bearer | 实时持仓与推送流水 |
-| `GET /api/v1/copytrade/{status,positions,orders,pending-orders,risk,jobs/dead}` | Bearer | 跟单状态、仓位、挂单、风控与死信队列 |
-| `POST /api/v1/copytrade/risk/{pause,resume,reset-circuit}` · `POST /emergency-close` | Bearer | 暂停/恢复、解除熔断与紧急全平 |
-| `GET / PUT /api/v1/copytrade/rules` · `POST /jobs/:id/retry` · `DELETE /jobs/:id` | Bearer | 跟单规则与死信任务重试/忽略 |
-| `GET /api/v1/martin/{state,klines,kline-stream}` · `POST /{pause,resume,emergency-close}` | Bearer | 马丁状态、K 线、SSE 流与控制 |
+| `GET /` · `GET /health` | Public | Service status, version, `public_ip`, and `r2_backup` state |
+| `POST /api/auth/login` · `bootstrap` · `logout` · `GET /me` | Public / Bearer | Admin Bearer auth and first-run bootstrap |
+| `GET /api/v1/auth/sessions` · `DELETE /:id` · `POST /auth/logout-all` | Bearer | Multi-device session management |
+| `GET /api/v1/app/snapshot` | Bearer | Aggregated dashboard snapshot |
+| `GET / DELETE /api/v1/alerts` · `DELETE /:id` · `POST /read` · `/:id/ack` · `/test` · `GET /stream` | Bearer | Alerts center, cleanup, read/ack, and SSE stream (`include_deltas=true`) |
+| `GET / POST /api/v1/price-alerts` · `DELETE /:id` · `GET /api/v1/funding-rates` | Bearer | Price alerts CRUD and extreme funding rate radar |
+| `GET / PUT /api/v1/settings` · `GET / PUT /api/v1/system/config` · `POST /test-exchange` | Bearer | Runtime settings, API credentials hot-reload, and connectivity test |
+| `GET /api/v1/system/diagnostics` · `POST /backup` · `GET /backups` · `POST /backups/rollback` | Bearer | System diagnostics, manual R2 sync, and gzip PITR rollback |
+| `GET /api/v1/system/app-update` · `/download` | Bearer | GitHub Release APK discovery and streaming proxy |
+| `GET /api/v1/plugins` · `PUT /api/v1/plugins/:id` | Bearer | Modular plugin registry with Core protection |
+| `GET /api/v1/execution/venues` · `POST /api/v1/execution/route-preview` | Bearer | Execution venue status and route preview |
+| `GET / POST /api/v1/traders` · `PATCH / DELETE /:id` · `POST /:id/sync` | Bearer | Monitored trader management with `is_copy_target` and `copy_rule` |
+| `GET /api/v1/traders/:id/positions` · `GET /api/v1/notifications` | Bearer | Live/shadow positions and signal event logs |
+| `POST /api/v1/webhooks/signal` | Secret / HMAC | External signal ingestion (TradingView / custom webhooks) |
+| `GET /api/v1/analytics/overview` · `GET /api/v1/analytics/traders` | Bearer | Attribution overview, latency percentiles, and 6D trader scores |
+| `GET /api/v1/copytrade/{status,positions,orders,pending-orders,risk,jobs/dead}` | Bearer | CopyTrade telemetry, positions with source attribution, pending orders, and DLQ |
+| `PUT /api/v1/copytrade/targets/:trader_id` | Bearer | One-tap toggle of a monitored trader as a copy-trade target |
+| `GET / PUT /api/v1/copytrade/rules` · `GET /trader-rules` · `PUT / DELETE /trader-rules/:trader_id` | Bearer | Global and per-trader copy-trading rules |
+| `POST /api/v1/copytrade/risk/{pause,resume,reset-circuit}` · `POST /emergency-close` · `/jobs/:id/{retry,dismiss}` | Bearer | Pause/resume, circuit reset, emergency close, and outbox job control |
+| `GET /api/v1/martin/{state,klines,kline-stream}` · `POST /{pause,resume,emergency-close}` | Bearer | Martingale live state, K-lines, SSE stream, and controls |
+| `GET / POST /api/v1/martin/slots` · `PUT / DELETE /slots/:slot_id` · `POST /backtest` | Bearer | Multi-slot Martingale management and historical K-line backtest sandbox |
 
-## 本地开发与测试
+## Local Development & Testing
 
 ```bash
-# 后端
-cargo test --manifest-path backend/Cargo.toml
+# Backend checks and full test suite
 cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path backend/Cargo.toml
 
-# 前端与 Capacitor 同步
+# Frontend production build and Capacitor Android sync
 npm --prefix frontend run build
-npx --prefix frontend cap sync android
+cd frontend && npx cap sync android
 
-# Android 单元测试
+# Android unit tests
 cd frontend/android && ./gradlew testDebugUnitTest
 ```
 
-## 部署（Koyeb + Cloudflare R2 + Android APK）
+## Deployment (Koyeb + Cloudflare R2 + Android APK)
 
-1. **后端（Koyeb `fra`）**：关联 GitHub `main` 分支，Builder 选 `Dockerfile`。仅需配置 **`SENTINEL_BOOT`**（通过 `okx-sentinel-backend boot pack` 生成并保存在 Bitwarden）。
-2. **首次启动 / 迁移**：若 R2 中已有 `app.db`，启动自动恢复并加载全部凭证与密码；若为空库，日志会输出一次性 `setup_code`，打开 APK 登录页即可完成初始化。
-3. **Android APK**：推送 `v*` Tag 时 CI 强制校验 `ANDROID_KEYSTORE_*` Secrets 并发布签名 Release APK + `.sha256` 到 GitHub Releases，客户端可直接在设置页下载校验并调起系统安装。
-4. **币安账户要求**：必须设为 **单向持仓 (One-Way Mode / `BOTH`)**，禁开提现权限。
+1. **Backend (Koyeb `fra`)**: Connect the GitHub `main` branch using the `Dockerfile` builder. Configure only **`SENTINEL_BOOT`** (`okxs1:<base64url>` generated via `okx-sentinel-backend boot pack`).
+2. **First Boot / Restore**: If `app.db` exists in R2, the server restores it automatically along with all credentials and runtime configs. On an empty bucket, logs print a one-time `setup_code` for completing setup inside the APK login screen.
+3. **Android APK Releases**: Pushing a `v*` tag triggers `.github/workflows/android-apk.yml`, which validates `ANDROID_KEYSTORE_*` secrets, builds the signed Release APK with `.sha256`, and publishes to GitHub Releases for in-app updates.
+4. **Binance API Requirements**: Disable withdrawal permission and whitelist your egress IP. Both One-Way Mode (`BOTH`) and Hedge Mode (`LONG`/`SHORT`) are supported via the `venue.binance_futures` settings inside the Binance credentials card.
