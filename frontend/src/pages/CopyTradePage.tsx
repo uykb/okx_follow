@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { formatGMT8DateTime, formatGMT8ShortDate } from "@/lib/date";
 import { confirmBiometricIfEnabled } from "@/lib/native";
+import { COPY_ORDERS_ROLLING_LIMIT } from "@/lib/rollingList";
 import { BottomSheet } from "@/components/BottomSheet";
 import { CopyOrdersPanel } from "@/components/copytrade/CopyOrdersPanel";
 import { CopyRiskSheet } from "@/components/copytrade/CopyRiskSheet";
@@ -276,7 +277,7 @@ export function CopyTradePage() {
 
   const { data: ordersData, isLoading: loadingOrders } = useQuery({
     queryKey: ["copytradeOrders"],
-    queryFn: () => api.getCopyTradeOrders({ page: 1, page_size: 50 }),
+    queryFn: () => api.getCopyTradeOrders({ page: 1, page_size: COPY_ORDERS_ROLLING_LIMIT }),
     enabled: tab === "orders",
     refetchInterval: appActive && tab === "orders" ? 3000 : false,
   });
@@ -667,7 +668,7 @@ export function CopyTradePage() {
                 : "text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white"
             }`}
           >
-            流水 ({ordersData?.total ?? 0})
+            流水 ({Math.min(ordersData?.total ?? 0, COPY_ORDERS_ROLLING_LIMIT)})
           </button>
         </div>
 

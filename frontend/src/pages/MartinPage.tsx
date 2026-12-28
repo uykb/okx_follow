@@ -17,12 +17,18 @@ import {
 import { api, openAuthorizedSseStream } from "@/lib/api";
 import { useAppActive } from "@/lib/appVisibility";
 import { confirmBiometricIfEnabled } from "@/lib/native";
+import {
+  MARTIN_ALERTS_ROLLING_LIMIT,
+  MARTIN_FILLS_ROLLING_LIMIT,
+  toRollingList,
+} from "@/lib/rollingList";
 import { useTheme } from "@/lib/theme";
 import { BottomSheet } from "@/components/BottomSheet";
 import { MartinBacktestSheet } from "@/components/MartinBacktestSheet";
 import { MartinSlotSheet } from "@/components/MartinSlotSheet";
 import { PriceAlertsSheet } from "@/components/PriceAlertsSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
+import { GlassAccordion } from "@/components/motion/GlassAccordion";
 import { RollingNumber } from "@/components/motion/RollingNumber";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 import { SlideToConfirm } from "@/components/motion/SlideToConfirm";
@@ -30,6 +36,7 @@ import {
   AlertTriangle,
   Bell,
   CandlestickChart,
+  ChevronDown,
   FlaskConical,
   Grid3x3,
   PauseCircle,
@@ -295,6 +302,7 @@ export function MartinPage() {
   const [pendingConfirm, setPendingConfirm] = useState<MartinConfirmAction | null>(null);
   const [confirmAckChecked, setConfirmAckChecked] = useState(false);
   const [activityTab, setActivityTab] = useState<"fills" | "alerts">("fills");
+  const [activityOpen, setActivityOpen] = useState(true);
   const [livePrice, setLivePrice] = useState<number | null>(null);
   const [ohlcBar, setOhlcBar] = useState<{
     open: number;
@@ -1241,7 +1249,11 @@ export function MartinPage() {
 
       {/* Fills & Alerts (Unified Tabbed Card) */}
       <div className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-surface-border bg-surface-subtle flex items-center justify-between">
+        <div
+          className={`px-4 py-2.5 bg-surface-subtle flex items-center justify-between gap-2 ${
+            activityOpen ? "border-b border-surface-border" : ""
+          }`}
+        >
           <div
             ref={tabSpring.containerRef}
             className="relative inline-flex items-center p-1 rounded-xl bg-surface border border-surface-border gap-1"
@@ -1265,7 +1277,7 @@ export function MartinPage() {
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
               }`}
             >
-              成交 ({state?.fills.length ?? 0})
+              成交 ({Math.min(state?.fills.length ?? 0, MARTIN_FILLS_ROLLING_LIMIT)})
             </button>
             <button
               ref={tabSpring.registerItem("alerts")}
@@ -1277,84 +1289,111 @@ export function MartinPage() {
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
               }`}
             >
-              日志 ({state?.alerts.length ?? 0})
+              日志 ({Math.min(state?.alerts.length ?? 0, MARTIN_ALERTS_ROLLING_LIMIT)})
             </button>
           </div>
+
+          <button
+            type="button"
+            aria-expanded={activityOpen}
+            onClick={() => setActivityOpen((prev) => !prev)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-[11px] font-semibold text-gray-600 dark:text-gray-300 transition-colors shrink-0"
+          >
+            <span>{activityOpen ? "折叠" : "展开"}</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                activityOpen ? "rotate-180" : ""
+              }`}
+            />
+          </button>
         </div>
 
-        {activityTab === "fills" ? (
-          !state?.fills.length ? (
-            <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
-              暂无成交记录
-            </div>
+        <GlassAccordion open={activityOpen}>
+          {activityTab === "fills" ? (
+            !state?.fills.length ? (
+              <div className="p-6 text-center text-xs text-gray-500 dark:text-gray-400">
+                暂无成交记录
+              </div>
+            ) : (
+              <div
+                data-no-ptr="true"
+                className="max-h-[260px] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
+              >
+                {toRollingList(state.fills.slice().reverse(), MARTIN_FILLS_ROLLING_LIMIT).map(
+                  ({ seq, item: f }, idx) => (
+                    <div
+                      key={`${f.time}-${f.type}-${f.price}-${f.quantity}-${idx}`}
+                      className="rounded-xl border border-surface-border bg-surface-subtle/40 p-3 space-y-1.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono text-[11px] font-bold text-gray-400 shrink-0">
+                            #{seq}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                              f.side === "BUY"
+                                ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
+                                : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
+                            }`}
+                          >
+                            {f.side}
+                          </span>
+                          <span className="font-semibold text-gray-800 dark:text-gray-200 truncate">
+                            {f.type}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[11px] text-gray-400 shrink-0">
+                          {f.time}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between font-mono text-gray-700 dark:text-gray-300">
+                        <span>成交价 ${fmtPrice(f.price)}</span>
+                        <span>数量 {fmtSize(f.quantity)}</span>
+                      </div>
+                    </div>
+                  )
+                )}
+              </div>
+            )
           ) : (
             <div
               data-no-ptr="true"
-              className="max-h-[260px] overflow-y-auto overscroll-contain grid grid-cols-1 md:grid-cols-2 gap-2.5 p-3"
+              className="max-h-[260px] overflow-y-auto overscroll-contain divide-y divide-surface-border px-4 text-xs"
             >
-              {state.fills
-                .slice()
-                .reverse()
-                .map((f, idx) => (
-                  <div
-                    key={`${f.time}-${f.type}-${f.price}-${f.quantity}-${idx}`}
-                    className="rounded-xl border border-surface-border bg-surface-subtle/40 p-3 space-y-1.5 text-xs"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            f.side === "BUY"
-                              ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
-                              : "bg-[#fef1f2] text-[#f6465d] dark:bg-[#f6465d]/15"
-                          }`}
-                        >
-                          {f.side}
+              {!state?.alerts.length ? (
+                <div className="py-6 text-center text-gray-500 dark:text-gray-400">暂无运行日志</div>
+              ) : (
+                toRollingList(state.alerts.slice().reverse(), MARTIN_ALERTS_ROLLING_LIMIT).map(
+                  ({ seq, item: a }, idx) => {
+                    const color =
+                      a.level === "ERROR"
+                        ? "text-[#f6465d]"
+                        : a.level === "SUCCESS"
+                        ? "text-[#008a52] dark:text-[#00c076]"
+                        : a.level === "WARN"
+                        ? "text-amber-600 dark:text-amber-400"
+                        : "text-gray-600 dark:text-gray-300";
+                    return (
+                      <div
+                        key={`${a.time}-${a.level}-${idx}`}
+                        className={`py-2 flex items-start gap-2 ${color}`}
+                      >
+                        <span className="font-mono text-[11px] font-bold text-gray-400 shrink-0">
+                          #{seq}
                         </span>
-                        <span className="font-semibold text-gray-800 dark:text-gray-200">
-                          {f.type}
+                        <span className="font-mono text-[11px] text-gray-400 shrink-0">
+                          {a.time}
                         </span>
+                        <span className="leading-relaxed">{a.message}</span>
                       </div>
-                      <span className="font-mono text-[11px] text-gray-400">{f.time}</span>
-                    </div>
-                    <div className="flex items-center justify-between font-mono text-gray-700 dark:text-gray-300">
-                      <span>成交价 ${fmtPrice(f.price)}</span>
-                      <span>数量 {fmtSize(f.quantity)}</span>
-                    </div>
-                  </div>
-                ))}
+                    );
+                  }
+                )
+              )}
             </div>
-          )
-        ) : (
-          <div
-            data-no-ptr="true"
-            className="max-h-[260px] overflow-y-auto overscroll-contain divide-y divide-surface-border px-4 text-xs"
-          >
-            {!state?.alerts.length ? (
-              <div className="py-6 text-center text-gray-500 dark:text-gray-400">暂无运行日志</div>
-            ) : (
-              state.alerts
-                .slice()
-                .reverse()
-                .map((a, idx) => {
-                  const color =
-                    a.level === "ERROR"
-                      ? "text-[#f6465d]"
-                      : a.level === "SUCCESS"
-                      ? "text-[#008a52] dark:text-[#00c076]"
-                      : a.level === "WARN"
-                      ? "text-amber-600 dark:text-amber-400"
-                      : "text-gray-600 dark:text-gray-300";
-                  return (
-                    <div key={`${a.time}-${a.level}-${idx}`} className={`py-2 flex items-start gap-2 ${color}`}>
-                      <span className="font-mono text-[11px] text-gray-400 shrink-0">{a.time}</span>
-                      <span className="leading-relaxed">{a.message}</span>
-                    </div>
-                  );
-                })
-            )}
-          </div>
-        )}
+          )}
+        </GlassAccordion>
       </div>
 
       {/* Confirmation Sheet */}
