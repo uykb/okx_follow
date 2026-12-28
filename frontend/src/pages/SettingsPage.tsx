@@ -67,6 +67,7 @@ import {
   WEB_APP_VERSION,
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
+import { compareSemver } from "@/lib/semver";
 import { AlertPreferences, ExchangeTestResponse } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
@@ -80,23 +81,6 @@ const ALERT_CATEGORIES: Array<{ key: string; label: string }> = [
   { key: "signal", label: "信号" },
   { key: "system", label: "系统" },
 ];
-
-function compareSemver(a: string, b: string): number {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, "")
-      .split("-")[0]
-      .split(".")
-      .map((n) => parseInt(n, 10) || 0);
-  const pa = parse(a);
-  const pb = parse(b);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i += 1) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
 
 function formatUptime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return "-";

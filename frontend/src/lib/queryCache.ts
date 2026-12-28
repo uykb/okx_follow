@@ -1,26 +1,11 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { Preferences } from "@capacitor/preferences";
 import { isNativeApp } from "@/lib/native";
+import { PERSISTABLE_ROOT_KEYS } from "@/lib/queryKeys";
 
 const QUERY_CACHE_KEY = "okx_query_cache_v1";
 const DEBOUNCE_MS = 800;
 const MAX_ENTRY_BYTES = 250_000;
-
-const PERSISTABLE_ROOT_KEYS = new Set([
-  "traders",
-  "copytradeStatus",
-  "copytradeRisk",
-  "copytradeRules",
-  "copytradePositions",
-  "copytradePendingOrders",
-  "copytradeOrders",
-  "martinState",
-  "traderCopyRules",
-  "appAlerts",
-  "appSnapshot",
-  "recentEvents",
-  "notifications",
-]);
 
 interface CachedQueryEntry {
   queryKey: unknown[];

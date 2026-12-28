@@ -35,6 +35,7 @@ import {
 } from "@/lib/native";
 import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
 import { queryClient } from "@/lib/queryClient";
+import { compareSemver } from "@/lib/semver";
 import { ThemeProvider } from "@/lib/theme";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { NavBar } from "@/components/NavBar";
@@ -354,21 +355,8 @@ function NativeLifecycleBridge() {
           api.checkAppUpdate(false),
         ]);
         if (cancelled || !remote?.version) return;
-        const parse = (v: string) =>
-          v
-            .replace(/^v/i, "")
-            .split("-")[0]
-            .split(".")
-            .map((n) => parseInt(n, 10) || 0);
-        const pa = parse(remote.version);
-        const pb = parse(localInfo.versionName || WEB_APP_VERSION);
-        const len = Math.max(pa.length, pb.length);
-        let diff = 0;
-        for (let i = 0; i < len; i += 1) {
-          diff = (pa[i] || 0) - (pb[i] || 0);
-          if (diff !== 0) break;
-        }
-        if (diff > 0) {
+        const localVersion = localInfo.versionName || WEB_APP_VERSION;
+        if (compareSemver(remote.version, localVersion) > 0) {
           emitIsland({
             message: `发现新版本 v${remote.version}，前往设置页一键更新`,
             tone: "info",
