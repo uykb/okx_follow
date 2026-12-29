@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
+    sync::{Mutex, OnceLock},
 };
 
 use axum::{
@@ -233,13 +234,25 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
                     }
                 }
             } else {
-                for pos in group {
-                    let _ = sqlx::query(
-                        "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE id = ?2",
+                // Re-query while holding symbol_lock so we don't clobber a row already closed with PnL.
+                let still_open: Vec<crate::models::CopyTradePosition> = sqlx::query(
+                    "SELECT * FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0 AND user_id IN ('owner', 'default') ORDER BY id ASC",
+                )
+                .bind(&sym)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(row_to_copy_position)
+                .collect();
+                if !still_open.is_empty() {
+                    CopyTradeService::close_flat_binance_positions_with_trades(
+                        &state.pool,
+                        state.binance.as_ref(),
+                        &still_open,
+                        &sym,
+                        &now_str,
                     )
-                    .bind(&now_str)
-                    .bind(pos.id)
-                    .execute(&state.pool)
                     .await;
                 }
             }
@@ -384,7 +397,91 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
         let mut cache = state.live_binance_cache.write().await;
         *cache = (Utc::now().timestamp(), snapshot.clone());
     }
+    backfill_recent_closed_missing_pnl(state).await;
     snapshot
+}
+
+async fn backfill_recent_closed_missing_pnl(state: &AppState) {
+    static ATTEMPTED_PNL_BACKFILL: OnceLock<Mutex<HashSet<i64>>> = OnceLock::new();
+    let rows = match sqlx::query(
+        r#"
+        SELECT * FROM copy_trade_positions
+        WHERE user_id IN ('owner', 'default')
+          AND status = 'closed'
+          AND is_deleted = 0
+          AND close_price IS NULL
+          AND realized_pnl IS NULL
+        ORDER BY id DESC
+        LIMIT 5
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(r) if !r.is_empty() => r,
+        _ => return,
+    };
+
+    let now = Utc::now();
+    let candidates: Vec<crate::models::CopyTradePosition> = {
+        let mut attempted = ATTEMPTED_PNL_BACKFILL
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut picked = Vec::new();
+        for row in &rows {
+            let pos = row_to_copy_position(row);
+            if (now - pos.updated_at).num_days() > 7 {
+                continue;
+            }
+            if attempted.insert(pos.id) {
+                picked.push(pos);
+            }
+        }
+        picked
+    };
+
+    if candidates.is_empty() {
+        return;
+    }
+
+    let mut by_symbol: HashMap<String, Vec<crate::models::CopyTradePosition>> = HashMap::new();
+    for pos in candidates {
+        by_symbol
+            .entry(pos.binance_symbol.clone())
+            .or_default()
+            .push(pos);
+    }
+
+    let now_str = now.to_rfc3339();
+    for (sym, list) in by_symbol {
+        let trades = state.binance.get_user_trades(&sym, 50).await.unwrap_or_default();
+        if trades.is_empty() {
+            continue;
+        }
+        for pos in list {
+            if let Some((close_px, delta_pnl, trade_closed_at)) =
+                CopyTradeService::infer_closed_pnl_from_binance_trades(&pos, &trades)
+            {
+                let closed_at_val = trade_closed_at.as_deref().unwrap_or(&now_str);
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET close_price = ?1, realized_pnl = ?2,
+                        closed_at = COALESCE(closed_at, ?3), updated_at = ?4
+                    WHERE id = ?5 AND close_price IS NULL AND realized_pnl IS NULL
+                    "#,
+                )
+                .bind(close_px.to_string())
+                .bind(delta_pnl.to_string())
+                .bind(closed_at_val)
+                .bind(&now_str)
+                .bind(pos.id)
+                .execute(&state.pool)
+                .await;
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]

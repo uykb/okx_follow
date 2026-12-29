@@ -9,7 +9,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     collectors::binance::{format_quantity, make_client_order_id, BinanceApi},
+    db::row_to_copy_position,
     services::{
+        copytrade::CopyTradeService,
         locks::SymbolLockRegistry,
         notifier::{NotifierBackend, StateDeltaEvent},
     },
@@ -272,6 +274,61 @@ impl OutboxWorker {
                 .bind(&cid)
                 .execute(&self.pool)
                 .await;
+                if is_close && trader_id > 0 {
+                    let lock = self.symbol_locks.get(&symbol).await;
+                    let _guard = lock.lock().await;
+                    let open_positions: Vec<crate::models::CopyTradePosition> = sqlx::query(
+                        "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                    )
+                    .bind(trader_id)
+                    .bind(&symbol)
+                    .fetch_all(&self.pool)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(row_to_copy_position)
+                    .collect();
+                    let parsed_px = avg_px
+                        .and_then(|s| Decimal::from_str(s).ok())
+                        .filter(|&p| p > Decimal::ZERO);
+                    let parsed_qty = Decimal::from_str(exec_qty)
+                        .ok()
+                        .filter(|&q| q > Decimal::ZERO);
+                    if let (Some(px), Some(qty)) = (parsed_px, parsed_qty) {
+                        if !open_positions.is_empty() {
+                            let close_side = res
+                                .data
+                                .get("side")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if open_positions[0].side.eq_ignore_ascii_case("short") {
+                                        "BUY"
+                                    } else {
+                                        "SELL"
+                                    }
+                                });
+                            CopyTradeService::close_binance_positions_with_fill(
+                                &self.pool,
+                                &open_positions,
+                                px,
+                                close_side,
+                                qty,
+                                &now_str,
+                            )
+                            .await;
+                        }
+                    } else if !open_positions.is_empty() {
+                        CopyTradeService::close_flat_binance_positions_with_trades(
+                            &self.pool,
+                            self.binance.as_ref(),
+                            &open_positions,
+                            &symbol,
+                            &now_str,
+                        )
+                        .await;
+                    }
+                }
                 return Ok(());
             } else if matches!(st.as_str(), "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED") {
                 let _ = sqlx::query(
@@ -359,13 +416,24 @@ impl OutboxWorker {
         let now_str = Utc::now().to_rfc3339();
         if live_amt == Decimal::ZERO {
             if trader_id > 0 {
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
+                let open_positions: Vec<crate::models::CopyTradePosition> = sqlx::query(
+                    "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
                 )
-                .bind(&now_str)
                 .bind(trader_id)
                 .bind(&symbol)
-                .execute(&self.pool)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(row_to_copy_position)
+                .collect();
+                CopyTradeService::close_flat_binance_positions_with_trades(
+                    &self.pool,
+                    self.binance.as_ref(),
+                    &open_positions,
+                    &symbol,
+                    &now_str,
+                )
                 .await;
             }
             return Ok(());
@@ -394,7 +462,7 @@ impl OutboxWorker {
             .await;
 
         if res.success {
-            let avg_px = res
+            let mut avg_px = res
                 .data
                 .get("avgPrice")
                 .and_then(|v| v.as_str())
@@ -411,17 +479,56 @@ impl OutboxWorker {
                 .data
                 .get("orderId")
                 .map(|v| v.to_string().trim_matches('"').to_string());
+            if avg_px.is_none() {
+                let q_res = self
+                    .binance
+                    .query_order(&symbol, oid.as_deref(), Some(&cid))
+                    .await;
+                if q_res.success {
+                    avg_px = q_res
+                        .data
+                        .get("avgPrice")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Decimal::from_str(s).ok())
+                        .filter(|&p| p > Decimal::ZERO);
+                }
+            }
+            if avg_px.is_none() {
+                avg_px = self.binance.get_symbol_price(&symbol).await;
+            }
 
             if trader_id > 0 {
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2 WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0",
+                let open_positions: Vec<crate::models::CopyTradePosition> = sqlx::query(
+                    "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
                 )
-                .bind(avg_px.map(|p| p.to_string()))
-                .bind(&now_str)
                 .bind(trader_id)
                 .bind(&symbol)
-                .execute(&self.pool)
-                .await;
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(row_to_copy_position)
+                .collect();
+                if let Some(px) = avg_px {
+                    CopyTradeService::close_binance_positions_with_fill(
+                        &self.pool,
+                        &open_positions,
+                        px,
+                        close_side,
+                        exec_qty,
+                        &now_str,
+                    )
+                    .await;
+                } else {
+                    CopyTradeService::close_flat_binance_positions_with_trades(
+                        &self.pool,
+                        self.binance.as_ref(),
+                        &open_positions,
+                        &symbol,
+                        &now_str,
+                    )
+                    .await;
+                }
             }
 
             let valid_trader_id: Option<i64> = if trader_id > 0 {

@@ -868,12 +868,12 @@ export function CopyTradePage() {
                         </div>
                       </>
                     )}
-                    {p.close_price && (
+                    {(!isOpen || p.close_price) && (
                       <>
                         <div>
                           <span className="text-[11px] text-gray-400 block">平仓均价</span>
                           <span className="font-mono font-semibold text-gray-800 dark:text-gray-200">
-                            {p.close_price}
+                            {p.close_price || "--"}
                           </span>
                         </div>
                         <div className="text-right">

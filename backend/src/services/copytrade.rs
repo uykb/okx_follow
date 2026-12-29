@@ -2446,21 +2446,35 @@ impl CopyTradeService {
                     } else {
                         close_qty
                     };
+                    let pnl = if pos.open_price > Decimal::ZERO && close_px > Decimal::ZERO {
+                        if close_side == "BUY" {
+                            (pos.open_price - close_px) * real_close_qty
+                        } else {
+                            (close_px - pos.open_price) * real_close_qty
+                        }
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let new_realized = pos.realized_pnl.unwrap_or(Decimal::ZERO) + pnl;
                     if is_partial {
                         let rem = (pos.binance_qty - real_close_qty).max(Decimal::ZERO);
+                        let rem_notional = (rem * pos.open_price).round_dp(8).normalize();
                         let _ = sqlx::query(
-                            "UPDATE copy_trade_positions SET binance_qty = ?1, updated_at = ?2 WHERE id = ?3",
+                            "UPDATE copy_trade_positions SET binance_qty = ?1, notional_usd = ?2, realized_pnl = ?3, updated_at = ?4 WHERE id = ?5",
                         )
                         .bind(rem.to_string())
+                        .bind(rem_notional.to_string())
+                        .bind(new_realized.to_string())
                         .bind(&now_str)
                         .bind(pos.id)
                         .execute(&self.pool)
                         .await;
                     } else {
                         let _ = sqlx::query(
-                            "UPDATE copy_trade_positions SET status = 'closed', close_price = ?1, closed_at = ?2, updated_at = ?2 WHERE id = ?3",
+                            "UPDATE copy_trade_positions SET status = 'closed', close_price = ?1, realized_pnl = ?2, closed_at = ?3, updated_at = ?3 WHERE id = ?4",
                         )
                         .bind(close_px.to_string())
+                        .bind(new_realized.to_string())
                         .bind(&now_str)
                         .bind(pos.id)
                         .execute(&self.pool)
@@ -2553,24 +2567,26 @@ impl CopyTradeService {
 
         let now_str = Utc::now().to_rfc3339();
         let Some((live_amt, live_entry_price)) = live_pos else {
-            if event.event_type == "CLOSE" && sibling_okx_rows.is_empty() {
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
-                )
-                .bind(&now_str)
-                .bind(event.trader_id)
-                .bind(binance_symbol)
-                .execute(&self.pool)
+            let positions_to_close: Vec<CopyTradePosition> =
+                if event.event_type == "CLOSE" && sibling_okx_rows.is_empty() {
+                    sqlx::query(
+                        "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                    )
+                    .bind(event.trader_id)
+                    .bind(binance_symbol)
+                    .fetch_all(&self.pool)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(row_to_copy_position)
+                    .collect()
+                } else if let Some(pos) = open_pos {
+                    vec![pos]
+                } else {
+                    Vec::new()
+                };
+            self.close_already_flat_binance_positions(&positions_to_close, binance_symbol, &now_str)
                 .await;
-            } else if let Some(pos) = open_pos {
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = ?1, updated_at = ?1 WHERE id = ?2",
-                )
-                .bind(&now_str)
-                .bind(pos.id)
-                .execute(&self.pool)
-                .await;
-            }
             return;
         };
 
@@ -2804,6 +2820,26 @@ impl CopyTradeService {
                 .and_then(|s| Decimal::from_str(s).ok())
                 .filter(|&p| p > Decimal::ZERO)
                 .unwrap_or(Decimal::ZERO);
+            if close_px <= Decimal::ZERO {
+                let order_id_opt = order_res
+                    .data
+                    .get("orderId")
+                    .map(|v| v.to_string().trim_matches('"').to_string())
+                    .filter(|s| !s.is_empty());
+                let q_res = self
+                    .binance
+                    .query_order(binance_symbol, order_id_opt.as_deref(), Some(&close_cid))
+                    .await;
+                if q_res.success {
+                    close_px = q_res
+                        .data
+                        .get("avgPrice")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Decimal::from_str(s).ok())
+                        .filter(|&p| p > Decimal::ZERO)
+                        .unwrap_or(Decimal::ZERO);
+                }
+            }
             if close_px <= Decimal::ZERO {
                 close_px = self
                     .binance
@@ -3252,14 +3288,8 @@ impl CopyTradeService {
 
             let now_str = Utc::now().to_rfc3339();
             let Some((live_amt, live_entry_price)) = live_pos else {
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE trader_id = ?2 AND binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
-                )
-                .bind(&now_str)
-                .bind(trader_id)
-                .bind(&binance_symbol)
-                .execute(&self.pool)
-                .await;
+                self.close_already_flat_binance_positions(&group, &binance_symbol, &now_str)
+                    .await;
                 self.orphan_strikes.lock().await.remove(&key);
                 continue;
             };
@@ -3546,21 +3576,58 @@ impl CopyTradeService {
             if res.success {
                 let exec_qty = Self::safe_decimal_val(res.data.get("executedQty"));
                 let used_qty = if exec_qty > Decimal::ZERO { exec_qty } else { close_qty };
-                let avg_px = Self::safe_decimal_val(res.data.get("avgPrice"));
-                let px_opt = (avg_px > Decimal::ZERO).then_some(avg_px);
-                let _ = sqlx::query(
-                    "UPDATE copy_trade_positions SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2 WHERE binance_symbol = ?3 AND status = 'open' AND is_deleted = 0",
-                )
-                .bind(px_opt.map(|d| d.to_string()))
-                .bind(&now_str)
-                .bind(&sym)
-                .execute(&self.pool)
-                .await;
-
+                let mut avg_px = Self::safe_decimal_val(res.data.get("avgPrice"));
                 let oid = res
                     .data
                     .get("orderId")
                     .map(|v| v.to_string().trim_matches('"').to_string());
+                if avg_px <= Decimal::ZERO {
+                    let q_res = self
+                        .binance
+                        .query_order(&sym, oid.as_deref(), Some(&cid))
+                        .await;
+                    if q_res.success {
+                        avg_px = Self::safe_decimal_val(q_res.data.get("avgPrice"));
+                    }
+                }
+                if avg_px <= Decimal::ZERO {
+                    avg_px = self
+                        .binance
+                        .get_symbol_price(&sym)
+                        .await
+                        .unwrap_or(Decimal::ZERO);
+                }
+                let px_opt = (avg_px > Decimal::ZERO).then_some(avg_px);
+                let open_rows: Vec<CopyTradePosition> = sqlx::query(
+                    "SELECT * FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                )
+                .bind(&sym)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(row_to_copy_position)
+                .collect();
+                if let Some(px) = px_opt {
+                    Self::close_binance_positions_with_fill(
+                        &self.pool,
+                        &open_rows,
+                        px,
+                        close_side,
+                        used_qty,
+                        &now_str,
+                    )
+                    .await;
+                } else {
+                    Self::close_flat_binance_positions_with_trades(
+                        &self.pool,
+                        self.binance.as_ref(),
+                        &open_rows,
+                        &sym,
+                        &now_str,
+                    )
+                    .await;
+                }
                 self.insert_order_log_ext(
                     1,
                     "emergency",
@@ -4077,5 +4144,218 @@ impl CopyTradeService {
             triggered += closed_cnt.max(1);
         }
         triggered
+    }
+
+    pub fn infer_closed_pnl_from_binance_trades(
+        pos: &CopyTradePosition,
+        trades: &[Value],
+    ) -> Option<(Decimal, Decimal, Option<String>)> {
+        let expected_close_side = if pos.side.eq_ignore_ascii_case("short") {
+            "BUY"
+        } else {
+            "SELL"
+        };
+        let opened_ms = pos.created_at.timestamp_millis() - 5_000;
+        let qty_target = pos.binance_qty * Decimal::from_str("0.9999").unwrap();
+
+        let mut matched_qty = Decimal::ZERO;
+        let mut total_notional = Decimal::ZERO;
+        let mut total_exchange_pnl = Decimal::ZERO;
+        let mut has_nonzero_pnl = false;
+        let mut latest_time_ms: i64 = 0;
+
+        for t in trades.iter().rev() {
+            let side = t
+                .get("side")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            if side != expected_close_side {
+                continue;
+            }
+            let time_ms = t.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+            if time_ms > 0 && time_ms < opened_ms {
+                continue;
+            }
+            let px = Self::safe_decimal_val(t.get("price"));
+            let qty = Self::safe_decimal_val(t.get("qty"));
+            if px <= Decimal::ZERO || qty <= Decimal::ZERO {
+                continue;
+            }
+            matched_qty += qty;
+            total_notional += px * qty;
+            let rpnl = Self::safe_decimal_val(t.get("realizedPnl"));
+            if rpnl != Decimal::ZERO {
+                has_nonzero_pnl = true;
+                total_exchange_pnl += rpnl;
+            }
+            if time_ms > latest_time_ms {
+                latest_time_ms = time_ms;
+            }
+            if pos.binance_qty > Decimal::ZERO && matched_qty >= qty_target {
+                break;
+            }
+        }
+
+        if matched_qty <= Decimal::ZERO {
+            return None;
+        }
+        let close_px = (total_notional / matched_qty).round_dp(8).normalize();
+        let delta_pnl = if has_nonzero_pnl {
+            total_exchange_pnl
+        } else if pos.open_price > Decimal::ZERO {
+            if expected_close_side == "BUY" {
+                (pos.open_price - close_px) * matched_qty
+            } else {
+                (close_px - pos.open_price) * matched_qty
+            }
+        } else {
+            Decimal::ZERO
+        };
+        let closed_at = (latest_time_ms > 0)
+            .then(|| chrono::DateTime::from_timestamp_millis(latest_time_ms))
+            .flatten()
+            .map(|dt| dt.to_rfc3339());
+        Some((close_px, delta_pnl, closed_at))
+    }
+
+    pub async fn close_binance_positions_with_fill(
+        pool: &SqlitePool,
+        positions: &[CopyTradePosition],
+        close_px: Decimal,
+        close_side: &str,
+        close_qty: Decimal,
+        now_str: &str,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        let primary = &positions[0];
+        let pnl = if primary.open_price > Decimal::ZERO
+            && close_px > Decimal::ZERO
+            && close_qty > Decimal::ZERO
+        {
+            if close_side.eq_ignore_ascii_case("BUY") {
+                (primary.open_price - close_px) * close_qty
+            } else {
+                (close_px - primary.open_price) * close_qty
+            }
+        } else {
+            Decimal::ZERO
+        };
+        let total_pnl = primary.realized_pnl.unwrap_or(Decimal::ZERO) + pnl;
+        let _ = sqlx::query(
+            r#"
+            UPDATE copy_trade_positions
+            SET status = 'closed', close_price = ?1, realized_pnl = ?2,
+                closed_at = COALESCE(closed_at, ?3), updated_at = ?3
+            WHERE id = ?4
+            "#,
+        )
+        .bind(close_px.to_string())
+        .bind(total_pnl.to_string())
+        .bind(now_str)
+        .bind(primary.id)
+        .execute(pool)
+        .await;
+        for sibling in &positions[1..] {
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_positions
+                SET status = 'closed', close_price = COALESCE(close_price, ?1),
+                    closed_at = COALESCE(closed_at, ?2), updated_at = ?2
+                WHERE id = ?3
+                "#,
+            )
+            .bind(close_px.to_string())
+            .bind(now_str)
+            .bind(sibling.id)
+            .execute(pool)
+            .await;
+        }
+    }
+
+    pub async fn close_flat_binance_positions_with_trades(
+        pool: &SqlitePool,
+        binance: &dyn BinanceApi,
+        positions: &[CopyTradePosition],
+        binance_symbol: &str,
+        now_str: &str,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        let trades = binance
+            .get_user_trades(binance_symbol, 50)
+            .await
+            .unwrap_or_default();
+        if let Some((close_px, delta_pnl, trade_closed_at)) =
+            Self::infer_closed_pnl_from_binance_trades(&positions[0], &trades)
+        {
+            let total_pnl = positions[0].realized_pnl.unwrap_or(Decimal::ZERO) + delta_pnl;
+            let closed_at_val = trade_closed_at.as_deref().unwrap_or(now_str);
+            let _ = sqlx::query(
+                r#"
+                UPDATE copy_trade_positions
+                SET status = 'closed', close_price = ?1, realized_pnl = ?2,
+                    closed_at = COALESCE(closed_at, ?3), updated_at = ?4
+                WHERE id = ?5
+                "#,
+            )
+            .bind(close_px.to_string())
+            .bind(total_pnl.to_string())
+            .bind(closed_at_val)
+            .bind(now_str)
+            .bind(positions[0].id)
+            .execute(pool)
+            .await;
+            for sibling in &positions[1..] {
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET status = 'closed', close_price = COALESCE(close_price, ?1),
+                        closed_at = COALESCE(closed_at, ?2), updated_at = ?3
+                    WHERE id = ?4
+                    "#,
+                )
+                .bind(close_px.to_string())
+                .bind(closed_at_val)
+                .bind(now_str)
+                .bind(sibling.id)
+                .execute(pool)
+                .await;
+            }
+        } else {
+            for pos in positions {
+                let _ = sqlx::query(
+                    "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE id = ?2",
+                )
+                .bind(now_str)
+                .bind(pos.id)
+                .execute(pool)
+                .await;
+            }
+        }
+    }
+
+    async fn close_already_flat_binance_positions(
+        &self,
+        positions: &[CopyTradePosition],
+        binance_symbol: &str,
+        now_str: &str,
+    ) {
+        if positions.is_empty() {
+            return;
+        }
+        Self::close_flat_binance_positions_with_trades(
+            &self.pool,
+            self.binance.as_ref(),
+            positions,
+            binance_symbol,
+            now_str,
+        )
+        .await;
+        self.emit_delta("copytrade", "close", Some(binance_symbol));
     }
 }

@@ -1175,6 +1175,8 @@ async fn test_outbox_unknown_order_and_retry_close_compensation() {
             .unwrap(),
     );
     assert_eq!(pos_closed.status, "closed");
+    assert!(pos_closed.close_price.is_some(), "retry close must record close_price");
+    assert!(pos_closed.realized_pnl.is_some(), "retry close must record realized_pnl");
     assert!(notifier
         .html_messages
         .lock()
@@ -3155,6 +3157,13 @@ async fn test_non_binance_venue_reduce_uses_exact_ratio_and_fail_closes() {
     .unwrap();
     assert_eq!(Decimal::from_str(&qty_after_exact).unwrap(), Decimal::from(7));
     assert_eq!(*okx_order_sz.lock().await, vec!["30".to_string()]);
+    let partial_pnl: Option<String> = sqlx::query_scalar(
+        "SELECT CAST(realized_pnl AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'sub_nb_red_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(partial_pnl.is_some(), "expected non-binance partial reduce to record realized_pnl");
 
     pool.close().await;
 }
@@ -3572,6 +3581,263 @@ async fn test_trader_smart_stop_loss_closes_positions_and_disables_copy() {
     .await
     .unwrap();
     assert_eq!(copy_enabled, 0);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_already_flat_binance_close_backfills_pnl_from_user_trades() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new(settings.okx_ws_url.clone(), false);
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let svc = CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance.clone(),
+        notifier,
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        Arc::new(MetricsRegistry::new()),
+    );
+
+    let opened_at = Utc::now() - chrono::Duration::seconds(30);
+    let closed_ms = (Utc::now() - chrono::Duration::seconds(2)).timestamp_millis();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES (
+            'owner', 1, 'SUB_FLAT_BACKFILL', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'short', '0.76', '65.585', 50, '49.8446',
+            'open', ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(opened_at.to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Live position on Binance is already empty (e.g. closed manually or by exchange TP/SL)
+    binance.user_trades.lock().await.push(json!({
+        "side": "BUY",
+        "price": "62.00",
+        "qty": "0.76",
+        "realizedPnl": "2.7246",
+        "time": closed_ms,
+    }));
+
+    let close_ev = make_event(
+        "CLOSE",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from_str("62.00").unwrap(),
+        "SUB_FLAT_BACKFILL",
+        Some(Decimal::ZERO),
+        None,
+    );
+    svc.process_event(&close_ev, "TRADER_TEST_1", "YANGMING.C")
+        .await;
+
+    let row = sqlx::query(
+        "SELECT status, CAST(close_price AS TEXT) AS cp, CAST(realized_pnl AS TEXT) AS pnl, closed_at FROM copy_trade_positions WHERE sub_pos_id = 'SUB_FLAT_BACKFILL'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    use sqlx::Row;
+    let status: String = row.get("status");
+    let cp: Option<String> = row.get("cp");
+    let pnl: Option<String> = row.get("pnl");
+    let closed_at: Option<String> = row.get("closed_at");
+    assert_eq!(status, "closed");
+    assert_eq!(Decimal::from_str(cp.as_deref().unwrap()).unwrap(), Decimal::from(62));
+    assert_eq!(
+        Decimal::from_str(pnl.as_deref().unwrap()).unwrap(),
+        Decimal::from_str("2.7246").unwrap()
+    );
+    assert!(closed_at.is_some());
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_outbox_unknown_filled_close_and_flat_mstr_backfill_exact_pnl() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let _settings = test_settings(&db_path);
+    let pool = create_pool(&db_path).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let binance = Arc::new(FakeBinance::new());
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier,
+        symbol_locks,
+    ));
+
+    // Case 1: Exact MSTRUSDT numbers (short 0.76 @ 65.585 -> close BUY @ 63.23 = +1.7898 USDT)
+    // inferred cleanly from userTrades even when realizedPnl field is omitted.
+    let opened_at = Utc::now() - chrono::Duration::seconds(60);
+    let closed_ms = (Utc::now() - chrono::Duration::seconds(2)).timestamp_millis();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES (
+            'owner', 1, 'SUB_MSTR_EXACT', 'MSTR-USDT-SWAP', 'MSTRUSDT',
+            'short', '0.76', '65.585', 50, '49.8446',
+            'open', ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(opened_at.to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mstr_pos = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_MSTR_EXACT'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    let trades = vec![json!({
+        "side": "BUY",
+        "price": "63.23",
+        "qty": "0.76",
+        "time": closed_ms,
+    })];
+    let (cp, pnl, cat) =
+        CopyTradeService::infer_closed_pnl_from_binance_trades(&mstr_pos, &trades).unwrap();
+    assert_eq!(cp, Decimal::from_str("63.23").unwrap());
+    assert_eq!(pnl, Decimal::from_str("1.7898").unwrap());
+    assert!(cat.is_some());
+
+    // close_flat_binance_positions_with_trades writes close_price, realized_pnl & closed_at
+    *binance.user_trades.lock().await = trades;
+    let now_str = Utc::now().to_rfc3339();
+    CopyTradeService::close_flat_binance_positions_with_trades(
+        &pool,
+        binance.as_ref(),
+        &[mstr_pos],
+        "MSTRUSDT",
+        &now_str,
+    )
+    .await;
+    let mstr_after = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_MSTR_EXACT'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(mstr_after.status, "closed");
+    assert_eq!(mstr_after.close_price, Some(Decimal::from_str("63.23").unwrap()));
+    assert_eq!(mstr_after.realized_pnl, Some(Decimal::from_str("1.7898").unwrap()));
+    assert!(mstr_after.closed_at.is_some());
+
+    // Case 2: QUERY_UNKNOWN_ORDER resolving to FILLED closes copy_trade_positions with fill PnL
+    let filled_cid = "okx_c_unk_filled_1";
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, created_at, updated_at, is_deleted
+        ) VALUES (
+            'owner', 1, 'SUB_UNK_FILLED', 'MSTR-USDT-SWAP', 'MSTRUSDT',
+            'short', '0.76', '65.585', 50, '49.8446',
+            'open', ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(opened_at.to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copy_trade_orders (user_id, trader_id, sub_pos_id, action, binance_symbol, client_order_id, side, quantity, status, created_at, updated_at, is_deleted) VALUES ('owner', 1, 'SUB_UNK_FILLED', 'CLOSE', 'MSTRUSDT', ?1, 'BUY', '0.76', 'UNKNOWN', ?2, ?2, 0)",
+    )
+    .bind(filled_cid)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    binance.order_states.lock().await.insert(
+        filled_cid.to_string(),
+        json!({
+            "orderId": "998877",
+            "clientOrderId": filled_cid,
+            "symbol": "MSTRUSDT",
+            "side": "BUY",
+            "status": "FILLED",
+            "executedQty": "0.76",
+            "avgPrice": "63.23",
+        }),
+    );
+
+    outbox
+        .enqueue(
+            &format!("qry_unk:{filled_cid}"),
+            "QUERY_UNKNOWN_ORDER",
+            json!({
+                "symbol": "MSTRUSDT",
+                "client_order_id": filled_cid,
+                "is_close": true,
+                "trader_id": 1,
+                "sub_pos_id": "SUB_UNK_FILLED",
+            }),
+            6,
+        )
+        .await;
+    assert_eq!(outbox.process_due_jobs().await, 1);
+
+    let unk_after = row_to_copy_position(
+        &sqlx::query("SELECT * FROM copy_trade_positions WHERE sub_pos_id = 'SUB_UNK_FILLED'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(unk_after.status, "closed");
+    assert_eq!(unk_after.close_price, Some(Decimal::from_str("63.23").unwrap()));
+    assert_eq!(unk_after.realized_pnl, Some(Decimal::from_str("1.7898").unwrap()));
+    assert!(unk_after.closed_at.is_some());
 
     pool.close().await;
 }
