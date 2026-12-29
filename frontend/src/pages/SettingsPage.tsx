@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Activity,
   Bell,
   Database,
   Download,
@@ -35,7 +34,6 @@ import { TrustedDeviceSheet } from "@/components/settings/TrustedDeviceSheet";
 import { PluginsSheet } from "@/components/settings/PluginsSheet";
 import { useAppActive } from "@/lib/appVisibility";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
-import { formatGMT8DateTime } from "@/lib/date";
 import {
   AlertServiceStatus,
   ApkDownloadProgress,
@@ -49,7 +47,6 @@ import {
   getAutoCheckUpdateEnabled,
   getDiagnosticsSummary,
   getNativeAlertsEnabled,
-  getOrCreateDeviceId,
   getSecurityPrefs,
   getStoredApiBase,
   getStoredAuthToken,
@@ -68,7 +65,6 @@ import {
   stopNativeAlertService,
   WEB_APP_VERSION,
 } from "@/lib/native";
-import { getLastSyncedAt } from "@/lib/queryCache";
 import { compareSemver } from "@/lib/semver";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
@@ -186,11 +182,18 @@ export function SettingsPage() {
     retry: false,
   });
 
+  const localVersion = appInfo?.versionName || WEB_APP_VERSION;
+  const healthLatestVersion =
+    health?.latest_app_version || health?.data?.latest_app_version || "";
+  const healthHasNewer = Boolean(
+    healthLatestVersion && compareSemver(healthLatestVersion, localVersion) > 0
+  );
+
   const { data: appUpdateInfo, isFetching: checkingUpdate } = useQuery({
     queryKey: ["appUpdate"],
     queryFn: () => api.checkAppUpdate(false),
     staleTime: 5 * 60_000,
-    enabled: autoCheckUpdate,
+    enabled: autoCheckUpdate || healthHasNewer,
     retry: false,
   });
 
@@ -352,19 +355,52 @@ export function SettingsPage() {
   };
 
   const handleAppUpdate = async (releaseUrl: string) => {
-    const targetUrl =
-      native && appUpdateInfo?.proxy_download_path
-        ? buildApiUrl(appUpdateInfo.proxy_download_path)
-        : appUpdateInfo?.apk_url || releaseUrl;
-    if (!targetUrl) return;
-    const isProxy = Boolean(native && appUpdateInfo?.proxy_download_path);
-    const isDirectApk = isProxy || /\.apk(\?.*)?$/i.test(targetUrl.trim());
-    if (native && isDirectApk) {
+    let info = appUpdateInfo;
+    if (native) {
+      const hasDirectMeta = Boolean(
+        info?.proxy_download_path || (info?.apk_url && /\.apk(\?.*)?$/i.test(info.apk_url))
+      );
+      if (!hasDirectMeta) {
+        setUpdatingApk(true);
+        setUpdateStatusText("正在获取安装包信息...");
+        try {
+          const fresh = await api.checkAppUpdate(true);
+          queryClient.setQueryData(["appUpdate"], fresh);
+          info = fresh;
+        } catch {
+          // handled below by missing APK error state
+        }
+      }
+
+      const isProxy = Boolean(info?.proxy_download_path);
+      const targetUrl = isProxy
+        ? buildApiUrl(info!.proxy_download_path!)
+        : info?.apk_url || "";
+      const isDirectApk = isProxy || /\.apk(\?.*)?$/i.test(targetUrl.trim());
+
+      if (!isDirectApk || !targetUrl) {
+        setUpdatingApk(false);
+        setDownloadProgress({
+          stage: "error",
+          downloadedBytes: 0,
+          totalBytes: 0,
+          percent: 0,
+          message: "暂未找到可直连下载的 APK 安装包",
+        });
+        setUpdateStatusText("更新失败：安装包可能仍在构建中，请稍后重试或点击下方手动下载");
+        emitIsland({
+          message: "暂未找到直连安装包，可稍后重试或手动下载",
+          tone: "warning",
+          durationMs: 3600,
+        });
+        return;
+      }
+
       setUpdatingApk(true);
       setDownloadProgress({
         stage: "downloading",
         downloadedBytes: 0,
-        totalBytes: appUpdateInfo?.asset_size_bytes || 0,
+        totalBytes: info?.asset_size_bytes || 0,
         percent: 0,
         message: "正在连接下载源...",
       });
@@ -372,9 +408,9 @@ export function SettingsPage() {
       try {
         const res = await downloadAndInstallApk({
           apkUrl: targetUrl,
-          expectedSha256: appUpdateInfo?.sha256 || undefined,
+          expectedSha256: info?.sha256 || undefined,
           authToken: isProxy ? getStoredAuthToken() || undefined : undefined,
-          expectedSizeBytes: appUpdateInfo?.asset_size_bytes || undefined,
+          expectedSizeBytes: info?.asset_size_bytes || undefined,
         });
         if (res.started) {
           setUpdateStatusText("系统安装程序已启动。");
@@ -412,14 +448,11 @@ export function SettingsPage() {
       }
       return;
     }
-    void openExternalUrl(releaseUrl || targetUrl);
+    void openExternalUrl(info?.apk_url || releaseUrl);
   };
 
   const capabilities = health?.data?.capabilities;
-  const lastSynced = getLastSyncedAt();
-  const deviceId = getOrCreateDeviceId();
 
-  const localVersion = appInfo?.versionName || WEB_APP_VERSION;
   const deviceAbi = appInfo?.abi || "arm64-v8a";
   const latestAppVersion =
     appUpdateInfo?.version ||
@@ -586,26 +619,16 @@ export function SettingsPage() {
               版本与更新
             </h2>
           </div>
-          {forceUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold shrink-0">
-              需要更新
-            </span>
-          ) : hasUpdate ? (
-            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold shrink-0">
-              v{latestAppVersion} 可更新
-            </span>
-          ) : (
-            <span className="text-[10px] font-mono text-gray-400 shrink-0">
-              v{localVersion} · 最新
-            </span>
-          )}
-        </div>
-
-        <div className="px-4 pb-4 pt-3.5 space-y-3">
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-gray-900 dark:text-white">自动检查更新</div>
-            </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {forceUpdate ? (
+              <span className="px-2 py-0.5 rounded-full bg-[#fef1f2] text-[#e11d48] border border-[#fed4d8] text-[10px] font-bold shrink-0">
+                需要更新
+              </span>
+            ) : hasUpdate ? (
+              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30 text-[10px] font-bold shrink-0">
+                v{latestAppVersion} 可更新
+              </span>
+            ) : null}
             <MachinedToggle
               size="sm"
               checked={autoCheckUpdate}
@@ -613,7 +636,9 @@ export function SettingsPage() {
               ariaLabel="切换启动时自动检查更新"
             />
           </div>
+        </div>
 
+        <div className="p-3.5 sm:p-4">
           <div className="rounded-xl bg-surface-subtle border border-surface-border px-3.5 py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0 flex-1 space-y-1">
@@ -649,7 +674,7 @@ export function SettingsPage() {
                       ? downloadProgress?.stage === "verifying"
                         ? "校验中..."
                         : "下载中..."
-                      : canInAppDownload
+                      : native || canInAppDownload
                       ? "下载安装"
                       : "下载更新"}
                   </span>
@@ -692,22 +717,6 @@ export function SettingsPage() {
                 <span>打开发布页面手动下载</span>
               </button>
             )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5 pt-0.5 text-[11px]">
-            <div>
-              <span className="text-gray-400 block">设备 ID</span>
-              <span className="font-mono text-gray-600 dark:text-gray-300">
-                {deviceId.slice(0, 12)}…
-              </span>
-            </div>
-            <div>
-              <span className="text-gray-400 block">离线缓存同步</span>
-              <span className="font-mono text-gray-600 dark:text-gray-300 flex items-center gap-1">
-                <Activity className="w-3 h-3 text-gray-400" />
-                {lastSynced ? formatGMT8DateTime(lastSynced) : "暂无"}
-              </span>
-            </div>
           </div>
         </div>
       </section>

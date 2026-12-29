@@ -1181,21 +1181,150 @@ fn extract_sha256_hex(text: &str) -> Option<String> {
     })
 }
 
+pub fn parse_tag_from_release_url(url: &str) -> Option<String> {
+    let without_frag = url.trim().split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let marker = "/releases/tag/";
+    let idx = without_query.find(marker)?;
+    let raw_tag = without_query[idx + marker.len()..]
+        .trim_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if raw_tag.is_empty() {
+        return None;
+    }
+    let cleaned = raw_tag.trim_start_matches(['v', 'V']);
+    if cleaned.is_empty()
+        || !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+async fn resolve_release_via_github_web(
+    client: &reqwest::Client,
+    repo_slug: &str,
+    fallback_version: &str,
+    fallback_release_url: &str,
+    min_app_version: &str,
+    checked_at: &str,
+) -> Option<Value> {
+    let latest_web = format!("https://github.com/{repo_slug}/releases/latest");
+    let mut probed_version: Option<String> = None;
+    let mut html_url = fallback_release_url.to_string();
+
+    if let Ok(resp) = client
+        .head(&latest_web)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+    {
+        let final_url = resp.url().as_str().to_string();
+        if let Some(ver) = parse_tag_from_release_url(&final_url) {
+            probed_version = Some(ver);
+            html_url = final_url;
+        }
+    }
+
+    let candidate_ver = probed_version
+        .or_else(|| {
+            let trimmed = fallback_version.trim().trim_start_matches(['v', 'V']);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })?;
+
+    let asset_name = format!("coinsent-v{candidate_ver}-release.apk");
+    let apk_url = format!(
+        "https://github.com/{repo_slug}/releases/download/v{candidate_ver}/{asset_name}"
+    );
+    if !is_allowed_github_download_url(&apk_url) {
+        return None;
+    }
+
+    let head_resp = client
+        .head(&apk_url)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !head_resp.status().is_success() {
+        return None;
+    }
+    let asset_size_bytes = head_resp.content_length().unwrap_or(0);
+
+    let sha_url = format!("{apk_url}.sha256");
+    let mut sha_val: Option<String> = None;
+    if let Ok(r) = client
+        .get(&sha_url)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(txt) = r.text().await {
+                sha_val = extract_sha256_hex(&txt);
+            }
+        }
+    }
+
+    Some(json!({
+        "source": "github_web_fallback",
+        "tag_name": format!("v{candidate_ver}"),
+        "version": candidate_ver,
+        "asset_name": asset_name,
+        "asset_size_bytes": asset_size_bytes,
+        "apk_url": apk_url,
+        "proxy_download_path": "/api/v1/system/app-update/download",
+        "sha256": sha_val,
+        "release_url": html_url,
+        "release_notes": "",
+        "published_at": Value::Null,
+        "min_app_version": min_app_version,
+        "checked_at": checked_at,
+        "error": Value::Null,
+    }))
+}
+
 async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
+    let cfg = state.config.snapshot();
+    let configured = load_effective_app_release(&state.pool, &cfg).await;
     let now_ts = Utc::now().timestamp();
     if !force {
         let guard = state.app_update_cache.read().await;
         if let Some(ref cached) = guard.1 {
-            if now_ts - guard.0 < 300 {
+            let has_apk = cached
+                .get("apk_url")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let cached_ver = cached
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let not_stale_ver = compare_semver_simple(cached_ver, &configured.latest_app_version)
+                != std::cmp::Ordering::Less;
+            let ttl = if has_apk && not_stale_ver { 300 } else { 15 };
+            if now_ts - guard.0 < ttl {
                 return cached.clone();
             }
         }
     }
 
-    let cfg = state.config.snapshot();
-    let configured = load_effective_app_release(&state.pool, &cfg).await;
     let repo_slug = parse_github_repo_slug(&configured.release_url);
     let checked_at = Utc::now().to_rfc3339();
+    let github_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let client = &state.http_client;
 
@@ -1230,13 +1359,15 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
     let mut release_json: Option<Value> = None;
     let mut last_err: Option<String> = None;
 
-    match client
+    let mut req = client
         .get(&latest_api)
         .timeout(std::time::Duration::from_secs(8))
-        .header(header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-    {
+        .header(header::ACCEPT, "application/vnd.github+json");
+    if let Some(ref tok) = github_token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+
+    match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             match resp.json::<Value>().await {
                 Ok(v) => release_json = Some(v),
@@ -1245,13 +1376,14 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
         }
         Ok(resp) if resp.status() == StatusCode::NOT_FOUND => {
             let list_api = format!("https://api.github.com/repos/{repo_slug}/releases?per_page=1");
-            match client
+            let mut req2 = client
                 .get(&list_api)
                 .timeout(std::time::Duration::from_secs(8))
-                .header(header::ACCEPT, "application/vnd.github+json")
-                .send()
-                .await
-            {
+                .header(header::ACCEPT, "application/vnd.github+json");
+            if let Some(ref tok) = github_token {
+                req2 = req2.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            match req2.send().await {
                 Ok(r2) if r2.status().is_success() => {
                     if let Ok(Value::Array(arr)) = r2.json::<Value>().await {
                         release_json = arr.into_iter().next();
@@ -1266,6 +1398,20 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
     }
 
     let Some(rel) = release_json else {
+        if let Some(web_res) = resolve_release_via_github_web(
+            client,
+            &repo_slug,
+            &configured.latest_app_version,
+            &configured.release_url,
+            &configured.min_app_version,
+            &checked_at,
+        )
+        .await
+        {
+            let mut guard = state.app_update_cache.write().await;
+            *guard = (now_ts, Some(web_res.clone()));
+            return web_res;
+        }
         let fb = fallback(last_err);
         let mut guard = state.app_update_cache.write().await;
         *guard = (now_ts, Some(fb.clone()));
@@ -1324,6 +1470,28 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
         } else {
             (None, None, 0u64, None)
         };
+
+    if apk_url.is_none() {
+        let fb_ver = if version.is_empty() {
+            configured.latest_app_version.as_str()
+        } else {
+            version.as_str()
+        };
+        if let Some(web_res) = resolve_release_via_github_web(
+            client,
+            &repo_slug,
+            fb_ver,
+            &html_url,
+            &configured.min_app_version,
+            &checked_at,
+        )
+        .await
+        {
+            let mut guard = state.app_update_cache.write().await;
+            *guard = (now_ts, Some(web_res.clone()));
+            return web_res;
+        }
+    }
 
     let result = json!({
         "source": "github_release",

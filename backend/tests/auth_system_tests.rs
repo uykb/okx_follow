@@ -1605,6 +1605,21 @@ async fn test_app_update_discovery_helpers_and_fallback() {
     assert!(url.ends_with("okx-sentinel-v0.3.0-release.apk"));
     assert_eq!(size, 2048);
     assert!(sha_url.unwrap().ends_with(".sha256"));
+
+    use okx_sentinel_backend::api::system::parse_tag_from_release_url;
+    assert_eq!(
+        parse_tag_from_release_url("https://github.com/uykb/okx_follow/releases/tag/v0.7.8"),
+        Some("0.7.8".to_string())
+    );
+    assert_eq!(
+        parse_tag_from_release_url("https://github.com/uykb/okx_follow/releases/tag/V1.2.3/?foo=1#bar"),
+        Some("1.2.3".to_string())
+    );
+    assert_eq!(
+        parse_tag_from_release_url("https://github.com/uykb/okx_follow/releases/latest"),
+        None
+    );
+    assert_eq!(parse_tag_from_release_url("https://example.com/nope"), None);
 }
 
 #[tokio::test]
