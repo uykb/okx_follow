@@ -7,13 +7,247 @@ use sqlx::{Row, SqlitePool};
 pub const BASELINE_VERSION: i64 = 1;
 pub const BASELINE_NAME: &str = "0001_initial_baseline";
 pub const BASELINE_SQL: &str = "-- v1 baseline managed idempotently by db::init_schema";
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
+
+const V2_MULTI_USER_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended', 'deleted')),
+    quota_max_traders INTEGER NULL,
+    quota_max_martin_slots INTEGER NULL,
+    quota_max_price_alerts INTEGER NULL,
+    quota_max_devices INTEGER NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    suspended_at TEXT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(role) WHERE role = 'owner';
+
+CREATE TABLE IF NOT EXISTS user_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    public_key TEXT NOT NULL UNIQUE,
+    fingerprint TEXT NOT NULL UNIQUE,
+    device_id TEXT NULL,
+    device_name TEXT NULL,
+    platform TEXT NULL,
+    app_version TEXT NULL,
+    bound_at TEXT NOT NULL,
+    last_seen_at TEXT NULL,
+    revoked_at TEXT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_devices_user ON user_devices(user_id);
+
+CREATE TABLE IF NOT EXISTS enrollment_codes (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    target_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    issued_by_user_id TEXT NOT NULL REFERENCES users(id),
+    purpose TEXT NOT NULL CHECK (purpose IN ('member_onboard', 'member_recovery', 'self_device_link')),
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT NULL,
+    revoked_at TEXT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_enrollment_codes_target ON enrollment_codes(target_user_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS trader_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    trader_id INTEGER NOT NULL REFERENCES monitored_traders(id) ON DELETE CASCADE,
+    slot_no INTEGER NOT NULL,
+    alias TEXT NULL,
+    alert_enabled INTEGER NOT NULL DEFAULT 1,
+    copy_enabled INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, trader_id),
+    UNIQUE(user_id, slot_no)
+);
+CREATE INDEX IF NOT EXISTS idx_trader_subs_trader ON trader_subscriptions(trader_id, is_active);
+
+CREATE TABLE IF NOT EXISTS user_configs (
+    user_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS exchange_account_claims (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    venue TEXT NOT NULL,
+    api_key_fingerprint TEXT NOT NULL,
+    exchange_uid_fingerprint TEXT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(venue, api_key_fingerprint)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_exchange_claims_uid
+    ON exchange_account_claims(venue, exchange_uid_fingerprint)
+    WHERE exchange_uid_fingerprint IS NOT NULL;
+
+ALTER TABLE auth_sessions ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user_device ON auth_sessions(user_id, device_id);
+
+ALTER TABLE audit_logs ADD COLUMN actor_user_id TEXT NULL;
+ALTER TABLE audit_logs ADD COLUMN target_user_id TEXT NULL;
+
+ALTER TABLE monitored_traders ADD COLUMN is_featured BOOLEAN NOT NULL DEFAULT 0;
+ALTER TABLE monitored_traders ADD COLUMN created_by_user_id TEXT NULL;
+CREATE INDEX IF NOT EXISTS idx_monitored_traders_featured ON monitored_traders(is_featured, is_deleted);
+
+ALTER TABLE outbox_jobs ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+CREATE INDEX IF NOT EXISTS idx_outbox_jobs_user ON outbox_jobs(user_id, status, next_run_at);
+
+ALTER TABLE martin_fills ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+ALTER TABLE martin_alerts ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+
+ALTER TABLE app_notifications ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+CREATE INDEX IF NOT EXISTS idx_app_notifications_user_id ON app_notifications(user_id, id DESC);
+
+ALTER TABLE price_alerts ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner';
+CREATE INDEX IF NOT EXISTS idx_price_alerts_user ON price_alerts(user_id, triggered, symbol);
+
+CREATE TABLE risk_limits_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'owner' UNIQUE,
+    manual_paused BOOLEAN NOT NULL DEFAULT 0,
+    circuit_broken BOOLEAN NOT NULL DEFAULT 0,
+    circuit_reason TEXT NULL,
+    circuit_broken_at DATETIME NULL,
+    max_consecutive_failures INTEGER NOT NULL DEFAULT 5,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO risk_limits_v2 (id, user_id, manual_paused, circuit_broken, circuit_reason, circuit_broken_at, max_consecutive_failures, consecutive_failures, updated_at)
+SELECT id, 'owner', manual_paused, circuit_broken, circuit_reason, circuit_broken_at, max_consecutive_failures, consecutive_failures, updated_at
+FROM risk_limits;
+DROP TABLE risk_limits;
+ALTER TABLE risk_limits_v2 RENAME TO risk_limits;
+
+CREATE TABLE copy_rules_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'owner' UNIQUE,
+    sizing_mode VARCHAR(32) NOT NULL DEFAULT 'min_notional_mult',
+    sizing_value NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    direction_filter VARCHAR(16) NOT NULL DEFAULT 'BOTH',
+    symbol_whitelist TEXT NOT NULL DEFAULT '[]',
+    symbol_blacklist TEXT NOT NULL DEFAULT '[]',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO copy_rules_v2 (id, user_id, sizing_mode, sizing_value, direction_filter, symbol_whitelist, symbol_blacklist, updated_at)
+SELECT id, 'owner', sizing_mode, sizing_value, direction_filter, symbol_whitelist, symbol_blacklist, updated_at
+FROM copy_rules;
+DROP TABLE copy_rules;
+ALTER TABLE copy_rules_v2 RENAME TO copy_rules;
+
+CREATE TABLE martin_state_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL DEFAULT 'owner' UNIQUE,
+    paused BOOLEAN NOT NULL DEFAULT 0,
+    state VARCHAR(32) NOT NULL DEFAULT 'IDLE',
+    cycle_id INTEGER NOT NULL DEFAULT 0,
+    initial_entry_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    current_tp_order_id VARCHAR(64) NULL,
+    last_tp_qty NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    last_tp_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    grid_placed BOOLEAN NOT NULL DEFAULT 0,
+    grid_filled_count INTEGER NOT NULL DEFAULT 0,
+    last_tp_fill_at DATETIME NULL,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO martin_state_v2 (id, user_id, paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count, last_tp_fill_at, updated_at)
+SELECT id, 'owner', paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count, last_tp_fill_at, updated_at
+FROM martin_state;
+DROP TABLE martin_state;
+ALTER TABLE martin_state_v2 RENAME TO martin_state;
+
+CREATE TABLE martin_slots_v2 (
+    slot_id VARCHAR(64) PRIMARY KEY,
+    user_id TEXT NOT NULL DEFAULT 'owner',
+    symbol VARCHAR(32) NOT NULL,
+    config_json TEXT NOT NULL,
+    paused BOOLEAN NOT NULL DEFAULT 1,
+    state VARCHAR(32) NOT NULL DEFAULT 'IDLE',
+    cycle_id INTEGER NOT NULL DEFAULT 0,
+    initial_entry_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    current_tp_order_id VARCHAR(64) NULL,
+    last_tp_qty NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    last_tp_price NUMERIC(24, 8) NOT NULL DEFAULT '0',
+    grid_placed BOOLEAN NOT NULL DEFAULT 0,
+    grid_filled_count INTEGER NOT NULL DEFAULT 0,
+    last_tp_fill_at DATETIME NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, symbol)
+);
+INSERT INTO martin_slots_v2 (slot_id, user_id, symbol, config_json, paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count, last_tp_fill_at, created_at, updated_at)
+SELECT slot_id, 'owner', symbol, config_json, paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count, last_tp_fill_at, created_at, updated_at
+FROM martin_slots;
+DROP TABLE martin_slots;
+ALTER TABLE martin_slots_v2 RENAME TO martin_slots;
+
+CREATE TABLE trader_copy_rules_v2 (
+    user_id TEXT NOT NULL DEFAULT 'owner',
+    trader_id INTEGER NOT NULL REFERENCES monitored_traders(id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT 1,
+    notional_multiplier NUMERIC(12, 4) NULL,
+    direction_filter VARCHAR(16) NULL,
+    reverse_copy BOOLEAN NOT NULL DEFAULT 0,
+    take_profit_pct NUMERIC(10, 4) NULL,
+    stop_loss_pct NUMERIC(10, 4) NULL,
+    symbol_whitelist TEXT NOT NULL DEFAULT '[]',
+    symbol_blacklist TEXT NOT NULL DEFAULT '[]',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, trader_id)
+);
+INSERT INTO trader_copy_rules_v2 (user_id, trader_id, enabled, notional_multiplier, direction_filter, reverse_copy, take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist, updated_at)
+SELECT 'owner', trader_id, enabled, notional_multiplier, direction_filter, reverse_copy, take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist, updated_at
+FROM trader_copy_rules;
+DROP TABLE trader_copy_rules;
+ALTER TABLE trader_copy_rules_v2 RENAME TO trader_copy_rules;
+
+DROP INDEX IF EXISTS ux_martin_fills_order_id;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_martin_fills_user_order_id
+    ON martin_fills(user_id, order_id)
+    WHERE order_id IS NOT NULL;
+
+INSERT OR IGNORE INTO users (id, display_name, role, status, created_at, updated_at)
+SELECT 'owner', 'Owner', 'owner', 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+WHERE EXISTS (
+    SELECT 1 FROM runtime_configs WHERE key IN ('auth.trusted_device', 'auth.credentials')
+) OR EXISTS (
+    SELECT 1 FROM monitored_traders
+);
+
+UPDATE copy_trade_positions SET user_id = 'owner' WHERE user_id = 'default';
+UPDATE copy_trade_orders SET user_id = 'owner' WHERE user_id = 'default';
+UPDATE copy_trade_pending_orders SET user_id = 'owner' WHERE user_id = 'default';
+
+INSERT OR IGNORE INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active, created_at, updated_at)
+SELECT 'owner', id, COALESCE(slot_no, id), nick_name, 1, 0, is_active, created_at, updated_at
+FROM monitored_traders
+WHERE is_deleted = 0
+  AND EXISTS (SELECT 1 FROM users WHERE id = 'owner');
+"#;
 
 /// Registered incremental schema migrations (`version > 1`), executed in ascending version order.
 ///
 /// The v1 baseline schema itself remains managed idempotently by `db::init_schema` so legacy
 /// production `app.db` files and Cloudflare R2 snapshots without `schema_migrations` bootstrap
 /// with zero errors.
-pub const MIGRATIONS: &[Migration] = &[];
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 2,
+    name: "0002_multi_user_foundation",
+    sql: V2_MULTI_USER_SQL,
+}];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Migration {
@@ -265,17 +499,22 @@ mod tests {
         let pool = create_pool(&db_path).await.expect("create_pool");
 
         let version = get_schema_version(&pool).await.expect("version");
-        assert_eq!(version, BASELINE_VERSION);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         let first = list_applied_migrations(&pool).await.expect("list first");
-        assert_eq!(first.len(), 1);
+        assert_eq!(first.len(), 2);
         assert_eq!(first[0].version, BASELINE_VERSION);
         assert_eq!(first[0].name, BASELINE_NAME);
         assert_eq!(first[0].checksum, compute_migration_checksum(BASELINE_SQL));
+        assert_eq!(first[1].version, 2);
+        assert_eq!(first[1].name, "0002_multi_user_foundation");
 
-        // Repeated init_schema must be completely idempotent and preserve baseline metadata.
+        // Repeated init_schema must be completely idempotent and preserve migration metadata.
         init_schema(&pool).await.expect("second init_schema");
-        assert_eq!(get_schema_version(&pool).await.expect("version 2"), 1);
+        assert_eq!(
+            get_schema_version(&pool).await.expect("version 2"),
+            LATEST_SCHEMA_VERSION
+        );
         let second = list_applied_migrations(&pool).await.expect("list second");
         assert_eq!(second, first);
     }
@@ -346,7 +585,29 @@ mod tests {
         assert!(column_exists(&raw_pool, "monitored_traders", "slot_no").await);
         assert!(column_exists(&raw_pool, "copy_trade_positions", "tp_pct").await);
         assert!(column_exists(&raw_pool, "copy_trade_positions", "sl_pct").await);
-        assert_eq!(get_schema_version(&raw_pool).await.expect("version"), 1);
+        assert_eq!(
+            get_schema_version(&raw_pool).await.expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+        let owner_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = 'owner' AND role = 'owner'")
+                .fetch_one(&raw_pool)
+                .await
+                .expect("owner user seeded");
+        assert_eq!(owner_cnt, 1);
+        let sub_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM trader_subscriptions WHERE user_id = 'owner' AND trader_id = 1 AND slot_no = 1",
+        )
+        .fetch_one(&raw_pool)
+        .await
+        .expect("owner trader_subscription backfilled");
+        assert_eq!(sub_cnt, 1);
+        let pos_owner: String =
+            sqlx::query_scalar("SELECT user_id FROM copy_trade_positions WHERE id = 1")
+                .fetch_one(&raw_pool)
+                .await
+                .expect("copy_trade_positions user_id migrated");
+        assert_eq!(pos_owner, "owner");
 
         let trader_row = sqlx::query(
             "SELECT unique_code, nick_name, slot_no, consecutive_errors FROM monitored_traders WHERE id = 1",
@@ -376,16 +637,14 @@ mod tests {
         let db_path = temp_db_path(&dir, "r2_fp.db");
         let pool = create_pool(&db_path).await.expect("create_pool");
 
-        // Populate representative Tier-1 data and drop schema_migrations to mimic a pre-migration DB.
         sqlx::raw_sql(
             r#"
             INSERT INTO monitored_traders (id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted)
             VALUES (1, 'okx', 'FP_TRADER', 'Alpha', 1, 3, 0);
             INSERT INTO trader_positions (id, trader_id, sub_pos_id, inst_id, pos_side, open_avg_px, open_time, sub_pos_status, leverage)
             VALUES (1, 1, 'sub-fp-1', 'ETH-USDT-SWAP', 'long', '3000', 1700000000, 'open', '5');
-            INSERT INTO copy_trade_positions (id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, status)
-            VALUES (1, 1, 'sub-fp-1', 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '1.0', '3000', 'open');
-            DROP TABLE schema_migrations;
+            INSERT INTO copy_trade_positions (id, user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, status)
+            VALUES (1, 'owner', 1, 'sub-fp-1', 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '1.0', '3000', 'open');
             "#,
         )
         .execute(&pool)
@@ -399,24 +658,24 @@ mod tests {
         let version = ensure_baseline_and_migrate(&pool)
             .await
             .expect("ensure_baseline_and_migrate");
-        assert_eq!(version, 1);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
-        let fp_after_v1 = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
+        let fp_after_idempotent = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
             .await
-            .expect("fp after v1");
-        assert_eq!(fp_before, fp_after_v1);
+            .expect("fp after idempotent");
+        assert_eq!(fp_before, fp_after_idempotent);
 
         // Recording an incremental migration touching a non-Tier-1 table also preserves the fingerprint.
-        const V2: &[Migration] = &[Migration {
-            version: 2,
-            name: "0002_aux_meta",
+        const V100: &[Migration] = &[Migration {
+            version: 100,
+            name: "0100_aux_meta",
             sql: "CREATE TABLE migration_aux_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         }];
-        assert_eq!(apply_migrations(&pool, V2).await.expect("apply v2"), 2);
-        let fp_after_v2 = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
+        assert_eq!(apply_migrations(&pool, V100).await.expect("apply v100"), 100);
+        let fp_after_v100 = crate::services::r2_backup::compute_tier1_fingerprint(&pool)
             .await
-            .expect("fp after v2");
-        assert_eq!(fp_before, fp_after_v2);
+            .expect("fp after v100");
+        assert_eq!(fp_before, fp_after_v100);
     }
 
     #[tokio::test]
@@ -425,60 +684,161 @@ mod tests {
         let db_path = temp_db_path(&dir, "incremental.db");
         let pool = create_pool(&db_path).await.expect("create_pool");
 
-        assert_eq!(get_schema_version(&pool).await.expect("v1"), 1);
+        assert_eq!(
+            get_schema_version(&pool).await.expect("latest"),
+            LATEST_SCHEMA_VERSION
+        );
 
-        const V2: Migration = Migration {
-            version: 2,
-            name: "0002_create_probe",
+        const V100: Migration = Migration {
+            version: 100,
+            name: "0100_create_probe",
             sql: r#"
-                CREATE TABLE v2_probe (
+                CREATE TABLE v100_probe (
                     id INTEGER PRIMARY KEY,
                     note TEXT NOT NULL
                 );
-                INSERT INTO v2_probe (id, note) VALUES (1, 'applied');
+                INSERT INTO v100_probe (id, note) VALUES (1, 'applied');
             "#,
         };
 
-        let ver = apply_migrations(&pool, &[V2]).await.expect("apply v2");
-        assert_eq!(ver, 2);
-        assert_eq!(get_schema_version(&pool).await.expect("check v2"), 2);
-        let note: String = sqlx::query_scalar("SELECT note FROM v2_probe WHERE id = 1")
+        let ver = apply_migrations(&pool, &[V100]).await.expect("apply v100");
+        assert_eq!(ver, 100);
+        assert_eq!(get_schema_version(&pool).await.expect("check v100"), 100);
+        let note: String = sqlx::query_scalar("SELECT note FROM v100_probe WHERE id = 1")
             .fetch_one(&pool)
             .await
-            .expect("read v2_probe");
+            .expect("read v100_probe");
         assert_eq!(note, "applied");
 
-        // Re-running v2 must be idempotent.
-        assert_eq!(apply_migrations(&pool, &[V2]).await.expect("reapply v2"), 2);
+        // Re-running v100 must be idempotent.
+        assert_eq!(
+            apply_migrations(&pool, &[V100]).await.expect("reapply v100"),
+            100
+        );
 
         // Mutating an already-applied migration's SQL must fail checksum verification.
-        const V2_TAMPERED: Migration = Migration {
-            version: 2,
-            name: "0002_create_probe",
-            sql: "CREATE TABLE v2_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL, extra INT);",
+        const V100_TAMPERED: Migration = Migration {
+            version: 100,
+            name: "0100_create_probe",
+            sql: "CREATE TABLE v100_probe (id INTEGER PRIMARY KEY, note TEXT NOT NULL, extra INT);",
         };
-        assert!(apply_migrations(&pool, &[V2_TAMPERED]).await.is_err());
+        assert!(apply_migrations(&pool, &[V100_TAMPERED]).await.is_err());
 
-        // A failing v3 migration must roll back completely (including DDL) without advancing schema_migrations.
-        const V3_FAIL: Migration = Migration {
-            version: 3,
-            name: "0003_broken",
+        // A failing v101 migration must roll back completely (including DDL) without advancing schema_migrations.
+        const V101_FAIL: Migration = Migration {
+            version: 101,
+            name: "0101_broken",
             sql: r#"
-                CREATE TABLE v3_should_rollback (id INTEGER PRIMARY KEY);
+                CREATE TABLE v101_should_rollback (id INTEGER PRIMARY KEY);
                 INSERT INTO nonexistent_table_for_rollback_test (id) VALUES (1);
             "#,
         };
 
-        let res = apply_migrations(&pool, &[V2, V3_FAIL]).await;
-        assert!(res.is_err(), "failing v3 must return error");
-        assert_eq!(get_schema_version(&pool).await.expect("still v2"), 2);
+        let res = apply_migrations(&pool, &[V100, V101_FAIL]).await;
+        assert!(res.is_err(), "failing v101 must return error");
+        assert_eq!(get_schema_version(&pool).await.expect("still v100"), 100);
         assert!(
-            !table_exists(&pool, "v3_should_rollback").await,
-            "DDL from failed v3 must be rolled back"
+            !table_exists(&pool, "v101_should_rollback").await,
+            "DDL from failed v101 must be rolled back"
         );
 
         let applied = list_applied_migrations(&pool).await.expect("applied list");
         let versions: Vec<i64> = applied.into_iter().map(|m| m.version).collect();
-        assert_eq!(versions, vec![1, 2]);
+        assert_eq!(versions, vec![1, 2, 100]);
+    }
+
+    #[tokio::test]
+    async fn v2_multi_user_schema_allows_multiple_users_and_enforces_single_owner() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = temp_db_path(&dir, "multi_user.db");
+        let pool = create_pool(&db_path).await.expect("create_pool");
+
+        // Insert owner + two members; second owner must fail.
+        sqlx::query("INSERT INTO users (id, display_name, role) VALUES ('owner', 'Owner', 'owner')")
+            .execute(&pool)
+            .await
+            .expect("insert owner");
+        sqlx::query("INSERT INTO users (id, display_name, role) VALUES ('m1', 'Alice', 'member')")
+            .execute(&pool)
+            .await
+            .expect("insert m1");
+        sqlx::query("INSERT INTO users (id, display_name, role) VALUES ('m2', 'Bob', 'member')")
+            .execute(&pool)
+            .await
+            .expect("insert m2");
+        assert!(
+            sqlx::query("INSERT INTO users (id, display_name, role) VALUES ('owner2', 'Dup', 'owner')")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "partial unique index must enforce a single owner"
+        );
+
+        // Per-user rows in risk_limits, copy_rules, martin_state, martin_slots (same symbol!), and trader_copy_rules.
+        sqlx::query("INSERT INTO risk_limits (user_id) VALUES ('m1'), ('m2')")
+            .execute(&pool)
+            .await
+            .expect("multi-user risk_limits");
+        sqlx::query("INSERT INTO copy_rules (user_id) VALUES ('m1'), ('m2')")
+            .execute(&pool)
+            .await
+            .expect("multi-user copy_rules");
+        sqlx::query("INSERT INTO martin_state (user_id) VALUES ('m1'), ('m2')")
+            .execute(&pool)
+            .await
+            .expect("multi-user martin_state");
+        sqlx::query(
+            "INSERT INTO martin_slots (slot_id, user_id, symbol, config_json) VALUES ('s1', 'm1', 'BTCUSDT', '{}'), ('s2', 'm2', 'BTCUSDT', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .expect("different users may trade same martin symbol");
+
+        sqlx::query(
+            "INSERT INTO monitored_traders (id, exchange, unique_code, nick_name) VALUES (1, 'okx', 'T1', 'Trader1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert trader");
+        sqlx::query(
+            "INSERT INTO trader_copy_rules (user_id, trader_id) VALUES ('m1', 1), ('m2', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("different users may configure same trader copy rule");
+
+        // martin_fills order_id uniqueness is scoped per user.
+        sqlx::query(
+            "INSERT INTO martin_fills (user_id, cycle_id, side, fill_type, price, quantity, order_id) VALUES ('m1', 1, 'BUY', 'BASE', '10', '1', 'ord-1'), ('m2', 1, 'BUY', 'BASE', '10', '1', 'ord-1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("same order_id allowed across different users");
+
+        // exchange_account_claims enforces cross-user uniqueness on API key and UID fingerprints.
+        sqlx::query(
+            "INSERT INTO exchange_account_claims (user_id, venue, api_key_fingerprint, exchange_uid_fingerprint) VALUES ('m1', 'binance', 'fp_key_1', 'fp_uid_1')",
+        )
+        .execute(&pool)
+        .await
+        .expect("claim m1");
+        assert!(
+            sqlx::query(
+                "INSERT INTO exchange_account_claims (user_id, venue, api_key_fingerprint, exchange_uid_fingerprint) VALUES ('m2', 'binance', 'fp_key_1', 'fp_uid_2')",
+            )
+            .execute(&pool)
+            .await
+            .is_err(),
+            "duplicate api_key_fingerprint across users must fail"
+        );
+        assert!(
+            sqlx::query(
+                "INSERT INTO exchange_account_claims (user_id, venue, api_key_fingerprint, exchange_uid_fingerprint) VALUES ('m2', 'binance', 'fp_key_2', 'fp_uid_1')",
+            )
+            .execute(&pool)
+            .await
+            .is_err(),
+            "duplicate exchange_uid_fingerprint across users must fail"
+        );
     }
 }

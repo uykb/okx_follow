@@ -566,7 +566,7 @@ async fn test_p0_health_capabilities_and_cors_headers() {
         let mut ip_cache = state.public_ip_cache.write().await;
         *ip_cache = (Utc::now().timestamp(), Some("203.0.113.42".to_string()));
     }
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let health_resp = app
         .clone()
@@ -582,11 +582,38 @@ async fn test_p0_health_capabilities_and_cors_headers() {
     let body = health_resp.into_body().collect().await.unwrap().to_bytes();
     let json_val: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json_val["server_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json_val["public_ip"], "203.0.113.42");
-    assert_eq!(json_val["data"]["server_version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json_val["data"]["public_ip"], "203.0.113.42");
-    assert_eq!(json_val["data"]["capabilities"]["r2_enabled"], false);
-    assert_eq!(json_val["data"]["capabilities"]["copytrade_enabled"], true);
+    // Unauthenticated /health must omit internal ops fields (ADR 0011).
+    assert!(json_val.get("public_ip").is_none());
+    assert!(json_val["data"].get("public_ip").is_none());
+    assert!(json_val["data"].get("capabilities").is_none());
+    assert!(json_val["data"].get("r2_backup").is_none());
+    assert!(json_val.get("pairing_mode_env_active").is_none());
+
+    // Authenticated Instance Owner receives full ops telemetry on /health.
+    let owner_tok = login_bearer_device(&app, &state).await;
+    let owner_health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_health_resp.status(), StatusCode::OK);
+    let owner_body = owner_health_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let owner_json: Value = serde_json::from_slice(&owner_body).unwrap();
+    assert_eq!(owner_json["public_ip"], "203.0.113.42");
+    assert_eq!(owner_json["data"]["public_ip"], "203.0.113.42");
+    assert_eq!(owner_json["data"]["capabilities"]["r2_enabled"], false);
+    assert_eq!(owner_json["data"]["capabilities"]["copytrade_enabled"], true);
 
     let preflight = app
         .oneshot(
@@ -2113,6 +2140,13 @@ async fn test_phase3_analytics_overview_and_6d_trader_scoring() {
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active, created_at, updated_at) VALUES ('owner', 2, 2, 'HL_LOSER', 1, 0, 1, ?1, ?1)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Trader 1: winning trades with low slippage
     for (idx, pnl) in [120.0, 80.0, -20.0].iter().enumerate() {
@@ -2415,10 +2449,18 @@ async fn test_batch1_core_plugins_copytrade_targets_and_hl_pos() {
     // 3. PUT /api/v1/copytrade/targets/:trader_id toggles target & DELETE cleans it up
     let now_str = chrono::Utc::now().to_rfc3339();
     let tid: i64 = sqlx::query_scalar(
-        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'hyperliquid', '0xabc123def4567890abc123def4567890abc123de', 'WhaleA', 1, 5, ?1, ?1, 0) RETURNING id",
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('owner', 1, 'hyperliquid', '0xabc123def4567890abc123def4567890abc123de', 'WhaleA', 1, 5, ?1, ?1, 0) RETURNING id",
     )
     .bind(&now_str)
     .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active, created_at, updated_at) VALUES ('owner', ?1, 1, 'WhaleA', 1, 0, 1, ?2, ?2)",
+    )
+    .bind(tid)
+    .bind(&now_str)
+    .execute(&pool)
     .await
     .unwrap();
 

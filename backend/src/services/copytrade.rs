@@ -152,12 +152,7 @@ impl CopyTradeService {
 
     fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
         if let Some(ref tx) = self.state_delta_tx {
-            let _ = tx.send(StateDeltaEvent {
-                topic: topic.to_string(),
-                action: action.to_string(),
-                symbol: symbol.map(|s| s.to_string()),
-                ts: Utc::now().to_rfc3339(),
-            });
+            let _ = tx.send(StateDeltaEvent::global(topic, action, symbol));
         }
     }
 

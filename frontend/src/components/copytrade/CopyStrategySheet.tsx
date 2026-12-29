@@ -42,9 +42,9 @@ export function CopyStrategySheet({
   const [whiteInput, setWhiteInput] = useState("");
   const [blackInput, setBlackInput] = useState("");
 
-  const { data: sysCfg } = useQuery({
-    queryKey: ["systemConfig"],
-    queryFn: api.getSystemConfig,
+  const { data: myStrategy } = useQuery({
+    queryKey: ["myCopyTradeStrategy"],
+    queryFn: api.getMyCopyTradeStrategy,
     enabled: open && tab === "params",
   });
 
@@ -55,24 +55,23 @@ export function CopyStrategySheet({
   });
 
   const { data: plugins = [] } = useQuery({
-    queryKey: ["plugins"],
-    queryFn: api.getPlugins,
+    queryKey: ["myPlugins"],
+    queryFn: api.getMyPlugins,
     enabled: open && tab === "venues",
   });
 
   useEffect(() => {
-    const st = sysCfg?.copytrade_strategy;
-    if (!st) return;
-    setMultiplier(String(st.notional_multiplier ?? 1));
-    setMarginType(st.margin_type || "CROSSED");
+    if (!myStrategy) return;
+    setMultiplier(String(myStrategy.notional_multiplier ?? 1));
+    setMarginType(myStrategy.margin_type || "CROSSED");
     setLeverageCaps(
-      Object.entries(st.symbol_leverage_caps || {})
+      Object.entries(myStrategy.symbol_leverage_caps || {})
         .map(([k, v]) => `${k}:${v}`)
         .join(",")
     );
-    setMaxOpenAge(String(st.max_open_age_sec ?? 60));
-    setMaxAddMult(String(st.max_add_multiplier ?? 3));
-  }, [sysCfg]);
+    setMaxOpenAge(String(myStrategy.max_open_age_sec ?? 60));
+    setMaxAddMult(String(myStrategy.max_add_multiplier ?? 3));
+  }, [myStrategy]);
 
   useEffect(() => {
     if (!open || !copyRules) return;
@@ -81,20 +80,34 @@ export function CopyStrategySheet({
     setBlacklist(copyRules.symbol_blacklist || []);
   }, [open, copyRules]);
 
+  const parseCapsText = (raw: string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const part of raw.split(/[\s,，]+/)) {
+      const [sym, val] = part.split(":");
+      const s = sym?.trim().toUpperCase();
+      const n = Number(val?.trim());
+      if (s && Number.isFinite(n) && n > 0) {
+        out[s] = Math.round(n);
+      }
+    }
+    return out;
+  };
+
   const saveParamsMutation = useMutation({
-    mutationFn: () =>
-      api.updateSystemConfig({
-        copytrade_strategy: {
-          notional_multiplier: Number(multiplier) || 1,
-          margin_type: marginType,
-          symbol_leverage_caps_text: leverageCaps.trim(),
-          max_open_age_sec: Number(maxOpenAge) || 60,
-          max_add_multiplier: Number(maxAddMult) || 3,
-        },
-      }),
+    mutationFn: async () => {
+      const base = myStrategy || (await api.getMyCopyTradeStrategy());
+      return api.updateMyCopyTradeStrategy({
+        ...base,
+        notional_multiplier: Number(multiplier) || 1,
+        margin_type: marginType,
+        symbol_leverage_caps: parseCapsText(leverageCaps),
+        max_open_age_sec: Number(maxOpenAge) || 60,
+        max_add_multiplier: Number(maxAddMult) || 3,
+      });
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] });
-      queryClient.invalidateQueries({ queryKey: ["systemConfig"] });
+      queryClient.invalidateQueries({ queryKey: ["myCopyTradeStrategy"] });
       emitIsland({ message: "参数已保存", tone: "success", durationMs: 1400 });
     },
     onError: (err: Error) => {
@@ -121,9 +134,9 @@ export function CopyStrategySheet({
 
   const togglePluginMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      api.updatePlugin(id, { enabled }),
+      api.updateMyPlugin(id, { enabled }),
     onSuccess: (updated) => {
-      queryClient.setQueryData<PluginItem[]>(["plugins"], (prev) =>
+      queryClient.setQueryData<PluginItem[]>(["myPlugins"], (prev) =>
         (prev || []).map((p) => (p.id === updated.id ? updated : p))
       );
       queryClient.invalidateQueries({ queryKey: ["executionVenues"] });

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::broadcast;
 
-use crate::{error::AppError, models::PositionEvent};
+use crate::{config_store::OWNER_USER_ID, error::AppError, models::PositionEvent};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StateDeltaEvent {
@@ -17,11 +17,37 @@ pub struct StateDeltaEvent {
     pub action: String,
     pub symbol: Option<String>,
     pub ts: String,
+    #[serde(skip_serializing, default)]
+    pub target_user_id: Option<String>,
+}
+
+impl StateDeltaEvent {
+    pub fn global(topic: &str, action: &str, symbol: Option<&str>) -> Self {
+        Self {
+            topic: topic.to_string(),
+            action: action.to_string(),
+            symbol: symbol.map(|s| s.to_string()),
+            ts: Utc::now().to_rfc3339(),
+            target_user_id: None,
+        }
+    }
+
+    pub fn for_user(user_id: &str, topic: &str, action: &str, symbol: Option<&str>) -> Self {
+        Self {
+            topic: topic.to_string(),
+            action: action.to_string(),
+            symbol: symbol.map(|s| s.to_string()),
+            ts: Utc::now().to_rfc3339(),
+            target_user_id: Some(user_id.to_string()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppNotification {
     pub id: i64,
+    #[serde(skip_serializing, default = "default_owner_user_id")]
+    pub user_id: String,
     pub category: String,
     pub severity: String,
     pub title: String,
@@ -30,6 +56,10 @@ pub struct AppNotification {
     pub read_at: Option<String>,
     pub acked_at: Option<String>,
     pub created_at: String,
+}
+
+fn default_owner_user_id() -> String {
+    OWNER_USER_ID.to_string()
 }
 
 pub fn route_for_category(category: &str) -> &'static str {
@@ -368,6 +398,16 @@ pub trait NotifierBackend: Send + Sync {
             }
         })
     }
+    fn send_user_structured_alert(
+        &self,
+        _user_id: &str,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> BoxFuture<'_, NotifyOutcome> {
+        self.send_structured_alert(category, severity, title, body)
+    }
     fn send_alert_with_cooldown(
         &self,
         _dedup_key: &str,
@@ -381,6 +421,7 @@ pub trait NotifierBackend: Send + Sync {
 pub struct AppNotifier {
     alert_cooldowns: Mutex<HashMap<String, DateTime<Utc>>>,
     alert_prefs: RwLock<AlertPreferences>,
+    user_alert_prefs: RwLock<HashMap<String, AlertPreferences>>,
     pool: Option<SqlitePool>,
     app_tx: broadcast::Sender<AppNotification>,
 }
@@ -397,6 +438,7 @@ impl AppNotifier {
         Self {
             alert_cooldowns: Mutex::new(HashMap::new()),
             alert_prefs: RwLock::new(AlertPreferences::default()),
+            user_alert_prefs: RwLock::new(HashMap::new()),
             pool: None,
             app_tx,
         }
@@ -427,7 +469,38 @@ impl AppNotifier {
                         .alert_prefs
                         .write()
                         .unwrap_or_else(|p| p.into_inner());
-                    *guard = norm;
+                    *guard = norm.clone();
+                    let mut uguard = self
+                        .user_alert_prefs
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    uguard.insert(OWNER_USER_ID.to_string(), norm);
+                }
+            }
+        }
+
+        if let Ok(rows) = sqlx::query(
+            "SELECT user_id, value_json FROM user_configs WHERE key = 'alert_prefs'",
+        )
+        .fetch_all(pool)
+        .await
+        {
+            let mut uguard = self
+                .user_alert_prefs
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for row in rows {
+                let uid: String = row.try_get("user_id").unwrap_or_default();
+                let raw: String = row.try_get("value_json").unwrap_or_default();
+                if let Ok(parsed) = serde_json::from_str::<AlertPreferences>(&raw) {
+                    let norm = parsed.normalized();
+                    if norm.validate().is_ok() {
+                        if uid == OWNER_USER_ID {
+                            *self.alert_prefs.write().unwrap_or_else(|p| p.into_inner()) =
+                                norm.clone();
+                        }
+                        uguard.insert(uid, norm);
+                    }
                 }
             }
         }
@@ -456,15 +529,29 @@ impl AppNotifier {
         }
     }
 
-    pub async fn get_alert_prefs(&self) -> AlertPreferences {
-        self.alert_prefs
+    pub async fn get_user_alert_prefs(&self, user_id: &str) -> AlertPreferences {
+        if let Some(p) = self
+            .user_alert_prefs
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .get(user_id)
+            .cloned()
+        {
+            return p;
+        }
+        if user_id == OWNER_USER_ID {
+            return self
+                .alert_prefs
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
+        AlertPreferences::default()
     }
 
-    pub async fn set_alert_prefs(
+    pub async fn set_user_alert_prefs(
         &self,
+        user_id: &str,
         prefs: AlertPreferences,
         updated_by: &str,
     ) -> Result<AlertPreferences, String> {
@@ -477,25 +564,50 @@ impl AppNotifier {
             let now_str = Utc::now().to_rfc3339();
             sqlx::query(
                 r#"
-                INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
-                VALUES ('alert_prefs', ?1, 0, 1, ?2, ?3)
-                ON CONFLICT(key) DO UPDATE SET
+                INSERT INTO user_configs (user_id, key, value_json, is_encrypted, version, updated_at)
+                VALUES (?1, 'alert_prefs', ?2, 0, 1, ?3)
+                ON CONFLICT(user_id, key) DO UPDATE SET
                     value_json = excluded.value_json,
-                    is_secret = 0,
-                    version = runtime_configs.version + 1,
-                    updated_by = excluded.updated_by,
+                    version = user_configs.version + 1,
                     updated_at = excluded.updated_at
                 "#,
             )
+            .bind(user_id)
             .bind(&value_json)
-            .bind(updated_by)
             .bind(&now_str)
             .execute(pool)
             .await
-            .map_err(|e| format!("保存告警配置失败: {e}"))?;
+            .map_err(|e| format!("保存用户告警配置失败: {e}"))?;
+
+            if user_id == OWNER_USER_ID {
+                sqlx::query(
+                    r#"
+                    INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
+                    VALUES ('alert_prefs', ?1, 0, 1, ?2, ?3)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        is_secret = 0,
+                        version = runtime_configs.version + 1,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    "#,
+                )
+                .bind(&value_json)
+                .bind(updated_by)
+                .bind(&now_str)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("保存告警配置失败: {e}"))?;
+            }
         }
 
         {
+            self.user_alert_prefs
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(user_id.to_string(), norm.clone());
+        }
+        if user_id == OWNER_USER_ID {
             let mut guard = self
                 .alert_prefs
                 .write()
@@ -503,6 +615,19 @@ impl AppNotifier {
             *guard = norm.clone();
         }
         Ok(norm)
+    }
+
+    pub async fn get_alert_prefs(&self) -> AlertPreferences {
+        self.get_user_alert_prefs(OWNER_USER_ID).await
+    }
+
+    pub async fn set_alert_prefs(
+        &self,
+        prefs: AlertPreferences,
+        updated_by: &str,
+    ) -> Result<AlertPreferences, String> {
+        self.set_user_alert_prefs(OWNER_USER_ID, prefs, updated_by)
+            .await
     }
 
     pub async fn save_alert_cooldowns(&self) {
@@ -544,8 +669,9 @@ impl AppNotifier {
         self.app_tx.subscribe()
     }
 
-    async fn insert_and_broadcast_alert(
+    pub async fn insert_and_broadcast_user_alert(
         &self,
+        user_id: &str,
         category: &str,
         severity: &str,
         title: &str,
@@ -557,10 +683,11 @@ impl AppNotifier {
         if let Some(ref pool) = self.pool {
             match sqlx::query(
                 r#"
-                INSERT INTO app_notifications (category, severity, title, body, route, created_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                INSERT INTO app_notifications (user_id, category, severity, title, body, route, created_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                 "#,
             )
+            .bind(user_id)
             .bind(category)
             .bind(severity)
             .bind(title)
@@ -580,6 +707,7 @@ impl AppNotifier {
         }
         let alert = AppNotification {
             id,
+            user_id: user_id.to_string(),
             category: category.to_string(),
             severity: severity.to_string(),
             title: title.to_string(),
@@ -593,18 +721,31 @@ impl AppNotifier {
         alert
     }
 
-    pub async fn publish_app_alert(
+    async fn insert_and_broadcast_alert(
         &self,
         category: &str,
         severity: &str,
         title: &str,
         body: &str,
     ) -> AppNotification {
-        let prefs = self.get_alert_prefs().await;
+        self.insert_and_broadcast_user_alert(OWNER_USER_ID, category, severity, title, body)
+            .await
+    }
+
+    pub async fn publish_user_app_alert(
+        &self,
+        user_id: &str,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> AppNotification {
+        let prefs = self.get_user_alert_prefs(user_id).await;
         if !prefs.should_deliver(category, severity, current_gmt8_hour()) {
-            tracing::debug!(category, severity, title, "Suppressed app alert by preferences");
+            tracing::debug!(user_id, category, severity, title, "Suppressed app alert by preferences");
             return AppNotification {
                 id: 0,
+                user_id: user_id.to_string(),
                 category: category.to_string(),
                 severity: severity.to_string(),
                 title: title.to_string(),
@@ -615,12 +756,24 @@ impl AppNotifier {
                 created_at: Utc::now().to_rfc3339(),
             };
         }
-        self.insert_and_broadcast_alert(category, severity, title, body)
+        self.insert_and_broadcast_user_alert(user_id, category, severity, title, body)
             .await
     }
 
-    pub async fn list_app_alerts_since(
+    pub async fn publish_app_alert(
         &self,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> AppNotification {
+        self.publish_user_app_alert(OWNER_USER_ID, category, severity, title, body)
+            .await
+    }
+
+    pub async fn list_user_app_alerts_since(
+        &self,
+        user_id: &str,
         since_id: i64,
         limit: i64,
     ) -> Result<(Vec<AppNotification>, i64), AppError> {
@@ -631,13 +784,14 @@ impl AppNotifier {
         let rows = if since_id > 0 {
             sqlx::query(
                 r#"
-                SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
+                SELECT id, user_id, category, severity, title, body, route, read_at, acked_at, created_at
                 FROM app_notifications
-                WHERE id > ?1
+                WHERE user_id = ?1 AND id > ?2
                 ORDER BY id ASC
-                LIMIT ?2
+                LIMIT ?3
                 "#,
             )
+            .bind(user_id)
             .bind(since_id)
             .bind(capped)
             .fetch_all(pool)
@@ -645,26 +799,40 @@ impl AppNotifier {
         } else {
             sqlx::query(
                 r#"
-                SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
+                SELECT id, user_id, category, severity, title, body, route, read_at, acked_at, created_at
                 FROM app_notifications
+                WHERE user_id = ?1
                 ORDER BY id DESC
-                LIMIT ?1
+                LIMIT ?2
                 "#,
             )
+            .bind(user_id)
             .bind(capped)
             .fetch_all(pool)
             .await?
         };
         let items = rows.into_iter().map(Self::row_to_app_notification).collect();
-        let (latest_id,): (i64,) =
-            sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM app_notifications")
-                .fetch_one(pool)
-                .await?;
+        let (latest_id,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(id), 0) FROM app_notifications WHERE user_id = ?1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
         Ok((items, latest_id))
     }
 
-    pub async fn list_app_alerts_before(
+    pub async fn list_app_alerts_since(
         &self,
+        since_id: i64,
+        limit: i64,
+    ) -> Result<(Vec<AppNotification>, i64), AppError> {
+        self.list_user_app_alerts_since(OWNER_USER_ID, since_id, limit)
+            .await
+    }
+
+    pub async fn list_user_app_alerts_before(
+        &self,
+        user_id: &str,
         before_id: i64,
         limit: i64,
     ) -> Result<(Vec<AppNotification>, i64), AppError> {
@@ -674,23 +842,35 @@ impl AppNotifier {
         let capped = limit.clamp(1, 100);
         let rows = sqlx::query(
             r#"
-            SELECT id, category, severity, title, body, route, read_at, acked_at, created_at
+            SELECT id, user_id, category, severity, title, body, route, read_at, acked_at, created_at
             FROM app_notifications
-            WHERE id < ?1
+            WHERE user_id = ?1 AND id < ?2
             ORDER BY id DESC
-            LIMIT ?2
+            LIMIT ?3
             "#,
         )
+        .bind(user_id)
         .bind(before_id)
         .bind(capped)
         .fetch_all(pool)
         .await?;
         let items = rows.into_iter().map(Self::row_to_app_notification).collect();
-        let (latest_id,): (i64,) =
-            sqlx::query_as("SELECT COALESCE(MAX(id), 0) FROM app_notifications")
-                .fetch_one(pool)
-                .await?;
+        let (latest_id,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(id), 0) FROM app_notifications WHERE user_id = ?1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
         Ok((items, latest_id))
+    }
+
+    pub async fn list_app_alerts_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<(Vec<AppNotification>, i64), AppError> {
+        self.list_user_app_alerts_before(OWNER_USER_ID, before_id, limit)
+            .await
     }
 
     fn row_to_app_notification(row: sqlx::sqlite::SqliteRow) -> AppNotification {
@@ -703,6 +883,9 @@ impl AppNotifier {
             .unwrap_or_else(|| route_for_category(&category).to_string());
         AppNotification {
             id: row.get("id"),
+            user_id: row
+                .try_get::<String, _>("user_id")
+                .unwrap_or_else(|_| OWNER_USER_ID.to_string()),
             category,
             severity: row.get("severity"),
             title: row.get("title"),
@@ -714,88 +897,130 @@ impl AppNotifier {
         }
     }
 
-    pub async fn unread_app_alerts_count(&self) -> Result<i64, AppError> {
+    pub async fn unread_user_app_alerts_count(&self, user_id: &str) -> Result<i64, AppError> {
         let Some(ref pool) = self.pool else {
             return Ok(0);
         };
-        let (cnt,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM app_notifications WHERE read_at IS NULL")
-                .fetch_one(pool)
-                .await?;
+        let (cnt,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM app_notifications WHERE user_id = ?1 AND read_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?;
         Ok(cnt)
     }
 
-    pub async fn mark_app_alerts_read(&self, up_to_id: Option<i64>) -> Result<u64, AppError> {
+    pub async fn unread_app_alerts_count(&self) -> Result<i64, AppError> {
+        self.unread_user_app_alerts_count(OWNER_USER_ID).await
+    }
+
+    pub async fn mark_user_app_alerts_read(
+        &self,
+        user_id: &str,
+        up_to_id: Option<i64>,
+    ) -> Result<u64, AppError> {
         let Some(ref pool) = self.pool else {
             return Ok(0);
         };
         let now_str = Utc::now().to_rfc3339();
         let res = if let Some(max_id) = up_to_id {
             sqlx::query(
-                "UPDATE app_notifications SET read_at = ?1 WHERE read_at IS NULL AND id <= ?2",
+                "UPDATE app_notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL AND id <= ?3",
             )
             .bind(&now_str)
+            .bind(user_id)
             .bind(max_id)
             .execute(pool)
             .await?
         } else {
-            sqlx::query("UPDATE app_notifications SET read_at = ?1 WHERE read_at IS NULL")
-                .bind(&now_str)
-                .execute(pool)
-                .await?
+            sqlx::query(
+                "UPDATE app_notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL",
+            )
+            .bind(&now_str)
+            .bind(user_id)
+            .execute(pool)
+            .await?
         };
         Ok(res.rows_affected())
     }
 
-    pub async fn ack_app_alert(&self, id: i64) -> Result<bool, AppError> {
+    pub async fn mark_app_alerts_read(&self, up_to_id: Option<i64>) -> Result<u64, AppError> {
+        self.mark_user_app_alerts_read(OWNER_USER_ID, up_to_id).await
+    }
+
+    pub async fn ack_user_app_alert(&self, user_id: &str, id: i64) -> Result<bool, AppError> {
         let Some(ref pool) = self.pool else {
             return Ok(false);
         };
         let now_str = Utc::now().to_rfc3339();
         let res = sqlx::query(
-            "UPDATE app_notifications SET acked_at = ?1, read_at = COALESCE(read_at, ?1) WHERE id = ?2",
+            "UPDATE app_notifications SET acked_at = ?1, read_at = COALESCE(read_at, ?1) WHERE id = ?2 AND user_id = ?3",
         )
         .bind(&now_str)
         .bind(id)
+        .bind(user_id)
         .execute(pool)
         .await?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn delete_app_alert(&self, id: i64) -> Result<bool, AppError> {
+    pub async fn ack_app_alert(&self, id: i64) -> Result<bool, AppError> {
+        self.ack_user_app_alert(OWNER_USER_ID, id).await
+    }
+
+    pub async fn delete_user_app_alert(&self, user_id: &str, id: i64) -> Result<bool, AppError> {
         let Some(ref pool) = self.pool else {
             return Ok(false);
         };
-        let res = sqlx::query("DELETE FROM app_notifications WHERE id = ?1")
+        let res = sqlx::query("DELETE FROM app_notifications WHERE id = ?1 AND user_id = ?2")
             .bind(id)
+            .bind(user_id)
             .execute(pool)
             .await?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn clear_app_alerts(&self, read_only: bool) -> Result<u64, AppError> {
+    pub async fn delete_app_alert(&self, id: i64) -> Result<bool, AppError> {
+        self.delete_user_app_alert(OWNER_USER_ID, id).await
+    }
+
+    pub async fn clear_user_app_alerts(
+        &self,
+        user_id: &str,
+        read_only: bool,
+    ) -> Result<u64, AppError> {
         let Some(ref pool) = self.pool else {
             return Ok(0);
         };
         let res = if read_only {
-            sqlx::query("DELETE FROM app_notifications WHERE read_at IS NOT NULL")
+            sqlx::query("DELETE FROM app_notifications WHERE user_id = ?1 AND read_at IS NOT NULL")
+                .bind(user_id)
                 .execute(pool)
                 .await?
         } else {
-            sqlx::query("DELETE FROM app_notifications")
+            sqlx::query("DELETE FROM app_notifications WHERE user_id = ?1")
+                .bind(user_id)
                 .execute(pool)
                 .await?
         };
         Ok(res.rows_affected())
     }
 
-    pub async fn send_app_test_alert(&self) -> AppNotification {
+    pub async fn clear_app_alerts(&self, read_only: bool) -> Result<u64, AppError> {
+        self.clear_user_app_alerts(OWNER_USER_ID, read_only).await
+    }
+
+    pub async fn send_user_app_test_alert(&self, user_id: &str) -> AppNotification {
         let body = format!(
             "本机提醒通道已就绪，可实时接收交易与风控通知。\n时间: {} (GMT+8)",
             format_gmt8_now()
         );
-        self.insert_and_broadcast_alert("system", "info", "CoinSent 测试提醒", &body)
+        self.insert_and_broadcast_user_alert(user_id, "system", "info", "CoinSent 测试提醒", &body)
             .await
+    }
+
+    pub async fn send_app_test_alert(&self) -> AppNotification {
+        self.send_user_app_test_alert(OWNER_USER_ID).await
     }
 
     pub fn allow_alert_key(&self, dedup_key: &str, cooldown_sec: i64) -> bool {
@@ -863,19 +1088,32 @@ impl NotifierBackend for AppNotifier {
         title: &str,
         body: &str,
     ) -> BoxFuture<'_, NotifyOutcome> {
+        self.send_user_structured_alert(OWNER_USER_ID, category, severity, title, body)
+    }
+
+    fn send_user_structured_alert(
+        &self,
+        user_id: &str,
+        category: &str,
+        severity: &str,
+        title: &str,
+        body: &str,
+    ) -> BoxFuture<'_, NotifyOutcome> {
+        let uid = user_id.to_string();
         let cat = category.to_string();
         let sev = severity.to_string();
         let t = title.to_string();
         let b = body.to_string();
         Box::pin(async move {
-            let prefs = self.get_alert_prefs().await;
-            if !prefs.should_deliver(&cat, &sev, current_gmt8_hour()) {
-                tracing::debug!(category = %cat, severity = %sev, "Suppressed system alert by preferences");
-                return NotifyOutcome::Suppressed;
+            let notif = self
+                .publish_user_app_alert(&uid, &cat, &sev, &t, &b)
+                .await;
+            if notif.id == 0 && self.pool.is_some() {
+                NotifyOutcome::Suppressed
+            } else {
+                tracing::info!(user_id = %uid, category = %cat, severity = %sev, title = %t, "Published structured alert");
+                NotifyOutcome::Sent
             }
-            self.insert_and_broadcast_alert(&cat, &sev, &t, &b).await;
-            tracing::info!(category = %cat, severity = %sev, title = %t, "Published structured alert");
-            NotifyOutcome::Sent
         })
     }
 

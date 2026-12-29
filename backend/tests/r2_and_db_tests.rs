@@ -718,7 +718,7 @@ async fn test_setup_required_blocks_r2_upload_and_pair_oneshot() {
     let h_json: Value = serde_json::from_str(&h_text).unwrap();
     assert_eq!(h_json["boot_mode"], "setup_required");
     assert_eq!(h_json["pairing_open"], true);
-    assert_eq!(h_json["has_trusted_device"], false);
+    assert!(h_json.get("has_trusted_device").is_none());
 
     let key = TestDeviceKey::generate();
     let ch1 = issue_auth_challenge(&app).await;

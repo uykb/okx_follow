@@ -1,0 +1,20 @@
+# Single-instance multi-user tenancy with shared signal ingestion and isolated execution
+
+CoinSent evolves from single-operator use into a private multi-user deployment (2–20 users) running on a single Rust process, single SQLite WAL database, and single Cloudflare R2 snapshot (`okx-sentinel/app.db`, extending ADR 0001). Access uses a strict two-role model—one unique **Instance Owner** and multiple **Members**—where **Members** receive full personal signal, copy-trading, Martingale, and alerting capabilities without per-user feature toggles, while platform operations, cloud backups, and user lifecycle management remain exclusive to the **Instance Owner**. External **Monitored Trader** polling and market feeds are deduplicated globally, while **Trader Subscriptions**, exchange credentials, execution state, risk guards, webhooks, and **App Alerts** are strictly isolated per user.
+
+## Considered Options
+
+- **Managed PostgreSQL or per-user sharded SQLite files**: dropped for the 2–20 user self-hosted target to avoid external database compute limits, multi-file snapshot coordination, and higher operational complexity.
+- **Multi-admin or custom RBAC with per-user module toggles**: dropped as unnecessary complexity for a small trusted group; resource protection uses configurable per-user quotas instead.
+- **Admin-curated-only signal pool or fully duplicated per-user polling**: dropped because curated-only restricts personal trader tracking while duplicated polling wastes exchange IP rate limits and duplicates **Shadow Ledger** state.
+- **Custodial admin access (viewing member balances/positions or force-closing positions on suspension)**: dropped to protect member financial privacy and prevent accidental admin-triggered market liquidation losses.
+
+## Consequences
+
+- **Privacy-first signal deduplication**: underlying polling deduplicates by `(exchange, unique_code)`, while **Featured Traders** appear in the shared catalog and user-added traders remain visible only to their subscriber; unsubscribing deletes only the user's **Trader Subscription** and stops polling only when zero subscribers remain. A platform-level read-only OKX key owned by the **Instance Owner** powers shared OKX Orbit collection separately from user execution keys.
+- **Two-layer Plugin Scope (evolving ADR 0007)**: existing plugins split into platform-scoped infrastructure plugins (`scheduler.adaptive_polling`, `source.okx/hyperliquid/binance_lead`, `backup.r2_pitr`, core `risk.local_tpsl_monitor`) managed solely by the **Instance Owner** and user-scoped execution, risk, sentinel, and per-user webhook plugins.
+- **Per-user SQLite retention and admin-only PITR**: historical retention pruning (`app_notifications`, `copy_trade_orders`, `martin_fills`, etc.) operates per user so one active user cannot evict another's history; **PITR Snapshot** rollback remains an **Instance Owner** whole-instance disaster recovery tool.
+- **Non-custodial suspension and Global Pause**: suspending or deleting a **Member** revokes all sessions and halts automated trading engines immediately without force-closing open exchange positions; an **Instance Owner** **Global Pause** halts new entries instance-wide while preserving `REDUCE`, `CLOSE`, and local take-profit/stop-loss protection and displaying a read-only banner to **Members**.
+- **Cross-user exchange account collision guard**: the backend stores one-way fingerprints of exchange API keys and exchange account UIDs to reject binding the same exchange account across multiple users, preventing cross-user `okx_`/`martin_` orphan reconciliation collisions.
+- **Scoped operational alerts and minimal `/health`**: infrastructure alerts (R2 conflicts, `PAIRING_MODE` warnings, platform OKX key failures) route exclusively to the **Instance Owner**, while unauthenticated `/health` exposes only minimal liveness and login-entry metadata.
+- **In-place upgrade**: additive SQLite migrations assign all existing single-user data and bound **Trusted Devices** to the **Instance Owner** with zero downtime.

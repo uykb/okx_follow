@@ -13,6 +13,7 @@ import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-q
 import { App as CapApp } from "@capacitor/app";
 import { AlertTriangle, Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
+import { shouldShowGlobalPauseBanner, shouldShowPairingBanner } from "@/lib/role";
 import { handleBackStack } from "@/lib/backStack";
 import { useStateDeltaSync } from "@/lib/useStateDeltaSync";
 import { formatGMT8Time } from "@/lib/date";
@@ -227,11 +228,21 @@ function AuthGuard() {
 
   return (
     <>
-      {data.pairing_mode_env_active && (
+      {shouldShowPairingBanner(data) && (
         <div className="mb-3 sm:mb-4 rounded-xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/95 dark:bg-amber-500/12 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200 shadow-xs">
           <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span className="font-semibold">
             检测到服务端 PAIRING_MODE 仍开启，配对完成后请及时移除
+          </span>
+        </div>
+      )}
+      {shouldShowGlobalPauseBanner(data) && (
+        <div className="mb-3 sm:mb-4 rounded-xl border border-[#fed4d8] dark:border-[#f6465d]/35 bg-[#fef1f2] dark:bg-[#f6465d]/12 px-3.5 py-2.5 flex items-center gap-2 text-xs text-[#e11d48] dark:text-[#f6465d] shadow-xs">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span className="font-semibold">
+            全站暂停新开仓已生效
+            {data.global_pause?.reason ? `：${data.global_pause.reason}` : ""}
+            （减仓、平仓与本地止盈止损不受影响）
           </span>
         </div>
       )}

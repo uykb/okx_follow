@@ -11,12 +11,14 @@ import { GlassSelect } from "@/components/motion/GlassSelect";
 interface PluginSchemaFormProps {
   plugin: PluginItem;
   showToggle?: boolean;
+  scopeMode?: "user" | "platform";
   onSaved?: () => void;
 }
 
 export function PluginSchemaForm({
   plugin,
   showToggle = false,
+  scopeMode = "user",
   onSaved,
 }: PluginSchemaFormProps) {
   const queryClient = useQueryClient();
@@ -40,9 +42,12 @@ export function PluginSchemaForm({
 
   const updateMutation = useMutation({
     mutationFn: ({ enabled, config }: { enabled?: boolean; config?: Record<string, any> }) =>
-      api.updatePlugin(plugin.id, { enabled, config }),
+      scopeMode === "platform"
+        ? api.updatePlatformPlugin(plugin.id, { enabled, config })
+        : api.updateMyPlugin(plugin.id, { enabled, config }),
     onSuccess: (updated) => {
-      queryClient.setQueryData<PluginItem[]>(["plugins"], (prev) =>
+      const qk = scopeMode === "platform" ? ["platformPlugins"] : ["myPlugins"];
+      queryClient.setQueryData<PluginItem[]>(qk, (prev) =>
         (prev || []).map((p) => (p.id === updated.id ? updated : p))
       );
       queryClient.invalidateQueries({ queryKey: ["copytradeRisk"] });

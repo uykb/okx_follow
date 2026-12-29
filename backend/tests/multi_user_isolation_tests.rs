@@ -1,0 +1,858 @@
+mod common;
+
+use common::*;
+use okx_sentinel_backend::{db::prune_historical_tables, services::risk::RiskVerdict};
+
+async fn enroll_member(
+    app: &axum::Router,
+    owner_tok: &str,
+    display_name: &str,
+    extra_quotas: Value,
+) -> (String, String, TestDeviceKey) {
+    let mut payload = json!({ "display_name": display_name });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra_quotas.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/users")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: Value =
+        serde_json::from_slice(&create_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let user_id = create_json["data"]["user"]["id"].as_str().unwrap().to_string();
+    let code = create_json["data"]["enrollment_code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let key = TestDeviceKey::generate();
+    let challenge = issue_auth_challenge(app).await;
+    let sig = key.sign(&challenge);
+    let enroll_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/enroll-device")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enrollment_code": code,
+                        "public_key": key.public_key_b64,
+                        "challenge": challenge,
+                        "signature": sig,
+                        "device_name": format!("{display_name} Phone"),
+                        "platform": "android",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enroll_resp.status(), StatusCode::OK);
+    let enroll_json: Value =
+        serde_json::from_slice(&enroll_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let tok = enroll_json["data"]["token"].as_str().unwrap().to_string();
+    (user_id, tok, key)
+}
+
+async fn setup_multi_user_app() -> (tempfile::TempDir, sqlx::SqlitePool, AppState, axum::Router, String)
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().join("mu_iso.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let state = AppState::build(pool.clone(), test_settings(&db_url));
+    let app = build_router(state.clone());
+    let (owner_tok, _) = bind_device_and_login(&app, &state).await;
+    (tmp, pool, state, app, owner_tok)
+}
+
+#[tokio::test]
+async fn test_shared_signal_dedup_featured_and_user_isolation() {
+    let (_tmp, pool, _state, app, owner_tok) = setup_multi_user_app().await;
+    let (_alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+    let (_bob_id, bob_tok, _) = enroll_member(&app, &owner_tok, "Bob", json!({})).await;
+
+    let hl_addr = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Alice adds a Hyperliquid trader with private alias
+    let a_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange": "hyperliquid",
+                        "unique_code": hl_addr,
+                        "nick_name": "AliceHL"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(a_create.status().is_success(), "alice create trader status={}", a_create.status());
+    let a_created: Value =
+        serde_json::from_slice(&a_create.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let trader_id = a_created["data"]["id"].as_i64().unwrap();
+
+    let count_after_alice: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM monitored_traders WHERE is_deleted = 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count_after_alice, 1);
+
+    // Bob does NOT see Alice's private trader and gets 404 on positions
+    let b_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_list.status(), StatusCode::OK);
+    let b_json: Value =
+        serde_json::from_slice(&b_list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b_json["data"]["total"], 0);
+
+    let b_pos = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/traders/{trader_id}/positions"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_pos.status(), StatusCode::NOT_FOUND);
+
+    // Bob subscribes to the same (exchange, unique_code) -> deduplicated to 1 monitored_traders row
+    let b_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange": "hyperliquid",
+                        "unique_code": hl_addr,
+                        "nick_name": "BobHL"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(b_create.status().is_success());
+    let b_created: Value =
+        serde_json::from_slice(&b_create.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b_created["data"]["id"].as_i64().unwrap(), trader_id);
+
+    let count_after_bob: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM monitored_traders WHERE is_deleted = 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count_after_bob, 1);
+
+    // Owner marks as Featured Trader -> visible to Bob -> unfeatures
+    let feat_add = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/admin/featured-traders")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "trader_id": trader_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feat_add.status(), StatusCode::OK);
+
+    let feat_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traders/featured")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feat_list.status(), StatusCode::OK);
+    let feat_json: Value =
+        serde_json::from_slice(&feat_list.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(feat_json["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(feat_json["data"]["items"][0]["subscribed"], true);
+
+    let feat_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/admin/featured-traders/{trader_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(feat_del.status(), StatusCode::OK);
+
+    // Alice deletes her subscription -> Bob still active -> polling stays on
+    let a_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/traders/{trader_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a_del.status(), StatusCode::OK);
+    let active_after_alice: i64 =
+        sqlx::query_scalar("SELECT is_active FROM monitored_traders WHERE id = ?1")
+            .bind(trader_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active_after_alice, 1);
+
+    // Bob deletes his subscription -> zero subscribers -> polling stops
+    let b_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/traders/{trader_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_del.status(), StatusCode::OK);
+    let active_after_bob: i64 =
+        sqlx::query_scalar("SELECT is_active FROM monitored_traders WHERE id = ?1")
+            .bind(trader_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(active_after_bob, 0);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_exchange_credential_encryption_and_409_collision_guard() {
+    let (_tmp, pool, _state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+    let (_bob_id, bob_tok, _) = enroll_member(&app, &owner_tok, "Bob", json!({})).await;
+
+    let save_alice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_binance": {
+                            "api_key": "BN_SHARED_KEY_001",
+                            "secret_key": "BN_SECRET_001"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_alice.status(), StatusCode::OK);
+
+    // Raw DB value must be AES-256-GCM encrypted (no plaintext leak)
+    let raw_db: String = sqlx::query_scalar(
+        "SELECT value_json FROM user_configs WHERE user_id = ?1 AND key = 'exchange.binance'",
+    )
+    .bind(&alice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(raw_db.contains("enc:v1:"));
+    assert!(!raw_db.contains("BN_SHARED_KEY_001"));
+    assert!(!raw_db.contains("BN_SECRET_001"));
+
+    // GET masks secrets
+    let get_alice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_alice.status(), StatusCode::OK);
+    let get_body = String::from_utf8(
+        get_alice.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(get_body.contains("\"configured\":true"));
+    assert!(!get_body.contains("BN_SECRET_001"));
+
+    // Bob trying to bind the same API key gets 409 Conflict
+    let bob_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_binance": {
+                            "api_key": "BN_SHARED_KEY_001",
+                            "secret_key": "BN_SECRET_002"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_conflict.status(), StatusCode::CONFLICT);
+
+    // Alice clears her credentials -> Bob can now claim it
+    let clear_alice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_binance": { "clear_credentials": true }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_alice.status(), StatusCode::OK);
+
+    let bob_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_binance": {
+                            "api_key": "BN_SHARED_KEY_001",
+                            "secret_key": "BN_SECRET_002"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_ok.status(), StatusCode::OK);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_global_pause_blocks_open_and_exempts_reduce_close() {
+    let (_tmp, pool, state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+
+    let pause_on = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/admin/global-pause")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "paused": true, "reason": "maintenance" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pause_on.status(), StatusCode::OK);
+
+    let me_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_resp.status(), StatusCode::OK);
+    let me_json: Value =
+        serde_json::from_slice(&me_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(me_json["data"]["global_pause"]["paused"], true);
+    assert_eq!(me_json["data"]["global_pause"]["reason"], "maintenance");
+    assert_eq!(me_json["data"]["pairing_mode_env_active"], false);
+
+    match state.risk.evaluate_pre_trade_for(&alice_id, false).await {
+        RiskVerdict::Reject { code, .. } => assert_eq!(code, "GLOBAL_PAUSED"),
+        other => panic!("expected GLOBAL_PAUSED, got {other:?}"),
+    }
+    assert_eq!(
+        state.risk.evaluate_pre_trade_for(&alice_id, true).await,
+        RiskVerdict::Approve
+    );
+
+    let pause_off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/admin/global-pause")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "paused": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pause_off.status(), StatusCode::OK);
+    assert_eq!(
+        state.risk.evaluate_pre_trade_for(&alice_id, false).await,
+        RiskVerdict::Approve
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_per_user_isolation_webhooks_quotas_and_retention_pruning() {
+    let (_tmp, pool, _state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(
+        &app,
+        &owner_tok,
+        "Alice",
+        json!({ "quota_max_martin_slots": 1 }),
+    )
+    .await;
+    let (_bob_id, bob_tok, _) = enroll_member(&app, &owner_tok, "Bob", json!({})).await;
+
+    // 1. Copy rules isolation
+    for (tok, dir) in [(&alice_tok, "LONG_ONLY"), (&bob_tok, "SHORT_ONLY")] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/copytrade/rules")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "direction_filter": dir,
+                            "symbol_whitelist": [],
+                            "symbol_blacklist": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let a_rules = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/rules")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let a_rules_json: Value =
+        serde_json::from_slice(&a_rules.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(a_rules_json["data"]["direction_filter"], "LONG_ONLY");
+
+    let b_rules = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/copytrade/rules")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let b_rules_json: Value =
+        serde_json::from_slice(&b_rules.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b_rules_json["data"]["direction_filter"], "SHORT_ONLY");
+
+    // 2. Martin slot isolation & quota enforcement
+    let m1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/slots")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "symbol": "SOLUSDT" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.status(), StatusCode::CREATED);
+
+    let m2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/martin/slots")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "symbol": "ETHUSDT" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m2.status(), StatusCode::BAD_REQUEST);
+
+    let b_martin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/slots")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let b_martin_json: Value =
+        serde_json::from_slice(&b_martin.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b_martin_json["data"].as_array().unwrap().len(), 0);
+
+    // 3. Per-user webhook routes alert exclusively to Alice
+    let wh_rot = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/me/webhook/rotate")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_rot.status(), StatusCode::OK);
+    let wh_json: Value =
+        serde_json::from_slice(&wh_rot.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let wh_token = wh_json["data"]["webhook_token"].as_str().unwrap();
+    let wh_secret = wh_json["data"]["secret"].as_str().unwrap();
+
+    let wh_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/webhooks/signal/{wh_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-webhook-secret", wh_secret)
+                .body(Body::from(
+                    json!({
+                        "source": "tv_test",
+                        "action": "OPEN",
+                        "symbol": "BTCUSDT",
+                        "side": "long",
+                        "price": "65000",
+                        "signal_id": "sig_alice_1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wh_post.status(), StatusCode::ACCEPTED);
+
+    let alice_alerts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_notifications WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(alice_alerts, 1);
+
+    let b_alerts = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/alerts")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let b_alerts_json: Value =
+        serde_json::from_slice(&b_alerts.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(b_alerts_json["data"]["items"].as_array().unwrap().len(), 0);
+
+    // 4. App snapshot hides r2_backup for Members
+    let snap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/app/snapshot")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::OK);
+    let snap_json: Value =
+        serde_json::from_slice(&snap_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(snap_json["data"]["is_owner"], false);
+    assert!(snap_json["data"].get("r2_backup").is_none());
+
+    // 5. Per-user retention pruning: Owner 105 -> 100, Alice 5 -> 5
+    let now_str = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT OR IGNORE INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES (1, 'owner', 'okx', 'PRUNE_T1', 'PruneTrader', 1, 5, ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for i in 0..105 {
+        sqlx::query(
+            "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, created_at, updated_at, is_deleted) VALUES ('owner', 1, ?1, 'BTC-USDT-SWAP', 'BTCUSDT', 'long', '0.01', '60000', 10, '600', 'closed', ?2, ?2, 0)",
+        )
+        .bind(format!("own_closed_{i}"))
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, created_at, updated_at, is_deleted) VALUES (?1, 1, ?2, 'ETH-USDT-SWAP', 'ETHUSDT', 'long', '0.1', '3000', 10, '300', 'closed', ?3, ?3, 0)",
+        )
+        .bind(&alice_id)
+        .bind(format!("alice_closed_{i}"))
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    prune_historical_tables(&pool).await;
+
+    let owner_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_trade_positions WHERE user_id = 'owner'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let alice_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_trade_positions WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(owner_left, 100);
+    assert_eq!(alice_left, 5);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_suspend_member_pauses_automation_without_closing_positions_and_privacy_card() {
+    let (_tmp, pool, _state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+    let now_str = chrono::Utc::now().to_rfc3339();
+
+    // Seed unpaused automation + open position for Alice
+    sqlx::query(
+        "INSERT OR IGNORE INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES (1, 'owner', 'okx', 'SUSP_T1', 'SuspTrader', 1, 5, ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO risk_limits (user_id, manual_paused, updated_at) VALUES (?1, 0, ?2) ON CONFLICT(user_id) DO UPDATE SET manual_paused = 0",
+    )
+    .bind(&alice_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO martin_slots (slot_id, user_id, symbol, config_json, paused, state, cycle_id, created_at, updated_at) VALUES (?1, ?2, 'DOGEUSDT', '{}', 0, 'IDLE', 0, ?3, ?3)",
+    )
+    .bind(format!("{alice_id}_dogeusdt"))
+    .bind(&alice_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, created_at, updated_at, is_deleted) VALUES (?1, 1, 'alice_open_1', 'SOL-USDT-SWAP', 'SOLUSDT', 'long', '1', '150', 5, '150', 'open', ?2, ?2, 0)",
+    )
+    .bind(&alice_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Owner suspends Alice
+    let susp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/admin/users/{alice_id}/suspend"))
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(susp.status(), StatusCode::OK);
+
+    // Alice's token is immediately invalid
+    let me_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_after.status(), StatusCode::UNAUTHORIZED);
+
+    // Automation paused, open position untouched
+    let risk_paused: i64 =
+        sqlx::query_scalar("SELECT manual_paused FROM risk_limits WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let martin_paused: i64 =
+        sqlx::query_scalar("SELECT paused FROM martin_slots WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let pos_status: String =
+        sqlx::query_scalar("SELECT status FROM copy_trade_positions WHERE user_id = ?1 AND sub_pos_id = 'alice_open_1'")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(risk_paused, 1);
+    assert_eq!(martin_paused, 1);
+    assert_eq!(pos_status, "open");
+
+    // Owner's user card stays strictly privacy-safe
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/users")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_json: Value =
+        serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let alice_card = list_json["data"]["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"].as_str() == Some(alice_id.as_str()))
+        .unwrap();
+    let card_str = alice_card.to_string();
+    for forbidden in [
+        "wallet_balance",
+        "realized_pnl",
+        "unrealized_pnl",
+        "binance_symbol",
+        "SOLUSDT",
+        "api_key",
+        "secret_key",
+    ] {
+        assert!(!card_str.contains(forbidden), "privacy leak detected: {forbidden} in {card_str}");
+    }
+
+    pool.close().await;
+}

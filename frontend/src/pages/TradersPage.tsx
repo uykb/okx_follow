@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { isOwnerUser } from "@/lib/role";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { readClipboardText } from "@/lib/native";
 import {
@@ -9,9 +10,10 @@ import {
   Clock,
   Plus,
   RefreshCw,
+  Star,
   Trash2,
 } from "lucide-react";
-import { Trader, TraderCreatePayload } from "@/types";
+import { AuthMeResponse, Trader, TraderCreatePayload } from "@/types";
 import { formatGMT8DateTime } from "@/lib/date";
 import { BottomSheet } from "@/components/BottomSheet";
 import { ConfirmSheet } from "@/components/ConfirmSheet";
@@ -37,16 +39,49 @@ export function TradersPage() {
     nick_name: "",
   });
 
+  const { data: meData } = useQuery<AuthMeResponse>({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+  });
+  const isOwner = isOwnerUser(meData);
+
   const { data: tradersData, isLoading } = useQuery({
     queryKey: ["traders"],
     queryFn: () => api.getTraders({ page: 1, page_size: 100 }),
     refetchInterval: tradersInterval,
   });
 
+  const { data: featuredData } = useQuery({
+    queryKey: ["featuredTraders"],
+    queryFn: api.getFeaturedTraders,
+    refetchInterval: tradersInterval,
+  });
+
+  const featuredItems = featuredData?.items || [];
+  const featuredIds = new Set(featuredItems.map((f) => f.id));
+
+  const toggleFeaturedMutation = useMutation({
+    mutationFn: ({ traderId, featured }: { traderId: number; featured: boolean }) =>
+      featured ? api.removeFeaturedTrader(traderId) : api.addFeaturedTrader(traderId),
+    onSuccess: (_, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ["featuredTraders"] });
+      emitIsland({
+        message: vars.featured ? "已取消精选交易员" : "已设为精选交易员",
+        tone: "success",
+        durationMs: 1400,
+      });
+    },
+    onError: (err: any) => {
+      emitIsland({ message: err?.message || "操作失败", tone: "error" });
+    },
+  });
+
   const createMutation = useMutation({
     mutationFn: api.createTrader,
     onSuccess: (created) => {
       queryClient.invalidateQueries({ queryKey: ["traders"] });
+      queryClient.invalidateQueries({ queryKey: ["featuredTraders"] });
       setIsModalOpen(false);
       setFormData({ exchange: "okx", unique_code: "", nick_name: "" });
       setFormError(null);
@@ -165,6 +200,50 @@ export function TradersPage() {
           <span>添加交易员</span>
         </button>
       </div>
+
+      {featuredItems.length > 0 && (
+        <section className="bg-surface rounded-xl border border-surface-border p-3.5 space-y-2.5 shadow-sm">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-gray-900 dark:text-white">
+            <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
+            <span>精选交易员</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {featuredItems.map((f) => (
+              <div
+                key={f.id}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface-subtle text-xs"
+              >
+                <span className="font-semibold text-gray-900 dark:text-white">
+                  {f.nick_name || f.unique_code}
+                </span>
+                <span className="px-1 py-0.5 rounded text-[9px] font-mono uppercase bg-surface border border-surface-border text-gray-500">
+                  {f.exchange === "binance_lead" ? "BN" : f.exchange}
+                </span>
+                {f.subscribed ? (
+                  <span className="text-[10px] font-semibold text-[#008a52] dark:text-[#00c076]">
+                    已订阅
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={createMutation.isPending}
+                    onClick={() =>
+                      createMutation.mutate({
+                        exchange: f.exchange,
+                        unique_code: f.unique_code,
+                        nick_name: f.nick_name,
+                      })
+                    }
+                    className="px-2 py-0.5 rounded-md bg-black dark:bg-white text-white dark:text-black text-[10px] font-semibold disabled:opacity-50"
+                  >
+                    订阅
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Unified Responsive Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -287,6 +366,31 @@ export function TradersPage() {
                   )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {isOwner && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleFeaturedMutation.mutate({
+                          traderId: t.id,
+                          featured: featuredIds.has(t.id),
+                        })
+                      }
+                      disabled={toggleFeaturedMutation.isPending}
+                      title={featuredIds.has(t.id) ? "取消精选" : "设为精选"}
+                      aria-label={featuredIds.has(t.id) ? "取消精选" : "设为精选"}
+                      className={`p-2 rounded-lg transition-colors ${
+                        featuredIds.has(t.id)
+                          ? "bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                          : "bg-surface-hover text-gray-500 dark:text-gray-400 hover:text-amber-600"
+                      }`}
+                    >
+                      <Star
+                        className={`w-4 h-4 ${
+                          featuredIds.has(t.id) ? "fill-amber-500 text-amber-500" : ""
+                        }`}
+                      />
+                    </button>
+                  )}
                   <button
                     onClick={() => syncMutation.mutate(t.id)}
                     disabled={syncMutation.isPending}

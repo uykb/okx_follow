@@ -30,6 +30,8 @@ pub const PLUGIN_FUNDING_RADAR: &str = "sentinel.funding_radar";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PriceAlertRow {
     pub id: i64,
+    #[serde(skip_serializing, default = "default_owner_uid")]
+    pub user_id: String,
     pub symbol: String,
     pub condition: String,
     pub target_price: String,
@@ -37,6 +39,10 @@ pub struct PriceAlertRow {
     pub triggered: bool,
     pub triggered_at: Option<String>,
     pub created_at: String,
+}
+
+fn default_owner_uid() -> String {
+    crate::config_store::OWNER_USER_ID.to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,19 +124,19 @@ impl SentinelsService {
         })
     }
 
-    fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
-        let _ = self.state_delta_tx.send(StateDeltaEvent {
-            topic: topic.to_string(),
-            action: action.to_string(),
-            symbol: symbol.map(|s| s.to_string()),
-            ts: Utc::now().to_rfc3339(),
-        });
+    fn emit_user_delta(&self, user_id: &str, topic: &str, action: &str, symbol: Option<&str>) {
+        let _ = self
+            .state_delta_tx
+            .send(StateDeltaEvent::for_user(user_id, topic, action, symbol));
     }
 
     fn row_to_price_alert(row: &sqlx::sqlite::SqliteRow) -> PriceAlertRow {
         let triggered_int: i64 = row.try_get("triggered").unwrap_or(0);
         PriceAlertRow {
             id: row.try_get("id").unwrap_or(0),
+            user_id: row
+                .try_get::<String, _>("user_id")
+                .unwrap_or_else(|_| crate::config_store::OWNER_USER_ID.to_string()),
             symbol: row.try_get("symbol").unwrap_or_default(),
             condition: row.try_get("condition").unwrap_or_default(),
             target_price: row.try_get("target_price").unwrap_or_default(),
@@ -141,8 +147,9 @@ impl SentinelsService {
         }
     }
 
-    pub async fn list_price_alerts(
+    pub async fn list_user_price_alerts(
         &self,
+        user_id: &str,
         symbol: Option<&str>,
         include_triggered: bool,
     ) -> Result<Vec<PriceAlertRow>, AppError> {
@@ -153,36 +160,58 @@ impl SentinelsService {
         let rows = match (sym_filter, include_triggered) {
             (Some(sym), true) => {
                 sqlx::query(
-                    "SELECT * FROM price_alerts WHERE symbol = ?1 ORDER BY triggered ASC, id DESC",
+                    "SELECT * FROM price_alerts WHERE user_id = ?1 AND symbol = ?2 ORDER BY triggered ASC, id DESC",
                 )
+                .bind(user_id)
                 .bind(sym)
                 .fetch_all(&self.pool)
                 .await?
             }
             (Some(sym), false) => {
                 sqlx::query(
-                    "SELECT * FROM price_alerts WHERE symbol = ?1 AND triggered = 0 ORDER BY id DESC",
+                    "SELECT * FROM price_alerts WHERE user_id = ?1 AND symbol = ?2 AND triggered = 0 ORDER BY id DESC",
                 )
+                .bind(user_id)
                 .bind(sym)
                 .fetch_all(&self.pool)
                 .await?
             }
             (None, true) => {
-                sqlx::query("SELECT * FROM price_alerts ORDER BY triggered ASC, id DESC")
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query(
+                    "SELECT * FROM price_alerts WHERE user_id = ?1 ORDER BY triggered ASC, id DESC",
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
             }
             (None, false) => {
-                sqlx::query("SELECT * FROM price_alerts WHERE triggered = 0 ORDER BY id DESC")
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query(
+                    "SELECT * FROM price_alerts WHERE user_id = ?1 AND triggered = 0 ORDER BY id DESC",
+                )
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?
             }
         };
         Ok(rows.iter().map(Self::row_to_price_alert).collect())
     }
 
-    pub async fn create_price_alert(
+    pub async fn list_price_alerts(
         &self,
+        symbol: Option<&str>,
+        include_triggered: bool,
+    ) -> Result<Vec<PriceAlertRow>, AppError> {
+        self.list_user_price_alerts(
+            crate::config_store::OWNER_USER_ID,
+            symbol,
+            include_triggered,
+        )
+        .await
+    }
+
+    pub async fn create_user_price_alert(
+        &self,
+        user_id: &str,
         symbol: &str,
         condition: &str,
         target_price: Decimal,
@@ -200,16 +229,40 @@ impl SentinelsService {
             return Err(AppError::bad_request(42200, "target_price 必须大于 0"));
         }
 
+        let max_alerts: i64 = sqlx::query_scalar(
+            "SELECT quota_max_price_alerts FROM users WHERE id = ?1 LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+        .unwrap_or_else(|| self.config.default_quotas().max_price_alerts);
+        let active_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM price_alerts WHERE user_id = ?1 AND triggered = 0",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(0);
+        if active_cnt >= max_alerts {
+            return Err(AppError::conflict(format!(
+                "已达到最大价格警报上限（{max_alerts} 条）"
+            )));
+        }
+
         let price_str = target_price.normalize().to_string();
         let clean_note = note.trim().chars().take(64).collect::<String>();
         let now_str = Utc::now().to_rfc3339();
 
         let res = sqlx::query(
             r#"
-            INSERT INTO price_alerts (symbol, condition, target_price, note, triggered, created_at)
-            VALUES (?1, ?2, ?3, ?4, 0, ?5)
+            INSERT INTO price_alerts (user_id, symbol, condition, target_price, note, triggered, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
             "#,
         )
+        .bind(user_id)
         .bind(&norm_sym)
         .bind(&cond)
         .bind(&price_str)
@@ -219,10 +272,11 @@ impl SentinelsService {
         .await?;
 
         self.r2_backup.trigger_sync();
-        self.emit_delta("price_alerts", "created", Some(&norm_sym));
+        self.emit_user_delta(user_id, "price_alerts", "created", Some(&norm_sym));
 
         Ok(PriceAlertRow {
             id: res.last_insert_rowid(),
+            user_id: user_id.to_string(),
             symbol: norm_sym,
             condition: cond,
             target_price: price_str,
@@ -233,23 +287,48 @@ impl SentinelsService {
         })
     }
 
-    pub async fn delete_price_alert(&self, id: i64) -> Result<bool, AppError> {
-        let sym: Option<String> =
-            sqlx::query_scalar("SELECT symbol FROM price_alerts WHERE id = ?1 LIMIT 1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        let res = sqlx::query("DELETE FROM price_alerts WHERE id = ?1")
+    pub async fn create_price_alert(
+        &self,
+        symbol: &str,
+        condition: &str,
+        target_price: Decimal,
+        note: &str,
+    ) -> Result<PriceAlertRow, AppError> {
+        self.create_user_price_alert(
+            crate::config_store::OWNER_USER_ID,
+            symbol,
+            condition,
+            target_price,
+            note,
+        )
+        .await
+    }
+
+    pub async fn delete_user_price_alert(&self, user_id: &str, id: i64) -> Result<bool, AppError> {
+        let sym: Option<String> = sqlx::query_scalar(
+            "SELECT symbol FROM price_alerts WHERE id = ?1 AND user_id = ?2 LIMIT 1",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let res = sqlx::query("DELETE FROM price_alerts WHERE id = ?1 AND user_id = ?2")
             .bind(id)
+            .bind(user_id)
             .execute(&self.pool)
             .await?;
         if res.rows_affected() > 0 {
             self.r2_backup.trigger_sync();
-            self.emit_delta("price_alerts", "deleted", sym.as_deref());
+            self.emit_user_delta(user_id, "price_alerts", "deleted", sym.as_deref());
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    pub async fn delete_price_alert(&self, id: i64) -> Result<bool, AppError> {
+        self.delete_user_price_alert(crate::config_store::OWNER_USER_ID, id)
+            .await
     }
 
     pub async fn evaluate_price_alerts(&self) -> usize {
@@ -326,10 +405,10 @@ impl SentinelsService {
                             )
                         };
                         self.notifier
-                            .publish_app_alert("price_alert", "warning", &title, &body)
+                            .publish_user_app_alert(&alert.user_id, "price_alert", "warning", &title, &body)
                             .await;
                         self.r2_backup.trigger_sync();
-                        self.emit_delta("price_alerts", "triggered", Some(&symbol));
+                        self.emit_user_delta(&alert.user_id, "price_alerts", "triggered", Some(&symbol));
                     }
                 }
             }

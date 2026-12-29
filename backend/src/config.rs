@@ -60,6 +60,7 @@ pub struct Settings {
     pub r2_max_backup_age_sec: u64,
     pub r2_require_restore: bool,
     pub r2_boot_source: String,
+    pub master_encryption_key: Option<String>,
 
     pub min_app_version: String,
     pub latest_app_version: String,
@@ -221,6 +222,10 @@ impl Settings {
             .collect();
 
         let pairing_mode = env_bool("PAIRING_MODE", false);
+        let master_encryption_key = env_opt_str("MASTER_ENCRYPTION_KEY");
+        if let Some(ref raw) = master_encryption_key {
+            crate::crypto::MasterKey::parse(raw)?;
+        }
 
         // Parse optional single-var SENTINEL_BOOT first; allow individual R2_* env vars to override.
         let boot_opt = env_opt_str("SENTINEL_BOOT");
@@ -365,6 +370,7 @@ impl Settings {
             r2_max_backup_age_sec: env_i64("R2_MAX_BACKUP_AGE_SEC", 3600).clamp(60, 86400) as u64,
             r2_require_restore,
             r2_boot_source,
+            master_encryption_key,
             min_app_version: env_str("MIN_APP_VERSION", env!("CARGO_PKG_VERSION")),
             latest_app_version: env_str("LATEST_APP_VERSION", env!("CARGO_PKG_VERSION")),
             app_release_url: env_str(

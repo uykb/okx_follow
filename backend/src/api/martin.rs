@@ -78,20 +78,111 @@ async fn resolve_slot(
 
 async fn get_martin_state(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<SlotQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        let row = if let Some(key) = q.key() {
+            sqlx::query(
+                "SELECT slot_id, symbol, config_json, paused, state, cycle_id FROM martin_slots WHERE user_id = ?1 AND (slot_id = ?2 OR UPPER(symbol) = UPPER(?2)) LIMIT 1",
+            )
+            .bind(&session.user_id)
+            .bind(key)
+            .fetch_optional(&state.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT slot_id, symbol, config_json, paused, state, cycle_id FROM martin_slots WHERE user_id = ?1 ORDER BY created_at ASC LIMIT 1",
+            )
+            .bind(&session.user_id)
+            .fetch_optional(&state.pool)
+            .await?
+        };
+        let Some(r) = row else {
+            return Ok(Json(ResponseEnvelope::ok(json!({
+                "slot_id": "",
+                "symbol": "",
+                "running": false,
+                "paused": true,
+                "state": "IDLE",
+                "state_label": "未创建槽位",
+                "cycle_id": 0,
+                "global_pause": state.config.global_pause(),
+                "position": { "has_position": false, "unrealized_pnl": 0.0 },
+                "grid": { "filled_levels": 0, "max_levels": 0 },
+                "config": null,
+            }))));
+        };
+        use sqlx::Row;
+        let slot_id: String = r.get("slot_id");
+        let symbol: String = r.get("symbol");
+        let cfg_raw: String = r.get("config_json");
+        let cfg: Value = serde_json::from_str(&cfg_raw).unwrap_or_else(|_| json!({}));
+        let paused: bool = r.try_get("paused").unwrap_or(true);
+        let st: String = r.try_get("state").unwrap_or_else(|_| "IDLE".to_string());
+        let cycle_id: i64 = r.try_get("cycle_id").unwrap_or(0);
+        return Ok(Json(ResponseEnvelope::ok(json!({
+            "slot_id": slot_id,
+            "symbol": symbol,
+            "running": !paused,
+            "paused": paused,
+            "state": st,
+            "state_label": st,
+            "cycle_id": cycle_id,
+            "global_pause": state.config.global_pause(),
+            "position": { "has_position": false, "unrealized_pnl": 0.0 },
+            "grid": { "filled_levels": 0, "max_levels": 0 },
+            "config": cfg,
+        }))));
+    }
     let svc = resolve_slot(&state, q.key())
         .await
         .ok_or_else(|| AppError::not_found("Martin slot not found"))?;
     let snap = svc.snapshot().await;
-    Ok(Json(ResponseEnvelope::ok(
-        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
-    )))
+    let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("global_pause".to_string(), json!(state.config.global_pause()));
+    }
+    Ok(Json(ResponseEnvelope::ok(val)))
 }
 
 async fn list_martin_slots(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        use sqlx::Row;
+        let rows = sqlx::query(
+            "SELECT slot_id, symbol, config_json, paused, state, cycle_id FROM martin_slots WHERE user_id = ?1 ORDER BY symbol ASC",
+        )
+        .bind(&session.user_id)
+        .fetch_all(&state.pool)
+        .await?;
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|r| {
+                let slot_id: String = r.get("slot_id");
+                let symbol: String = r.get("symbol");
+                let cfg_raw: String = r.get("config_json");
+                let cfg: Value = serde_json::from_str(&cfg_raw).unwrap_or_else(|_| json!({}));
+                let paused: bool = r.try_get("paused").unwrap_or(true);
+                let st: String = r.try_get("state").unwrap_or_else(|_| "IDLE".to_string());
+                let cycle_id: i64 = r.try_get("cycle_id").unwrap_or(0);
+                json!({
+                    "slot_id": slot_id,
+                    "symbol": symbol,
+                    "paused": paused,
+                    "state": st,
+                    "state_label": st,
+                    "has_position": false,
+                    "unrealized_pnl": 0.0,
+                    "cycle_id": cycle_id,
+                    "config": cfg,
+                })
+            })
+            .collect();
+        return Ok(Json(ResponseEnvelope::ok(Value::Array(items))));
+    }
     let slots = state.martin_manager.list_slots().await;
     Ok(Json(ResponseEnvelope::ok(
         serde_json::to_value(slots).unwrap_or_else(|_| json!([])),
@@ -102,8 +193,86 @@ async fn create_martin_slot(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
     headers: HeaderMap,
-    Json(cfg): Json<MartinSlotConfig>,
+    Json(mut cfg): Json<MartinSlotConfig>,
 ) -> Result<(StatusCode, Json<ResponseEnvelope<Value>>), AppError> {
+    if !session.is_owner() {
+        let quotas = state.user_runtimes.user_effective_quotas(&session.user_id).await;
+        let current_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM martin_slots WHERE user_id = ?1",
+        )
+        .bind(&session.user_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+        if current_count >= quotas.max_martin_slots {
+            return Err(AppError::bad_request(
+                42201,
+                format!("已达马丁槽位上限 ({}/{})", current_count, quotas.max_martin_slots),
+            ));
+        }
+        cfg.symbol = cfg.symbol.trim().to_uppercase();
+        cfg.slot_id = format!("{}_{}", session.user_id, cfg.symbol.to_ascii_lowercase());
+        cfg.validate().map_err(|e| AppError::bad_request(42200, e))?;
+        let exists: Option<(String,)> = sqlx::query_as(
+            "SELECT slot_id FROM martin_slots WHERE user_id = ?1 AND UPPER(symbol) = UPPER(?2) LIMIT 1",
+        )
+        .bind(&session.user_id)
+        .bind(&cfg.symbol)
+        .fetch_optional(&state.pool)
+        .await?;
+        if exists.is_some() {
+            return Err(AppError::conflict(format!("币种 {} 已存在马丁槽位", cfg.symbol)));
+        }
+        let cfg_json =
+            serde_json::to_string(&cfg).map_err(|e| AppError::Internal(e.to_string()))?;
+        let now_str = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO martin_slots (
+                slot_id, user_id, symbol, config_json, paused, state, cycle_id,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 1, 'IDLE', 0, ?5, ?5)
+            "#,
+        )
+        .bind(&cfg.slot_id)
+        .bind(&session.user_id)
+        .bind(&cfg.symbol)
+        .bind(&cfg_json)
+        .bind(&now_str)
+        .execute(&state.pool)
+        .await?;
+        let ip = extract_client_ip(&headers);
+        record_audit_log(
+            &state.pool,
+            &session.username,
+            &session.role,
+            Some(&ip),
+            "MARTIN_SLOT_CREATE",
+            "martin_slot",
+            Some(&cfg.slot_id),
+            None,
+            serde_json::to_value(&cfg).ok(),
+            "SUCCESS",
+        )
+        .await;
+        state.r2_backup.trigger_sync();
+        state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
+        return Ok((
+            StatusCode::CREATED,
+            Json(ResponseEnvelope::ok(json!({
+                "slot_id": cfg.slot_id,
+                "symbol": cfg.symbol,
+                "paused": true,
+                "state": "IDLE",
+                "state_label": "IDLE",
+                "has_position": false,
+                "unrealized_pnl": 0.0,
+                "cycle_id": 0,
+                "config": cfg,
+            }))),
+        ));
+    }
+
     let created = state
         .martin_manager
         .create_slot(cfg)
@@ -125,7 +294,7 @@ async fn create_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
 
     Ok((
         StatusCode::CREATED,
@@ -140,8 +309,66 @@ async fn update_martin_slot(
     Extension(session): Extension<AuthSession>,
     headers: HeaderMap,
     Path(slot_id): Path<String>,
-    Json(cfg): Json<MartinSlotConfig>,
+    Json(mut cfg): Json<MartinSlotConfig>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        use sqlx::Row;
+        let row = sqlx::query(
+            "SELECT slot_id, symbol, paused, state, cycle_id FROM martin_slots WHERE user_id = ?1 AND slot_id = ?2 LIMIT 1",
+        )
+        .bind(&session.user_id)
+        .bind(&slot_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("Martin slot '{slot_id}' not found")))?;
+        let sym: String = row.get("symbol");
+        cfg.slot_id = slot_id.clone();
+        cfg.symbol = sym.clone();
+        cfg.validate().map_err(|e| AppError::bad_request(42200, e))?;
+        let cfg_json =
+            serde_json::to_string(&cfg).map_err(|e| AppError::Internal(e.to_string()))?;
+        let now_str = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE martin_slots SET config_json = ?1, updated_at = ?2 WHERE user_id = ?3 AND slot_id = ?4",
+        )
+        .bind(&cfg_json)
+        .bind(&now_str)
+        .bind(&session.user_id)
+        .bind(&slot_id)
+        .execute(&state.pool)
+        .await?;
+        let paused: bool = row.try_get("paused").unwrap_or(true);
+        let st: String = row.try_get("state").unwrap_or_else(|_| "IDLE".to_string());
+        let cycle_id: i64 = row.try_get("cycle_id").unwrap_or(0);
+        let ip = extract_client_ip(&headers);
+        record_audit_log(
+            &state.pool,
+            &session.username,
+            &session.role,
+            Some(&ip),
+            "MARTIN_SLOT_UPDATE",
+            "martin_slot",
+            Some(&slot_id),
+            None,
+            serde_json::to_value(&cfg).ok(),
+            "SUCCESS",
+        )
+        .await;
+        state.r2_backup.trigger_sync();
+        state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
+        return Ok(Json(ResponseEnvelope::ok(json!({
+            "slot_id": slot_id,
+            "symbol": sym,
+            "paused": paused,
+            "state": st,
+            "state_label": st,
+            "has_position": false,
+            "unrealized_pnl": 0.0,
+            "cycle_id": cycle_id,
+            "config": cfg,
+        }))));
+    }
+
     let updated = state
         .martin_manager
         .update_slot_config(&slot_id, cfg)
@@ -169,7 +396,7 @@ async fn update_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(
         serde_json::to_value(updated).unwrap_or_else(|_| json!({})),
@@ -182,6 +409,39 @@ async fn delete_martin_slot(
     headers: HeaderMap,
     Path(slot_id): Path<String>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        let res = sqlx::query(
+            "DELETE FROM martin_slots WHERE user_id = ?1 AND slot_id = ?2",
+        )
+        .bind(&session.user_id)
+        .bind(&slot_id)
+        .execute(&state.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(AppError::not_found(format!("Martin slot '{slot_id}' not found")));
+        }
+        let ip = extract_client_ip(&headers);
+        record_audit_log(
+            &state.pool,
+            &session.username,
+            &session.role,
+            Some(&ip),
+            "MARTIN_SLOT_DELETE",
+            "martin_slot",
+            Some(&slot_id),
+            None,
+            Some(json!({ "deleted": true })),
+            "SUCCESS",
+        )
+        .await;
+        state.r2_backup.trigger_sync();
+        state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
+        return Ok(Json(ResponseEnvelope::ok(json!({
+            "deleted": true,
+            "slot_id": slot_id,
+        }))));
+    }
+
     state
         .martin_manager
         .delete_slot(&slot_id)
@@ -209,7 +469,7 @@ async fn delete_martin_slot(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted": true,
@@ -434,6 +694,33 @@ async fn pause_martin(
     headers: HeaderMap,
     Query(q): Query<SlotQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        let key = q.key().unwrap_or("");
+        let now_str = chrono::Utc::now().to_rfc3339();
+        let res = if key.is_empty() {
+            sqlx::query("UPDATE martin_slots SET paused = 1, updated_at = ?1 WHERE user_id = ?2")
+                .bind(&now_str)
+                .bind(&session.user_id)
+                .execute(&state.pool)
+                .await?
+        } else {
+            sqlx::query(
+                "UPDATE martin_slots SET paused = 1, updated_at = ?1 WHERE user_id = ?2 AND (slot_id = ?3 OR UPPER(symbol) = UPPER(?3))",
+            )
+            .bind(&now_str)
+            .bind(&session.user_id)
+            .bind(key)
+            .execute(&state.pool)
+            .await?
+        };
+        if res.rows_affected() == 0 {
+            return Err(AppError::not_found("Martin slot not found"));
+        }
+        state.r2_backup.trigger_sync();
+        state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
+        return Ok(Json(ResponseEnvelope::ok(json!({ "paused": true, "slot_id": key }))));
+    }
+
     let svc = resolve_slot(&state, q.key())
         .await
         .ok_or_else(|| AppError::not_found("Martin slot not found"))?;
@@ -454,7 +741,7 @@ async fn pause_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(
         json!({ "paused": true, "slot_id": sid }),
     )))
@@ -466,6 +753,33 @@ async fn resume_martin(
     headers: HeaderMap,
     Query(q): Query<SlotQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        let key = q.key().unwrap_or("");
+        let now_str = chrono::Utc::now().to_rfc3339();
+        let res = if key.is_empty() {
+            sqlx::query("UPDATE martin_slots SET paused = 0, updated_at = ?1 WHERE user_id = ?2")
+                .bind(&now_str)
+                .bind(&session.user_id)
+                .execute(&state.pool)
+                .await?
+        } else {
+            sqlx::query(
+                "UPDATE martin_slots SET paused = 0, updated_at = ?1 WHERE user_id = ?2 AND (slot_id = ?3 OR UPPER(symbol) = UPPER(?3))",
+            )
+            .bind(&now_str)
+            .bind(&session.user_id)
+            .bind(key)
+            .execute(&state.pool)
+            .await?
+        };
+        if res.rows_affected() == 0 {
+            return Err(AppError::not_found("Martin slot not found"));
+        }
+        state.r2_backup.trigger_sync();
+        state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
+        return Ok(Json(ResponseEnvelope::ok(json!({ "paused": false, "slot_id": key }))));
+    }
+
     let svc = resolve_slot(&state, q.key())
         .await
         .ok_or_else(|| AppError::not_found("Martin slot not found"))?;
@@ -486,7 +800,7 @@ async fn resume_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(
         json!({ "paused": false, "slot_id": sid }),
     )))
@@ -498,6 +812,12 @@ async fn emergency_close_martin(
     headers: HeaderMap,
     Query(q): Query<SlotQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        return Err(AppError::bad_request(
+            40010,
+            "成员级后台马丁执行引擎尚未独立挂载，请直接前往交易所平仓",
+        ));
+    }
     let svc = resolve_slot(&state, q.key())
         .await
         .ok_or_else(|| AppError::not_found("Martin slot not found"))?;
@@ -521,7 +841,7 @@ async fn emergency_close_martin(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("martin", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "martin", "updated", None);
     Ok(Json(ResponseEnvelope::ok(res)))
 }
 

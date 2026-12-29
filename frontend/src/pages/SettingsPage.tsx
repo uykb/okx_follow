@@ -10,13 +10,17 @@ import {
   Info,
   KeyRound,
   Package,
+  PauseCircle,
   Puzzle,
   RefreshCw,
   Server,
   Smartphone,
+  Users,
   Wifi,
 } from "lucide-react";
 import { api, buildApiUrl } from "@/lib/api";
+import { isOwnerUser } from "@/lib/role";
+import { AuthMeResponse } from "@/types";
 import {
   SettingsGroup,
   SettingsIconToggleItem,
@@ -30,7 +34,8 @@ import {
 import { CredentialsSheet } from "@/components/settings/CredentialsSheet";
 import { AlertsConfigSheet } from "@/components/settings/AlertsConfigSheet";
 import { DiagnosticsSheet } from "@/components/settings/DiagnosticsSheet";
-import { TrustedDeviceSheet } from "@/components/settings/TrustedDeviceSheet";
+import { MyDevicesSheet } from "@/components/settings/MyDevicesSheet";
+import { MembersSheet } from "@/components/settings/MembersSheet";
 import { PluginsSheet } from "@/components/settings/PluginsSheet";
 import { useAppActive } from "@/lib/appVisibility";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
@@ -76,6 +81,7 @@ type SettingsSheetKey =
   | "diagnostics"
   | "device"
   | "plugins"
+  | "members"
   | null;
 
 export function SettingsPage() {
@@ -83,6 +89,35 @@ export function SettingsPage() {
   const native = isNativeApp();
   const appActive = useAppActive();
   const [activeSheet, setActiveSheet] = useState<SettingsSheetKey>(null);
+  const [togglingGlobalPause, setTogglingGlobalPause] = useState(false);
+
+  const { data: meData } = useQuery<AuthMeResponse>({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+  });
+  const isOwner = isOwnerUser(meData);
+  const globalPaused = Boolean(meData?.global_pause?.paused);
+
+  const handleToggleGlobalPause = async () => {
+    setTogglingGlobalPause(true);
+    try {
+      const next = !globalPaused;
+      await api.setGlobalPause(next);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["auth", "me"] }),
+        queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] }),
+      ]);
+      emitIsland({
+        message: next ? "已开启全站暂停新开仓（平仓不受影响）" : "已解除全站暂停新开仓",
+        tone: next ? "warning" : "success",
+      });
+    } catch (err: any) {
+      emitIsland({ message: err?.message || "操作失败", tone: "error" });
+    } finally {
+      setTogglingGlobalPause(false);
+    }
+  };
 
   // Server URL editor & latency test
   const [serverUrl, setServerUrl] = useState(() => getStoredApiBase());
@@ -584,31 +619,64 @@ export function SettingsPage() {
         </SettingsSplitRow>
         <SettingsRow
           icon={<Smartphone className="w-4 h-4" />}
-          title="受信任设备"
+          title="我的设备与登出"
           onClick={() => setActiveSheet("device")}
         />
       </SettingsGroup>
 
-      {/* Group 3: System & Extensions */}
-      <SettingsGroup title="系统与运维">
-        <SettingsRow
-          icon={<Database className="w-4 h-4" />}
-          title="系统诊断与 R2 备份"
-          badge={
-            capabilities?.r2_enabled !== undefined ? (
-              <span className="text-[10px] font-mono text-gray-400">
-                {capabilities.r2_enabled ? "R2 已启" : "R2 未启"}
-              </span>
-            ) : undefined
-          }
-          onClick={() => setActiveSheet("diagnostics")}
-        />
+      {/* Group 3: Extensions */}
+      <SettingsGroup title="扩展">
         <SettingsRow
           icon={<Puzzle className="w-4 h-4" />}
           title="扩展模块"
           onClick={() => setActiveSheet("plugins")}
         />
       </SettingsGroup>
+
+      {/* Group 4: Owner-only Instance Administration */}
+      {isOwner && (
+        <SettingsGroup title="实例管理">
+          <div className="px-4 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-surface-subtle border border-surface-border flex items-center justify-center text-gray-700 dark:text-gray-300 shrink-0">
+                <PauseCircle className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-gray-900 dark:text-white truncate">
+                  全站暂停新开仓
+                </div>
+                <div className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                  {globalPaused ? "已开启 · 仅允许减仓与平仓" : "未开启"}
+                </div>
+              </div>
+            </div>
+            <MachinedToggle
+              size="sm"
+              checked={globalPaused}
+              disabled={togglingGlobalPause}
+              onChange={() => void handleToggleGlobalPause()}
+              ariaLabel="切换全站暂停新开仓"
+            />
+          </div>
+          <SettingsRow
+            icon={<Users className="w-4 h-4" />}
+            title="成员与配额管理"
+            onClick={() => setActiveSheet("members")}
+          />
+          <SettingsRow
+            icon={<Database className="w-4 h-4" />}
+            title="系统诊断与 R2 备份"
+            badge={
+              capabilities?.r2_enabled !== undefined ? (
+                <span className="text-[10px] font-mono text-gray-400">
+                  {capabilities.r2_enabled ? "R2 已启" : "R2 未启"}
+                </span>
+              ) : undefined
+            }
+            onClick={() => setActiveSheet("diagnostics")}
+          />
+        </SettingsGroup>
+      )}
 
       {/* Version & Update Direct Compact Card */}
       <section className="bg-surface rounded-2xl border border-surface-border shadow-sm overflow-hidden">
@@ -750,23 +818,33 @@ export function SettingsPage() {
         onOpenBatterySettings={(mode) => void handleOpenBatterySettings(mode)}
       />
 
-      <DiagnosticsSheet
-        open={activeSheet === "diagnostics"}
-        onClose={() => setActiveSheet(null)}
-        native={native}
-        diagSummary={diagSummary}
-        exportingDiag={exportingDiag}
-        onExportDiagnostics={() => void handleExportDiagnostics()}
-      />
+      {isOwner && (
+        <DiagnosticsSheet
+          open={activeSheet === "diagnostics"}
+          onClose={() => setActiveSheet(null)}
+          native={native}
+          diagSummary={diagSummary}
+          exportingDiag={exportingDiag}
+          onExportDiagnostics={() => void handleExportDiagnostics()}
+        />
+      )}
 
-      <TrustedDeviceSheet
+      <MyDevicesSheet
         open={activeSheet === "device"}
         onClose={() => setActiveSheet(null)}
       />
 
+      {isOwner && (
+        <MembersSheet
+          open={activeSheet === "members"}
+          onClose={() => setActiveSheet(null)}
+        />
+      )}
+
       <PluginsSheet
         open={activeSheet === "plugins"}
         onClose={() => setActiveSheet(null)}
+        isOwner={isOwner}
       />
     </div>
   );

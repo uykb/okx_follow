@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, buildApiUrl } from "@/lib/api";
 import { ExchangeTestResponse } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
+import { CopyActionButton } from "@/components/motion/CopyActionButton";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
 
@@ -22,25 +23,29 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
   const [showOkxCreds, setShowOkxCreds] = useState(false);
   const [showBinanceCreds, setShowBinanceCreds] = useState(false);
   const [exchangeTestResult, setExchangeTestResult] = useState<ExchangeTestResponse | null>(null);
+  const [rotatedWebhook, setRotatedWebhook] = useState<{
+    webhook_url_path: string;
+    secret: string;
+  } | null>(null);
 
-  const { data: systemConfig, refetch: refetchSystemConfig } = useQuery({
-    queryKey: ["systemConfig"],
-    queryFn: api.getSystemConfig,
+  const { data: myCreds, refetch: refetchMyCreds } = useQuery({
+    queryKey: ["myCredentials"],
+    queryFn: api.getMyCredentials,
     enabled: open,
     retry: false,
   });
 
   const { data: pluginsList = [] } = useQuery({
-    queryKey: ["plugins"],
-    queryFn: api.getPlugins,
+    queryKey: ["myPlugins"],
+    queryFn: api.getMyPlugins,
     enabled: open,
     retry: false,
   });
   const binanceVenuePlugin = pluginsList.find((p) => p.id === "venue.binance_futures");
 
-  const updateSystemConfigMutation = useMutation({
-    mutationFn: api.updateSystemConfig,
-    onSuccess: async (res) => {
+  const updateCredsMutation = useMutation({
+    mutationFn: api.updateMyCredentials,
+    onSuccess: async () => {
       setOkxApiKeyInput("");
       setOkxSecretInput("");
       setOkxPassphraseInput("");
@@ -48,35 +53,34 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
       setBinanceSecretInput("");
       setShowOkxCreds(false);
       setShowBinanceCreds(false);
-      if (res.dual_position_mode === true) {
-        emitIsland({
-          message: "配置已热生效，但检测到币安双向持仓模式 (Hedge)，请改为单向持仓",
-          tone: "warning",
-          durationMs: 4200,
-        });
-      } else if (res.r2_sync_warning) {
-        emitIsland({
-          message: `配置已热生效（R2 同步警告: ${res.r2_sync_warning}）`,
-          tone: "warning",
-          durationMs: 4200,
-        });
-      } else {
-        emitIsland({ message: "配置已保存并即时热生效", tone: "success" });
-      }
+      emitIsland({ message: "个人凭证已加密保存并即时生效", tone: "success" });
       await Promise.all([
-        refetchSystemConfig(),
-        queryClient.invalidateQueries({ queryKey: ["systemDiagnostics"] }),
-        queryClient.invalidateQueries({ queryKey: ["health"] }),
+        refetchMyCreds(),
         queryClient.invalidateQueries({ queryKey: ["copytradeStatus"] }),
       ]);
     },
     onError: (err: Error) => {
-      emitIsland({ message: `配置保存失败: ${err.message}`, tone: "error", durationMs: 3600 });
+      emitIsland({ message: `凭证保存失败: ${err.message}`, tone: "error", durationMs: 3600 });
+    },
+  });
+
+  const rotateWebhookMutation = useMutation({
+    mutationFn: api.rotateMyWebhook,
+    onSuccess: async (res) => {
+      setRotatedWebhook({
+        webhook_url_path: res.webhook_url_path,
+        secret: res.secret,
+      });
+      await refetchMyCreds();
+      emitIsland({ message: "Webhook 密钥已轮换，请立即复制保存", tone: "success" });
+    },
+    onError: (err: Error) => {
+      emitIsland({ message: `轮换失败: ${err.message}`, tone: "error" });
     },
   });
 
   const testExchangeMutation = useMutation({
-    mutationFn: api.testExchangeConfig,
+    mutationFn: api.testMyExchange,
     onSuccess: (res) => {
       setExchangeTestResult(res);
       if (res.binance?.dual_position_mode) {
@@ -103,7 +107,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
   };
 
   const handleSave = () => {
-    updateSystemConfigMutation.mutate({
+    updateCredsMutation.mutate({
       exchange_okx:
         okxApiKeyInput.trim() || okxSecretInput.trim() || okxPassphraseInput.trim()
           ? {
@@ -122,13 +126,16 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
     });
   };
 
+  const activeWebhookPath = rotatedWebhook?.webhook_url_path || myCreds?.webhook?.webhook_url_path || "";
+  const fullWebhookUrl = activeWebhookPath ? buildApiUrl(activeWebhookPath) : "";
+
   return (
     <BottomSheet
       open={open}
       onClose={onClose}
       title="交易所凭证"
       maxWidthClass="sm:max-w-lg"
-      disabled={updateSystemConfigMutation.isPending}
+      disabled={updateCredsMutation.isPending}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
           <button
@@ -141,11 +148,11 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
           </button>
           <button
             type="button"
-            disabled={updateSystemConfigMutation.isPending}
+            disabled={updateCredsMutation.isPending}
             onClick={handleSave}
             className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold disabled:opacity-50"
           >
-            {updateSystemConfigMutation.isPending ? "保存中..." : "保存并热生效"}
+            {updateCredsMutation.isPending ? "保存中..." : "保存并热生效"}
           </button>
         </div>
       }
@@ -169,8 +176,8 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               <div className="min-w-0">
                 <span className="text-[10px] text-gray-400 block leading-tight">OKX API</span>
                 <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
-                  {systemConfig?.exchange_okx?.has_credentials
-                    ? systemConfig.exchange_okx.api_key_masked || "已配置"
+                  {myCreds?.exchange_okx?.configured
+                    ? myCreds.exchange_okx.api_key_masked || "已配置"
                     : "未配置"}
                 </span>
               </div>
@@ -199,8 +206,8 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               <div className="min-w-0">
                 <span className="text-[10px] text-gray-400 block leading-tight">币安合约</span>
                 <span className="font-mono font-semibold text-gray-900 dark:text-white truncate block text-[11px]">
-                  {systemConfig?.exchange_binance?.has_credentials
-                    ? systemConfig.exchange_binance.api_key_masked || "已配置"
+                  {myCreds?.exchange_binance?.configured
+                    ? myCreds.exchange_binance.api_key_masked || "已配置"
                     : "未配置"}
                 </span>
               </div>
@@ -221,7 +228,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               value={okxApiKeyInput}
               onChange={(e) => setOkxApiKeyInput(e.target.value)}
               placeholder={
-                systemConfig?.exchange_okx?.has_credentials
+                myCreds?.exchange_okx?.configured
                   ? "OKX API Key（留空保持原值）"
                   : "OKX API Key"
               }
@@ -256,7 +263,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               value={binanceApiKeyInput}
               onChange={(e) => setBinanceApiKeyInput(e.target.value)}
               placeholder={
-                systemConfig?.exchange_binance?.has_credentials
+                myCreds?.exchange_binance?.configured
                   ? "Binance API Key（留空保持原值）"
                   : "Binance API Key"
               }
@@ -304,6 +311,55 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
             </div>
           </div>
         )}
+
+        <div className="rounded-xl border border-surface-border bg-surface-subtle p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-gray-900 dark:text-white">专属 Webhook</span>
+            <button
+              type="button"
+              disabled={rotateWebhookMutation.isPending}
+              onClick={() => rotateWebhookMutation.mutate()}
+              className="px-2.5 py-1 rounded-lg border border-surface-border bg-surface hover:bg-surface-hover text-[11px] font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
+            >
+              {rotateWebhookMutation.isPending
+                ? "轮换中..."
+                : activeWebhookPath
+                ? "轮换密钥"
+                : "生成地址"}
+            </button>
+          </div>
+          {fullWebhookUrl && (
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface">
+              <span className="flex-1 min-w-0 truncate font-mono text-[11px] text-gray-700 dark:text-gray-200 select-all">
+                {fullWebhookUrl}
+              </span>
+              <CopyActionButton
+                text={fullWebhookUrl}
+                iconOnly
+                title="复制 Webhook 地址"
+                successMessage="已复制专属 Webhook 地址"
+              />
+            </div>
+          )}
+          {rotatedWebhook?.secret && (
+            <div className="rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/12 px-2.5 py-2 space-y-1 text-[11px]">
+              <div className="font-semibold text-amber-800 dark:text-amber-300">
+                新 Secret（仅本次明文显示）
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="flex-1 min-w-0 truncate font-mono text-amber-900 dark:text-amber-200 select-all">
+                  {rotatedWebhook.secret}
+                </span>
+                <CopyActionButton
+                  text={rotatedWebhook.secret}
+                  iconOnly
+                  title="复制 Secret"
+                  successMessage="已复制 Webhook Secret"
+                />
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </BottomSheet>
   );

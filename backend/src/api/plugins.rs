@@ -17,8 +17,23 @@ use crate::{
 
 async fn list_plugins(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Vec<PluginView>>>, AppError> {
-    Ok(Json(ResponseEnvelope::ok(state.plugins.list_plugins())))
+    if session.is_owner() {
+        Ok(Json(ResponseEnvelope::ok(state.plugins.list_plugins())))
+    } else {
+        Ok(Json(ResponseEnvelope::ok(
+            state.plugins.list_user_plugins(&session.user_id).await,
+        )))
+    }
+}
+
+async fn list_platform_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<ResponseEnvelope<Vec<PluginView>>>, AppError> {
+    Ok(Json(ResponseEnvelope::ok(
+        state.plugins.list_plugins_by_scope("platform"),
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +49,11 @@ async fn update_plugin(
     Path(plugin_id): Path<String>,
     Json(payload): Json<PluginUpdateDTO>,
 ) -> Result<Json<ResponseEnvelope<PluginView>>, AppError> {
+    let scope = crate::plugins::plugin_scope(&plugin_id);
+    if !session.is_owner() && scope == "platform" {
+        return Err(AppError::forbidden("仅主管理员可修改平台级插件"));
+    }
+
     let before = state
         .plugins
         .list_plugins()
@@ -41,22 +61,36 @@ async fn update_plugin(
         .find(|p| p.id == plugin_id)
         .and_then(|p| serde_json::to_value(p).ok());
 
-    let updated = state
-        .plugins
-        .update_plugin(
-            &plugin_id,
-            payload.enabled,
-            payload.config,
-            &session.username,
-        )
-        .await
-        .map_err(|e| {
-            if e.contains("not found") {
-                AppError::not_found(e)
-            } else {
-                AppError::bad_request(42200, e)
-            }
-        })?;
+    let updated = if session.is_owner() {
+        state
+            .plugins
+            .update_plugin(
+                &plugin_id,
+                payload.enabled,
+                payload.config,
+                &session.username,
+            )
+            .await
+    } else {
+        state
+            .plugins
+            .update_user_plugin(
+                &session.user_id,
+                &plugin_id,
+                payload.enabled,
+                payload.config,
+                state.config.master_key().as_deref(),
+                &session.username,
+            )
+            .await
+    }
+    .map_err(|e| {
+        if e.contains("not found") {
+            AppError::not_found(e)
+        } else {
+            AppError::bad_request(42200, e)
+        }
+    })?;
 
     let after = serde_json::to_value(&updated).ok();
     let ip = extract_client_ip(&headers);
@@ -74,9 +108,36 @@ async fn update_plugin(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("plugins", "updated", None);
+    if session.is_owner() && scope == "platform" {
+        state.emit_state_delta("plugins", "updated", None);
+    } else {
+        state.emit_user_state_delta(&session.user_id, "plugins", "updated", None);
+    }
 
     Ok(Json(ResponseEnvelope::ok(updated)))
+}
+
+async fn update_platform_plugin(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+    Path(plugin_id): Path<String>,
+    Json(payload): Json<PluginUpdateDTO>,
+) -> Result<Json<ResponseEnvelope<PluginView>>, AppError> {
+    if crate::plugins::plugin_scope(&plugin_id) != "platform" {
+        return Err(AppError::bad_request(
+            42200,
+            "该插件属于用户级作用域，请使用 /api/v1/me/plugins/:id",
+        ));
+    }
+    update_plugin(
+        State(state),
+        Extension(session),
+        headers,
+        Path(plugin_id),
+        Json(payload),
+    )
+    .await
 }
 
 async fn list_execution_venues(
@@ -136,4 +197,10 @@ pub fn router() -> Router<AppState> {
         .route("/plugins/:id", put(update_plugin))
         .route("/execution/venues", get(list_execution_venues))
         .route("/execution/route-preview", post(preview_execution_route))
+}
+
+pub fn owner_router() -> Router<AppState> {
+    Router::new()
+        .route("/system/plugins", get(list_platform_plugins))
+        .route("/system/plugins/:id", put(update_platform_plugin))
 }

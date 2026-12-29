@@ -274,8 +274,14 @@ public final class SecureTokenStore {
     public static void clearToken(Context context) {
         migrateIfNeeded(context);
         synchronized (LOCK) {
-            getSecurePrefs(context).edit().remove(KEY_AUTH_TOKEN_ENC).commit();
-            getLegacyPrefs(context).edit().remove(KEY_AUTH_TOKEN_LEGACY).commit();
+            getSecurePrefs(context).edit()
+                    .remove(KEY_AUTH_TOKEN_ENC)
+                    .putLong(KEY_LAST_ALERT_ID, 0L)
+                    .commit();
+            getLegacyPrefs(context).edit()
+                    .remove(KEY_AUTH_TOKEN_LEGACY)
+                    .remove(KEY_LAST_ALERT_ID)
+                    .commit();
         }
     }
 

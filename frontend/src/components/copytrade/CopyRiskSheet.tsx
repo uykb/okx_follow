@@ -25,16 +25,16 @@ export function CopyRiskSheet({
   const [editingId, setEditingId] = useState<string | null>(null);
 
   const { data: plugins = [], isLoading } = useQuery({
-    queryKey: ["plugins"],
-    queryFn: api.getPlugins,
+    queryKey: ["myPlugins"],
+    queryFn: api.getMyPlugins,
     enabled: open,
   });
 
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
-      api.updatePlugin(id, { enabled }),
+      api.updateMyPlugin(id, { enabled }),
     onSuccess: (updated) => {
-      queryClient.setQueryData<PluginItem[]>(["plugins"], (prev) =>
+      queryClient.setQueryData<PluginItem[]>(["myPlugins"], (prev) =>
         (prev || []).map((p) => (p.id === updated.id ? updated : p))
       );
       queryClient.invalidateQueries({ queryKey: ["copytradeRisk"] });

@@ -83,9 +83,24 @@ export interface OkxWsStatus {
   cached_ticker_count: number;
 }
 
+export interface GlobalPauseState {
+  paused: boolean;
+  reason?: string | null;
+  updated_at?: string | null;
+  updated_by?: string | null;
+}
+
+export interface EffectiveQuotas {
+  max_traders: number;
+  max_martin_slots: number;
+  max_price_alerts: number;
+  max_devices: number;
+}
+
 export interface CopyTradeStatus {
   enabled: boolean;
   manual_paused?: boolean;
+  global_pause?: GlobalPauseState;
   circuit_broken?: boolean;
   circuit_reason?: string | null;
   dead_jobs_count?: number;
@@ -198,6 +213,7 @@ export interface CopyTradePendingOrder {
 
 export interface RiskStatus {
   manual_paused: boolean;
+  global_pause?: GlobalPauseState;
   circuit_broken: boolean;
   circuit_reason: string | null;
   circuit_broken_at: string | null;
@@ -532,11 +548,144 @@ export interface TrustedDeviceInfo {
 
 export interface AuthMeResponse {
   authenticated: boolean;
+  user_id?: string;
   username?: string;
+  display_name?: string;
   role?: string;
+  is_owner?: boolean;
+  device_id?: string | null;
   enrollment_required?: boolean;
   pairing_mode_env_active?: boolean;
+  global_pause?: GlobalPauseState;
+  quotas?: EffectiveQuotas;
   device?: TrustedDeviceInfo | null;
+}
+
+export interface UserDeviceItem {
+  id: string;
+  fingerprint: string;
+  device_id?: string | null;
+  device_name?: string | null;
+  platform?: string | null;
+  app_version?: string | null;
+  bound_at: string;
+  last_seen_at?: string | null;
+  is_current?: boolean;
+}
+
+export interface UserDevicesResponse {
+  devices: UserDeviceItem[];
+  max_devices: number;
+  active_count?: number;
+}
+
+export interface EnrollmentCodeResponse {
+  enrollment_code: string;
+  expires_at: string;
+  purpose: string;
+}
+
+export interface MyCredentialsResponse {
+  exchange_binance: {
+    configured: boolean;
+    api_key_masked: string;
+    has_api_key: boolean;
+    has_secret_key: boolean;
+    futures_base_url: string;
+  };
+  exchange_okx: {
+    configured: boolean;
+    api_key_masked: string;
+    has_api_key: boolean;
+    has_secret_key: boolean;
+    has_passphrase: boolean;
+    base_url: string;
+  };
+  webhook: {
+    configured: boolean;
+    webhook_url_path?: string | null;
+    webhook_token?: string | null;
+    has_secret?: boolean;
+    secret_masked?: string;
+  };
+}
+
+export interface MyCredentialsPatch {
+  exchange_binance?: {
+    api_key?: string;
+    secret_key?: string;
+    futures_base_url?: string;
+    clear_credentials?: boolean;
+  };
+  exchange_okx?: {
+    api_key?: string;
+    secret_key?: string;
+    passphrase?: string;
+    base_url?: string;
+    clear_credentials?: boolean;
+  };
+}
+
+export interface MyCopyTradeStrategy {
+  enabled: boolean;
+  target_trader_codes: string[];
+  notional_multiplier: number;
+  margin_type: string;
+  max_open_age_sec: number;
+  max_add_multiplier: number;
+  avg_px_drift_warn_pct: number;
+  symbol_leverage_caps: Record<string, number>;
+  unfavorable_half_ratio: number;
+  limit_time_in_force: string;
+  limit_max_wait_sec: number;
+  limit_move_price_ticks: number;
+  limit_expire_fallback_market: boolean;
+  limit_poll_interval_sec: number;
+}
+
+export interface AdminUserCard {
+  id: string;
+  display_name: string;
+  role: "owner" | "member" | string;
+  status: "active" | "suspended" | "deleted" | string;
+  created_at: string;
+  updated_at: string;
+  suspended_at?: string | null;
+  quotas: {
+    max_traders?: number | null;
+    max_martin_slots?: number | null;
+    max_price_alerts?: number | null;
+    max_devices?: number | null;
+    effective_max_traders: number;
+    effective_max_martin_slots: number;
+    effective_max_price_alerts: number;
+    effective_max_devices: number;
+  };
+  summary: {
+    active_devices: number;
+    trader_subscriptions: number;
+    active_copy_positions: number;
+    active_martin_slots: number;
+    unread_error_alerts: number;
+    copytrade_paused: boolean;
+  };
+}
+
+export interface AdminUsersListResponse {
+  users: AdminUserCard[];
+  default_quotas: EffectiveQuotas;
+}
+
+export interface FeaturedTraderItem {
+  id: number;
+  exchange: string;
+  unique_code: string;
+  nick_name: string;
+  is_active?: boolean;
+  poll_interval: number;
+  subscriber_count?: number;
+  subscribed: boolean;
+  slot_no?: number | null;
 }
 
 export interface TrustedDeviceStatusResponse {
@@ -703,6 +852,7 @@ export interface PluginItem {
   enabled: boolean;
   configurable: boolean;
   core?: boolean;
+  scope?: "platform" | "user";
   ui_scope?: string;
   config: Record<string, any>;
 }

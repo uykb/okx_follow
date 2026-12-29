@@ -1,4 +1,7 @@
 import {
+  AdminUserCard,
+  AdminUsersListResponse,
+  AlertPreferences,
   AnalyticsOverview,
   AppAlertsResponse,
   AppSnapshot,
@@ -11,9 +14,12 @@ import {
   CopyTradePosition,
   CopyTradeStatus,
   DeadOutboxJob,
+  EnrollmentCodeResponse,
   ExchangeTestResponse,
   ExecutionVenuesResponse,
+  FeaturedTraderItem,
   FundingRadarSnapshot,
+  GlobalPauseState,
   HealthResponse,
   MartinBacktestRequest,
   MartinBacktestResult,
@@ -21,6 +27,9 @@ import {
   MartinKlineBar,
   MartinSlotConfig,
   MartinSlotSummary,
+  MyCopyTradeStrategy,
+  MyCredentialsPatch,
+  MyCredentialsResponse,
   NotificationEvent,
   PageResult,
   PluginItem,
@@ -41,6 +50,8 @@ import {
   TraderUpdatePayload,
   TrustedDeviceInfo,
   TrustedDeviceStatusResponse,
+  UserDeviceItem,
+  UserDevicesResponse,
 } from "@/types";
 
 import {
@@ -57,6 +68,7 @@ import {
   stopNativeAlertService,
 } from "@/lib/native";
 import { deleteDeviceKey, signDeviceChallenge } from "@/lib/deviceKey";
+import { clearQueryCache } from "@/lib/queryCache";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -527,6 +539,218 @@ export const api = {
       void stopNativeAlertService();
     }
   },
+
+  enrollDevice: async (enrollmentCode: string) => {
+    const signed = await performChallengeAndSign();
+    const data = await request<{
+      authenticated: boolean;
+      user_id?: string;
+      username?: string;
+      display_name?: string;
+      role?: string;
+      is_owner?: boolean;
+      token?: string;
+      expires_at?: string;
+      device_id?: string | null;
+      device?: TrustedDeviceInfo | null;
+    }>(
+      "/api/auth/enroll-device",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          enrollment_code: enrollmentCode.trim().toUpperCase(),
+          ...signed,
+        }),
+      },
+      true
+    );
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+      void syncTokenToNativeServiceIfEnabled();
+    }
+    return data;
+  },
+
+  listMyDevices: () => request<UserDevicesResponse>("/api/v1/auth/devices"),
+
+  createSelfLinkCode: () =>
+    request<EnrollmentCodeResponse>("/api/v1/auth/devices/enrollment-code", {
+      method: "POST",
+    }),
+
+  revokeMyDevice: (deviceId: string) =>
+    request<{ revoked: boolean }>(`/api/v1/auth/devices/${encodeURIComponent(deviceId)}`, {
+      method: "DELETE",
+    }),
+
+  logoutCurrentDevice: async (unbindDevice = false) => {
+    try {
+      return await request<{ logged_out?: boolean }>("/api/v1/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({ unbind_device: unbindDevice }),
+      });
+    } finally {
+      await setStoredAuthToken(null);
+      await deleteDeviceKey().catch(() => {});
+      void stopNativeAlertService();
+      await clearQueryCache();
+    }
+  },
+
+  getMyCredentials: () => request<MyCredentialsResponse>("/api/v1/me/credentials"),
+
+  updateMyCredentials: (payload: MyCredentialsPatch) =>
+    request<MyCredentialsResponse>("/api/v1/me/credentials", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  testMyExchange: (payload: {
+    okx_api_key?: string;
+    okx_secret_key?: string;
+    okx_passphrase?: string;
+    okx_base_url?: string;
+    binance_api_key?: string;
+    binance_secret_key?: string;
+    binance_futures_base_url?: string;
+  }) =>
+    request<ExchangeTestResponse>("/api/v1/me/credentials/test-exchange", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getMyCopyTradeStrategy: () =>
+    request<MyCopyTradeStrategy>("/api/v1/me/copytrade/strategy"),
+
+  updateMyCopyTradeStrategy: (payload: MyCopyTradeStrategy) =>
+    request<MyCopyTradeStrategy>("/api/v1/me/copytrade/strategy", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getMyAlertPrefs: () => request<AlertPreferences>("/api/v1/me/alert-prefs"),
+
+  updateMyAlertPrefs: (payload: AlertPreferences) =>
+    request<AlertPreferences>("/api/v1/me/alert-prefs", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  getMyPlugins: () => request<PluginItem[]>("/api/v1/me/plugins"),
+
+  updateMyPlugin: (id: string, payload: PluginUpdatePayload) =>
+    request<PluginItem>(`/api/v1/me/plugins/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  rotateMyWebhook: () =>
+    request<{
+      webhook_token: string;
+      webhook_url_path: string;
+      secret: string;
+    }>("/api/v1/me/webhook/rotate", {
+      method: "POST",
+    }),
+
+  getFeaturedTraders: () =>
+    request<{ items: FeaturedTraderItem[] }>("/api/v1/traders/featured"),
+
+  addFeaturedTrader: (traderId: number) =>
+    request<{ trader_id: number; is_featured: boolean }>("/api/v1/admin/featured-traders", {
+      method: "POST",
+      body: JSON.stringify({ trader_id: traderId }),
+    }),
+
+  removeFeaturedTrader: (traderId: number) =>
+    request<{ trader_id: number; is_featured: boolean }>(
+      `/api/v1/admin/featured-traders/${traderId}`,
+      { method: "DELETE" }
+    ),
+
+  listAdminUsers: () => request<AdminUsersListResponse>("/api/v1/admin/users"),
+
+  createAdminMember: (payload: {
+    display_name: string;
+    quota_max_traders?: number | null;
+    quota_max_martin_slots?: number | null;
+    quota_max_price_alerts?: number | null;
+    quota_max_devices?: number | null;
+  }) =>
+    request<{
+      user: AdminUserCard;
+      enrollment_code: string;
+      purpose: string;
+      expires_at: string;
+    }>("/api/v1/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminMember: (
+    userId: string,
+    payload: {
+      display_name?: string;
+      quota_max_traders?: number | null;
+      quota_max_martin_slots?: number | null;
+      quota_max_price_alerts?: number | null;
+      quota_max_devices?: number | null;
+    }
+  ) =>
+    request<{ user: AdminUserCard }>(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  suspendAdminMember: (userId: string) =>
+    request<{ suspended: boolean; user: AdminUserCard }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/suspend`,
+      { method: "POST" }
+    ),
+
+  resumeAdminMember: (userId: string) =>
+    request<{ resumed: boolean; user: AdminUserCard }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/resume`,
+      { method: "POST" }
+    ),
+
+  deleteAdminMember: (userId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/admin/users/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    }),
+
+  issueAdminRecoveryCode: (userId: string) =>
+    request<EnrollmentCodeResponse>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/recovery-code`,
+      { method: "POST" }
+    ),
+
+  listAdminMemberDevices: (userId: string) =>
+    request<{ devices: UserDeviceItem[] }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/devices`
+    ),
+
+  revokeAdminMemberDevice: (userId: string, deviceId: string) =>
+    request<{ revoked: boolean }>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/devices/${encodeURIComponent(deviceId)}`,
+      { method: "DELETE" }
+    ),
+
+  getGlobalPause: () => request<GlobalPauseState>("/api/v1/admin/global-pause"),
+
+  setGlobalPause: (paused: boolean, reason?: string) =>
+    request<GlobalPauseState>("/api/v1/admin/global-pause", {
+      method: "PUT",
+      body: JSON.stringify({ paused, ...(reason !== undefined ? { reason } : {}) }),
+    }),
+
+  getPlatformPlugins: () => request<PluginItem[]>("/api/v1/system/plugins"),
+
+  updatePlatformPlugin: (id: string, payload: PluginUpdatePayload) =>
+    request<PluginItem>(`/api/v1/system/plugins/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 
   getAppAlerts: (params?: { since_id?: number; limit?: number }) => {
     const sp = new URLSearchParams();

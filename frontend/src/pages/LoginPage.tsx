@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { resolveInitialLoginMode } from "@/lib/role";
 import { useTheme } from "@/lib/theme";
 import {
   getStoredApiBase,
@@ -24,7 +25,7 @@ import {
   Sun,
 } from "lucide-react";
 
-type ServerAuthState = "unknown" | "pairing" | "bound" | "error";
+type ServerAuthState = "unknown" | "pairing" | "enrollment" | "error";
 
 export function LoginPage() {
   const navigate = useNavigate();
@@ -39,6 +40,7 @@ export function LoginPage() {
     () => nativeMode && !getStoredApiBase()
   );
   const [pairingCode, setPairingCode] = useState("");
+  const [enrollmentCode, setEnrollmentCode] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -55,7 +57,7 @@ export function LoginPage() {
       try {
         await setStoredApiBase(baseUrl);
         await api.deviceLogin();
-        queryClient.setQueryData(["auth", "me"], { authenticated: true });
+        await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
         navigate(from, { replace: true });
       } catch (err: any) {
         if (!silent) {
@@ -82,26 +84,19 @@ export function LoginPage() {
           return;
         }
         const mode = res.data?.boot_mode || res.data?.data?.boot_mode;
-        const pairingOpen = Boolean(
-          res.data?.pairing_open ?? res.data?.data?.pairing_open ?? mode === "setup_required"
-        );
-        const hasDevice = Boolean(
-          res.data?.has_trusted_device ?? res.data?.data?.has_trusted_device ?? false
-        );
+        const initialMode = resolveInitialLoginMode(res.data);
         setIsBootstrapMode(mode === "setup_required");
         setServerPublicIp(
           res.publicIp ?? res.data?.public_ip ?? res.data?.data?.public_ip ?? null
         );
-        if (pairingOpen) {
+        if (initialMode === "pairing") {
           setServerState("pairing");
-        } else if (hasDevice) {
-          setServerState("bound");
+        } else {
+          setServerState("enrollment");
           if (allowAutoLogin && !autoTriedRef.current) {
             autoTriedRef.current = true;
             void attemptDeviceLogin(cleaned, true);
           }
-        } else {
-          setServerState("pairing");
         }
       } finally {
         setCheckingServer(false);
@@ -147,10 +142,41 @@ export function LoginPage() {
     try {
       await setStoredApiBase(cleanedBase);
       await api.pairDevice(pairingCode.trim());
-      queryClient.setQueryData(["auth", "me"], { authenticated: true });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
       navigate(from, { replace: true });
     } catch (err: any) {
       setErrorMsg(err?.message || "配对失败，请核对配对码");
+      setIsLoading(false);
+    }
+  };
+
+  const handleEnrollSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedBase = normalizeApiBase(apiBase);
+    if (nativeMode && !cleanedBase) {
+      setShowServerConfig(true);
+      setErrorMsg("请先填写后端服务地址（例如 https://xxx.koyeb.app）");
+      return;
+    }
+    if (cleanedBase && !/^https?:\/\/[^/\s]+/i.test(cleanedBase)) {
+      setShowServerConfig(true);
+      setErrorMsg("服务端地址格式无效，须以 http:// 或 https:// 开头");
+      return;
+    }
+    if (!enrollmentCode.trim()) {
+      setErrorMsg("请输入主管理员发放或本人生成的绑定码");
+      return;
+    }
+
+    setIsLoading(true);
+    setErrorMsg(null);
+    try {
+      await setStoredApiBase(cleanedBase);
+      await api.enrollDevice(enrollmentCode.trim());
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+      navigate(from, { replace: true });
+    } catch (err: any) {
+      setErrorMsg(err?.message || "绑定失败，请核对绑定码是否有效或已过期");
       setIsLoading(false);
     }
   };
@@ -273,47 +299,77 @@ export function LoginPage() {
                 </>
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setServerState("enrollment");
+              }}
+              className="w-full py-2 px-4 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 transition-colors"
+            >
+              我有成员绑定码 / 邀请码
+            </button>
           </form>
         ) : (
-          <div className="space-y-3">
-            {serverState === "bound" && (
-              <div className="p-3 rounded-xl bg-surface-subtle border border-surface-border text-xs text-gray-600 dark:text-gray-300 flex items-start gap-2.5">
-                <ShieldCheck className="w-4 h-4 text-gray-500 dark:text-gray-400 shrink-0 mt-0.5" />
-                <div className="leading-relaxed">
-                  已绑定受信任设备。换机或重装后请在服务端设置{" "}
-                  <code className="font-mono font-semibold text-gray-900 dark:text-white">
-                    PAIRING_MODE=1
-                  </code>{" "}
-                  重启以开启 10 分钟配对窗口。
+          <div className="space-y-4">
+            <form onSubmit={handleEnrollSubmit} className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
+                  绑定码 / 邀请码
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={enrollmentCode}
+                    onChange={(e) => setEnrollmentCode(e.target.value)}
+                    placeholder="输入绑定码（首次绑定或新增设备）"
+                    autoCapitalize="characters"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="w-full pl-10 pr-3 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm font-mono uppercase text-gray-900 dark:text-white focus:outline-none focus:border-black dark:focus:border-white"
+                  />
                 </div>
               </div>
-            )}
 
-            <button
-              type="button"
-              disabled={isLoading || checkingServer}
-              onClick={() => void attemptDeviceLogin(normalizeApiBase(apiBase), false)}
-              className="w-full py-2.5 px-4 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 disabled:opacity-50 text-white dark:text-black rounded-xl text-sm font-bold transition-all duration-200 active:scale-[0.985] flex items-center justify-center space-x-2 shadow-sm"
-            >
-              {isLoading ? (
-                <div className="w-5 h-5 border-2 border-current/30 border-t-current rounded-full animate-spin" />
-              ) : (
-                <>
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>重试设备认证</span>
-                </>
-              )}
-            </button>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full py-2.5 px-4 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 disabled:opacity-50 text-white dark:text-black rounded-xl text-sm font-bold transition-all duration-200 active:scale-[0.985] flex items-center justify-center space-x-2 shadow-sm"
+              >
+                {isLoading ? (
+                  <div className="w-5 h-5 border-2 border-current/30 border-t-current rounded-full animate-spin" />
+                ) : (
+                  <>
+                    <span>使用绑定码登录</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+            </form>
 
-            <button
-              type="button"
-              disabled={checkingServer}
-              onClick={() => void probeServerMode(apiBase, false)}
-              className="w-full py-2.5 px-4 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? "animate-spin" : ""}`} />
-              <span>{checkingServer ? "检测中..." : "重新检测配对窗口"}</span>
-            </button>
+            <div className="grid grid-cols-2 gap-2 pt-1 border-t border-surface-border">
+              <button
+                type="button"
+                disabled={isLoading || checkingServer}
+                onClick={() => void attemptDeviceLogin(normalizeApiBase(apiBase), false)}
+                className="py-2 px-3 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-[11px] font-semibold text-gray-700 dark:text-gray-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>重试设备认证</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={checkingServer}
+                onClick={() => void probeServerMode(apiBase, false)}
+                className="py-2 px-3 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-[11px] font-semibold text-gray-700 dark:text-gray-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? "animate-spin" : ""}`} />
+                <span>{checkingServer ? "检测中..." : "检测服务状态"}</span>
+              </button>
+            </div>
           </div>
         )}
       </div>

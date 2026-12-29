@@ -1,7 +1,9 @@
 package com.uykb.okxsentinel;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
 import android.os.Build;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -255,12 +257,38 @@ public final class DeviceKeyStore {
                 String deviceModel = Build.MODEL != null && !Build.MODEL.trim().isEmpty()
                         ? (Build.MODEL.trim() + " (App)")
                         : "Android App";
+                String deviceId = "";
+                try {
+                    String aid = Settings.Secure.getString(
+                            appCtx.getContentResolver(),
+                            Settings.Secure.ANDROID_ID
+                    );
+                    if (aid != null && !aid.trim().isEmpty()) {
+                        deviceId = "android-" + aid.trim();
+                    }
+                } catch (Exception ignored) {
+                }
+                String appVersion = "";
+                try {
+                    PackageInfo pi = appCtx.getPackageManager()
+                            .getPackageInfo(appCtx.getPackageName(), 0);
+                    if (pi != null && pi.versionName != null) {
+                        appVersion = pi.versionName.trim();
+                    }
+                } catch (Exception ignored) {
+                }
                 JSONObject reqBody = new JSONObject();
                 reqBody.put("public_key", pubKey);
                 reqBody.put("challenge", challenge);
                 reqBody.put("signature", signature);
                 reqBody.put("platform", "android");
                 reqBody.put("device_name", deviceModel);
+                if (!deviceId.isEmpty()) {
+                    reqBody.put("device_id", deviceId);
+                }
+                if (!appVersion.isEmpty()) {
+                    reqBody.put("app_version", appVersion);
+                }
 
                 conn = (HttpURLConnection) new URL(apiBase + "/api/auth/device-login").openConnection();
                 conn.setRequestMethod("POST");

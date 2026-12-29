@@ -148,12 +148,14 @@ export function CopyTradePage() {
   });
 
   const enableEngineMutation = useMutation({
-    mutationFn: () =>
-      api.updateSystemConfig({ copytrade_strategy: { enabled: true } }),
+    mutationFn: async () => {
+      const cur = await api.getMyCopyTradeStrategy();
+      return api.updateMyCopyTradeStrategy({ ...cur, enabled: true });
+    },
     onSuccess: async () => {
       emitIsland({ message: "已开启自动跟单", tone: "success", durationMs: 1600 });
       await invalidateCopytradeAll();
-      queryClient.invalidateQueries({ queryKey: ["systemConfig"] });
+      queryClient.invalidateQueries({ queryKey: ["myCopyTradeStrategy"] });
     },
     onError: (err: Error) => {
       emitIsland({ message: `开启失败: ${err.message}`, tone: "error", durationMs: 3200 });

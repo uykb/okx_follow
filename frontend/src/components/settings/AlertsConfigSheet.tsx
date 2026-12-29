@@ -45,30 +45,30 @@ export function AlertsConfigSheet({
     quiet_allow_critical: true,
   });
 
-  const { data: runtimeSettings, refetch: refetchRuntimeSettings } = useQuery({
-    queryKey: ["runtimeSettings"],
-    queryFn: api.getRuntimeSettings,
+  const { data: myAlertPrefs, refetch: refetchMyAlertPrefs } = useQuery({
+    queryKey: ["myAlertPrefs"],
+    queryFn: api.getMyAlertPrefs,
     enabled: open,
     retry: false,
   });
 
   useEffect(() => {
-    if (!runtimeSettings?.alerts) return;
+    if (!myAlertPrefs) return;
     setAlertPrefsForm({
-      muted_categories: runtimeSettings.alerts.muted_categories || [],
-      min_severity: runtimeSettings.alerts.min_severity || "info",
-      quiet_hours_enabled: Boolean(runtimeSettings.alerts.quiet_hours_enabled),
-      quiet_start_hour: Number(runtimeSettings.alerts.quiet_start_hour ?? 23),
-      quiet_end_hour: Number(runtimeSettings.alerts.quiet_end_hour ?? 7),
-      quiet_allow_critical: runtimeSettings.alerts.quiet_allow_critical !== false,
+      muted_categories: myAlertPrefs.muted_categories || [],
+      min_severity: myAlertPrefs.min_severity || "info",
+      quiet_hours_enabled: Boolean(myAlertPrefs.quiet_hours_enabled),
+      quiet_start_hour: Number(myAlertPrefs.quiet_start_hour ?? 23),
+      quiet_end_hour: Number(myAlertPrefs.quiet_end_hour ?? 7),
+      quiet_allow_critical: myAlertPrefs.quiet_allow_critical !== false,
     });
-  }, [runtimeSettings]);
+  }, [myAlertPrefs]);
 
   const updateSettingsMutation = useMutation({
-    mutationFn: api.updateRuntimeSettings,
+    mutationFn: api.updateMyAlertPrefs,
     onSuccess: async () => {
       emitIsland({ message: "提醒规则已保存", tone: "success" });
-      await refetchRuntimeSettings();
+      await refetchMyAlertPrefs();
     },
     onError: (err: Error) => {
       emitIsland({ message: `提醒规则保存失败: ${err.message}`, tone: "error", durationMs: 3200 });
@@ -119,7 +119,7 @@ export function AlertsConfigSheet({
           <button
             type="button"
             disabled={updateSettingsMutation.isPending}
-            onClick={() => updateSettingsMutation.mutate({ alerts: alertPrefsForm })}
+            onClick={() => updateSettingsMutation.mutate(alertPrefsForm)}
             className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 text-white dark:text-black text-xs font-semibold transition-colors disabled:opacity-50"
           >
             {updateSettingsMutation.isPending ? "保存中..." : "保存提醒规则"}

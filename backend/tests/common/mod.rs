@@ -600,6 +600,9 @@ pub fn test_settings(db_path: &str) -> Settings {
     s.okx_secret_key = String::new();
     s.okx_passphrase = String::new();
     s.okx_ws_auto_subscribe = false;
+    s.master_encryption_key = Some(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+    );
     s
 }
 
@@ -636,8 +639,28 @@ pub async fn setup_trader_in_db(pool: &sqlx::SqlitePool) {
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         r#"
+        INSERT OR IGNORE INTO users (id, display_name, role, status, created_at, updated_at)
+        VALUES ('owner', 'Owner', 'owner', 'active', ?1, ?1)
+        "#,
+    )
+    .bind(&now)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
         INSERT INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted)
-        VALUES (1, 'default', 'okx', 'TRADER_TEST_1', 'YANGMING.C', 1, 3, ?1, ?1, 0)
+        VALUES (1, 'owner', 'okx', 'TRADER_TEST_1', 'YANGMING.C', 1, 3, ?1, ?1, 0)
+        "#,
+    )
+    .bind(&now)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active, created_at, updated_at)
+        VALUES ('owner', 1, 1, 'YANGMING.C', 1, 0, 1, ?1, ?1)
         "#,
     )
     .bind(&now)

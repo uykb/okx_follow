@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::Utc;
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -132,12 +132,7 @@ impl SyncService {
 
     fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
         if let Some(ref tx) = self.state_delta_tx {
-            let _ = tx.send(StateDeltaEvent {
-                topic: topic.to_string(),
-                action: action.to_string(),
-                symbol: symbol.map(|s| s.to_string()),
-                ts: Utc::now().to_rfc3339(),
-            });
+            let _ = tx.send(StateDeltaEvent::global(topic, action, symbol));
         }
     }
 
@@ -683,10 +678,77 @@ impl SyncService {
                 .process_event(ev, &trader.unique_code, &trader_name)
                 .await;
 
-            let outcome = self
-                .notifier
-                .send_position_event_outcome(ev, &trader_name, &trader.exchange)
-                .await;
+            let subs = sqlx::query(
+                r#"
+                SELECT s.user_id, s.alert_enabled, COALESCE(NULLIF(s.alias, ''), ?2) AS display_name
+                FROM trader_subscriptions s
+                INNER JOIN users u ON u.id = s.user_id
+                WHERE s.trader_id = ?1 AND s.is_active = 1 AND u.status = 'active'
+                "#,
+            )
+            .bind(trader_id)
+            .bind(&trader_name)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+
+            let outcome = if subs.is_empty() {
+                // Fallback for standalone unit tests / unmigrated rows without trader_subscriptions
+                let res = self
+                    .notifier
+                    .send_position_event_outcome(ev, &trader_name, &trader.exchange)
+                    .await;
+                self.emit_delta("traders", "sync", None);
+                self.emit_delta("notifications", "created", None);
+                res
+            } else {
+                let title = format!("{} · {}", ev.event_type, ev.inst_id);
+                let body = format!(
+                    "{} {} @ {}",
+                    ev.pos_side.to_uppercase(),
+                    ev.event_type,
+                    ev.trigger_price
+                );
+                let severity = if ev.event_type == "CLOSE" {
+                    "warning"
+                } else {
+                    "info"
+                };
+                let mut sent_any = false;
+                for sr in subs {
+                    let uid: String = sr.get("user_id");
+                    let alert_on: i64 = sr.try_get("alert_enabled").unwrap_or(1);
+                    let display_name: String = sr
+                        .try_get::<String, _>("display_name")
+                        .unwrap_or_else(|_| trader_name.clone());
+                    if alert_on != 0 {
+                        let full_title = format!("{display_name} · {title}");
+                        let res = self
+                            .notifier
+                            .send_user_structured_alert(&uid, "signal", severity, &full_title, &body)
+                            .await;
+                        if res == NotifyOutcome::Sent {
+                            sent_any = true;
+                        }
+                    }
+                    if let Some(ref tx) = self.state_delta_tx {
+                        let _ = tx.send(StateDeltaEvent::for_user(&uid, "traders", "sync", None));
+                        if alert_on != 0 {
+                            let _ = tx.send(StateDeltaEvent::for_user(
+                                &uid,
+                                "notifications",
+                                "created",
+                                None,
+                            ));
+                        }
+                    }
+                }
+                if sent_any {
+                    NotifyOutcome::Sent
+                } else {
+                    NotifyOutcome::Suppressed
+                }
+            };
             let sent_now = Utc::now().to_rfc3339();
             let (status_str, err_opt, sent_at_opt) = match outcome {
                 NotifyOutcome::Sent => ("SENT", None, Some(sent_now.as_str())),
@@ -712,8 +774,6 @@ impl SyncService {
 
         if !persisted_events.is_empty() {
             crate::db::prune_position_events(&self.pool, 20).await;
-            self.emit_delta("traders", "sync", None);
-            self.emit_delta("notifications", "created", None);
         }
 
         SyncTickOutcome {

@@ -65,6 +65,45 @@ fn default_empty_object() -> Value {
     json!({})
 }
 
+pub fn plugin_scope(plugin_id: &str) -> &'static str {
+    match plugin_id {
+        "scheduler.adaptive_polling"
+        | "source.okx"
+        | "source.hyperliquid"
+        | "source.binance_lead"
+        | "backup.r2_pitr"
+        | "risk.local_tpsl_monitor" => "platform",
+        _ => "user",
+    }
+}
+
+pub fn mask_plugin_config(cfg: Value) -> Value {
+    match cfg {
+        Value::Object(mut map) => {
+            for (k, v) in map.iter_mut() {
+                let low = k.to_ascii_lowercase();
+                if low == "secret"
+                    || low == "private_key"
+                    || low == "api_key"
+                    || low == "secret_key"
+                    || low == "passphrase"
+                {
+                    if let Value::String(s) = v {
+                        if !s.is_empty() {
+                            *s = crate::config_store::mask_secret(s);
+                        }
+                    }
+                } else if v.is_object() {
+                    let owned = std::mem::take(v);
+                    *v = mask_plugin_config(owned);
+                }
+            }
+            Value::Object(map)
+        }
+        other => other,
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PluginView {
     pub id: String,
@@ -77,7 +116,13 @@ pub struct PluginView {
     pub core: bool,
     #[serde(default = "default_ui_scope")]
     pub ui_scope: PluginUiScope,
+    #[serde(default = "default_plugin_scope")]
+    pub scope: String,
     pub config: Value,
+}
+
+fn default_plugin_scope() -> String {
+    "user".to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -845,10 +890,12 @@ impl PluginRegistry {
                     configurable: m.configurable,
                     core: m.core,
                     ui_scope: m.ui_scope,
-                    config: st
-                        .map(|e| e.config.clone())
-                        .or_else(|| defaults.get(&m.id).cloned())
-                        .unwrap_or_else(|| json!({})),
+                    scope: plugin_scope(&m.id).to_string(),
+                    config: mask_plugin_config(
+                        st.map(|e| e.config.clone())
+                            .or_else(|| defaults.get(&m.id).cloned())
+                            .unwrap_or_else(|| json!({})),
+                    ),
                 }
             })
             .collect();
@@ -866,6 +913,210 @@ impl PluginRegistry {
             order(a.kind).cmp(&order(b.kind)).then_with(|| a.id.cmp(&b.id))
         });
         list
+    }
+
+    pub fn list_plugins_by_scope(&self, scope: &str) -> Vec<PluginView> {
+        self.list_plugins()
+            .into_iter()
+            .filter(|p| p.scope == scope)
+            .collect()
+    }
+
+    pub async fn list_user_plugins(&self, user_id: &str) -> Vec<PluginView> {
+        let user_map: HashMap<String, PluginStateEntry> = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM user_configs WHERE user_id = ?1 AND key = 'plugins.user_registry' LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+        let metas = self.metas.read().unwrap();
+        let global_states = self.states.read().unwrap();
+        let defaults = self.defaults.read().unwrap();
+        let mut list: Vec<PluginView> = metas
+            .values()
+            .filter(|m| plugin_scope(&m.id) == "user")
+            .map(|m| {
+                let st = user_map.get(&m.id).or_else(|| {
+                    if user_id == crate::config_store::OWNER_USER_ID {
+                        global_states.get(&m.id)
+                    } else {
+                        None
+                    }
+                });
+                let cfg = st
+                    .map(|e| e.config.clone())
+                    .or_else(|| defaults.get(&m.id).cloned())
+                    .unwrap_or_else(|| json!({}));
+                PluginView {
+                    id: m.id.clone(),
+                    kind: m.kind,
+                    name: m.name.clone(),
+                    version: m.version.clone(),
+                    enabled: if m.core {
+                        true
+                    } else {
+                        st.map(|e| e.enabled).unwrap_or(m.default_enabled)
+                    },
+                    configurable: m.configurable,
+                    core: m.core,
+                    ui_scope: m.ui_scope,
+                    scope: "user".to_string(),
+                    config: mask_plugin_config(cfg),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    pub async fn update_user_plugin(
+        &self,
+        user_id: &str,
+        id: &str,
+        enabled: Option<bool>,
+        config_patch: Option<Value>,
+        master_key: Option<&crate::crypto::MasterKey>,
+        updated_by: &str,
+    ) -> Result<PluginView, String> {
+        let meta = self
+            .metas
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("Plugin '{id}' not found"))?;
+        if plugin_scope(id) != "user" {
+            return Err(format!("Platform plugin '{id}' requires Instance Owner"));
+        }
+        if meta.core && enabled == Some(false) {
+            return Err(format!("Core module '{id}' cannot be disabled"));
+        }
+
+        let mut user_map: HashMap<String, PluginStateEntry> = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM user_configs WHERE user_id = ?1 AND key = 'plugins.user_registry' LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+        let current = user_map
+            .get(id)
+            .cloned()
+            .or_else(|| {
+                if user_id == crate::config_store::OWNER_USER_ID {
+                    self.states.read().unwrap().get(id).cloned()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| PluginStateEntry {
+                enabled: meta.default_enabled,
+                config: self
+                    .defaults
+                    .read()
+                    .unwrap()
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            });
+
+        let mut next_cfg = current.config.clone();
+        let mut raw_patch_for_owner = None;
+        if let Some(patch) = config_patch {
+            if !meta.configurable {
+                return Err(format!("Plugin '{id}' is not configurable"));
+            }
+            if !patch.is_object() {
+                return Err("config must be a JSON object".to_string());
+            }
+            // Strip blank/masked secret fields so existing ciphertext is preserved.
+            let mut clean_patch = patch.clone();
+            if let Some(obj) = clean_patch.as_object_mut() {
+                for key in ["secret", "private_key", "api_key", "secret_key", "passphrase"] {
+                    if let Some(Value::String(s)) = obj.get(key) {
+                        let t = s.trim();
+                        if t.is_empty() || t.contains("****") || t == "***" {
+                            obj.remove(key);
+                        }
+                    }
+                }
+            }
+            raw_patch_for_owner = Some(clean_patch.clone());
+            merge_json(&mut next_cfg, &clean_patch);
+            self.validate_plugin_config(id, &next_cfg)?;
+
+            if let Some(mk) = master_key {
+                if let Some(obj) = next_cfg.as_object_mut() {
+                    for key in ["secret", "private_key", "api_key", "secret_key", "passphrase"] {
+                        if let Some(Value::String(s)) = obj.get(key) {
+                            if !s.is_empty() && !crate::crypto::MasterKey::is_encrypted(s) {
+                                let enc = mk.encrypt_str(user_id, "plugins.user_registry", s)?;
+                                obj.insert(key.to_string(), Value::String(enc));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let next_entry = PluginStateEntry {
+            enabled: if meta.core {
+                true
+            } else {
+                enabled.unwrap_or(current.enabled)
+            },
+            config: next_cfg.clone(),
+        };
+        user_map.insert(id.to_string(), next_entry.clone());
+
+        let serialized = serde_json::to_string(&user_map)
+            .map_err(|e| format!("Failed serializing user plugins: {e}"))?;
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO user_configs (user_id, key, value_json, is_encrypted, version, updated_at)
+            VALUES (?1, 'plugins.user_registry', ?2, 1, 1, ?3)
+            ON CONFLICT(user_id, key) DO UPDATE SET
+                value_json = excluded.value_json,
+                is_encrypted = 1,
+                version = user_configs.version + 1,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(&serialized)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("Failed persisting user plugins: {e}"))?;
+
+        if user_id == crate::config_store::OWNER_USER_ID {
+            let _ = self
+                .update_plugin(id, enabled, raw_patch_for_owner, updated_by)
+                .await;
+        }
+
+        Ok(PluginView {
+            id: meta.id,
+            kind: meta.kind,
+            name: meta.name,
+            version: meta.version,
+            enabled: next_entry.enabled,
+            configurable: meta.configurable,
+            core: meta.core,
+            ui_scope: meta.ui_scope,
+            scope: "user".to_string(),
+            config: mask_plugin_config(next_entry.config),
+        })
     }
 
     pub fn enabled_guard_ids(&self) -> Vec<String> {
@@ -967,7 +1218,7 @@ impl PluginRegistry {
         .map_err(|e| format!("Failed persisting plugins registry: {e}"))?;
 
         Ok(PluginView {
-            id: meta.id,
+            id: meta.id.clone(),
             kind: meta.kind,
             name: meta.name,
             version: meta.version,
@@ -975,7 +1226,8 @@ impl PluginRegistry {
             configurable: meta.configurable,
             core: meta.core,
             ui_scope: meta.ui_scope,
-            config: next_entry.config,
+            scope: plugin_scope(&meta.id).to_string(),
+            config: mask_plugin_config(next_entry.config),
         })
     }
 

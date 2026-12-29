@@ -2,7 +2,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
-use crate::db::get_opt_decimal;
+use crate::{config_store::OWNER_USER_ID, db::get_opt_decimal};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CopyRuleConfig {
@@ -89,10 +89,11 @@ impl CopyRuleEngine {
             .unwrap_or_default()
     }
 
-    pub async fn get_config(&self) -> CopyRuleConfig {
+    pub async fn get_config_for(&self, user_id: &str) -> CopyRuleConfig {
         let Ok(Some(row)) = sqlx::query(
-            "SELECT direction_filter, symbol_whitelist, symbol_blacklist FROM copy_rules WHERE id = 1 LIMIT 1",
+            "SELECT direction_filter, symbol_whitelist, symbol_blacklist FROM copy_rules WHERE user_id = ?1 LIMIT 1",
         )
+        .bind(user_id)
         .fetch_optional(&self.pool)
         .await
         else {
@@ -116,7 +117,15 @@ impl CopyRuleEngine {
         }
     }
 
-    pub async fn update_config(&self, mut cfg: CopyRuleConfig) -> Result<CopyRuleConfig, String> {
+    pub async fn get_config(&self) -> CopyRuleConfig {
+        self.get_config_for(OWNER_USER_ID).await
+    }
+
+    pub async fn update_config_for(
+        &self,
+        user_id: &str,
+        mut cfg: CopyRuleConfig,
+    ) -> Result<CopyRuleConfig, String> {
         cfg.direction_filter = cfg.direction_filter.trim().to_ascii_uppercase();
         if !matches!(
             cfg.direction_filter.as_str(),
@@ -137,15 +146,16 @@ impl CopyRuleEngine {
         sqlx::query(
             r#"
             INSERT INTO copy_rules (
-                id, direction_filter, symbol_whitelist, symbol_blacklist, updated_at
-            ) VALUES (1, ?1, ?2, ?3, ?4)
-            ON CONFLICT(id) DO UPDATE SET
+                user_id, direction_filter, symbol_whitelist, symbol_blacklist, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(user_id) DO UPDATE SET
                 direction_filter = excluded.direction_filter,
                 symbol_whitelist = excluded.symbol_whitelist,
                 symbol_blacklist = excluded.symbol_blacklist,
                 updated_at = excluded.updated_at
             "#,
         )
+        .bind(user_id)
         .bind(&cfg.direction_filter)
         .bind(&whitelist_json)
         .bind(&blacklist_json)
@@ -155,6 +165,10 @@ impl CopyRuleEngine {
         .map_err(|e| format!("保存跟单规则失败: {e}"))?;
 
         Ok(cfg)
+    }
+
+    pub async fn update_config(&self, cfg: CopyRuleConfig) -> Result<CopyRuleConfig, String> {
+        self.update_config_for(OWNER_USER_ID, cfg).await
     }
 
     fn row_to_trader_rule(r: &sqlx::sqlite::SqliteRow) -> TraderCopyRule {
@@ -180,26 +194,45 @@ impl CopyRuleEngine {
         }
     }
 
-    pub async fn list_trader_rules(&self) -> Vec<TraderCopyRule> {
-        let rows = sqlx::query("SELECT * FROM trader_copy_rules ORDER BY trader_id ASC")
-            .fetch_all(&self.pool)
-            .await
-            .unwrap_or_default();
+    pub async fn list_trader_rules_for(&self, user_id: &str) -> Vec<TraderCopyRule> {
+        let rows = sqlx::query(
+            "SELECT * FROM trader_copy_rules WHERE user_id = ?1 ORDER BY trader_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
         rows.iter().map(Self::row_to_trader_rule).collect()
     }
 
-    pub async fn get_trader_rule(&self, trader_id: i64) -> Option<TraderCopyRule> {
-        let row = sqlx::query("SELECT * FROM trader_copy_rules WHERE trader_id = ?1 LIMIT 1")
-            .bind(trader_id)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten()?;
+    pub async fn list_trader_rules(&self) -> Vec<TraderCopyRule> {
+        self.list_trader_rules_for(OWNER_USER_ID).await
+    }
+
+    pub async fn get_trader_rule_for(
+        &self,
+        user_id: &str,
+        trader_id: i64,
+    ) -> Option<TraderCopyRule> {
+        let row = sqlx::query(
+            "SELECT * FROM trader_copy_rules WHERE user_id = ?1 AND trader_id = ?2 LIMIT 1",
+        )
+        .bind(user_id)
+        .bind(trader_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()?;
         Some(Self::row_to_trader_rule(&row))
     }
 
-    pub async fn upsert_trader_rule(
+    pub async fn get_trader_rule(&self, trader_id: i64) -> Option<TraderCopyRule> {
+        self.get_trader_rule_for(OWNER_USER_ID, trader_id).await
+    }
+
+    pub async fn upsert_trader_rule_for(
         &self,
+        user_id: &str,
         mut rule: TraderCopyRule,
     ) -> Result<TraderCopyRule, String> {
         if rule.trader_id <= 0 {
@@ -242,11 +275,11 @@ impl CopyRuleEngine {
         sqlx::query(
             r#"
             INSERT INTO trader_copy_rules (
-                trader_id, enabled, notional_multiplier, direction_filter,
+                user_id, trader_id, enabled, notional_multiplier, direction_filter,
                 reverse_copy, take_profit_pct, stop_loss_pct,
                 symbol_whitelist, symbol_blacklist, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT(trader_id) DO UPDATE SET
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(user_id, trader_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 notional_multiplier = excluded.notional_multiplier,
                 direction_filter = excluded.direction_filter,
@@ -258,6 +291,7 @@ impl CopyRuleEngine {
                 updated_at = excluded.updated_at
             "#,
         )
+        .bind(user_id)
         .bind(rule.trader_id)
         .bind(rule.enabled)
         .bind(rule.notional_multiplier.map(|v| format!("{v:.4}")))
@@ -275,18 +309,44 @@ impl CopyRuleEngine {
         Ok(rule)
     }
 
-    pub async fn delete_trader_rule(&self, trader_id: i64) -> Result<bool, String> {
-        let res = sqlx::query("DELETE FROM trader_copy_rules WHERE trader_id = ?1")
-            .bind(trader_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| format!("Failed deleting trader copy rule: {e}"))?;
+    pub async fn upsert_trader_rule(
+        &self,
+        rule: TraderCopyRule,
+    ) -> Result<TraderCopyRule, String> {
+        self.upsert_trader_rule_for(OWNER_USER_ID, rule).await
+    }
+
+    pub async fn delete_trader_rule_for(
+        &self,
+        user_id: &str,
+        trader_id: i64,
+    ) -> Result<bool, String> {
+        let res = sqlx::query(
+            "DELETE FROM trader_copy_rules WHERE user_id = ?1 AND trader_id = ?2",
+        )
+        .bind(user_id)
+        .bind(trader_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("Failed deleting trader copy rule: {e}"))?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn resolve_for_trader(&self, trader_id: i64) -> EffectiveTraderRule {
-        let global = self.get_config().await;
-        let Some(ov) = self.get_trader_rule(trader_id).await.filter(|r| r.enabled) else {
+    pub async fn delete_trader_rule(&self, trader_id: i64) -> Result<bool, String> {
+        self.delete_trader_rule_for(OWNER_USER_ID, trader_id).await
+    }
+
+    pub async fn resolve_for_trader_user(
+        &self,
+        user_id: &str,
+        trader_id: i64,
+    ) -> EffectiveTraderRule {
+        let global = self.get_config_for(user_id).await;
+        let Some(ov) = self
+            .get_trader_rule_for(user_id, trader_id)
+            .await
+            .filter(|r| r.enabled)
+        else {
             return EffectiveTraderRule {
                 notional_multiplier: None,
                 direction_filter: global.direction_filter,
@@ -318,6 +378,10 @@ impl CopyRuleEngine {
             symbol_whitelist: wl,
             symbol_blacklist: merged_bl,
         }
+    }
+
+    pub async fn resolve_for_trader(&self, trader_id: i64) -> EffectiveTraderRule {
+        self.resolve_for_trader_user(OWNER_USER_ID, trader_id).await
     }
 
     fn evaluate_against(

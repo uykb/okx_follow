@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::{HeaderMap, StatusCode},
     routing::post,
     Json, Router,
@@ -299,6 +299,199 @@ async fn receive_webhook_signal(
     ))
 }
 
+async fn receive_user_webhook_signal(
+    State(state): State<AppState>,
+    Path(webhook_token): Path<String>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<(StatusCode, Json<ResponseEnvelope<Value>>), AppError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_id, value_json FROM user_configs WHERE key = ?1",
+    )
+    .bind(crate::api::me::KEY_USER_WEBHOOK)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut matched: Option<(String, Value)> = None;
+    for (uid, raw_json) in rows {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw_json) {
+            if let Some(tok) = v.get("webhook_token").and_then(|t| t.as_str()) {
+                if !tok.is_empty() && constant_time_eq(tok, webhook_token.trim()) {
+                    matched = Some((uid, v));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((target_user_id, cfg)) = matched else {
+        return Err(AppError::not_found("Webhook endpoint not found"));
+    };
+
+    let user_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM users WHERE id = ?1 LIMIT 1")
+            .bind(&target_user_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if user_status.as_deref() != Some("active") {
+        return Err(AppError::forbidden("Webhook owner account is not active"));
+    }
+
+    if !cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+        return Err(AppError::forbidden("User webhook signal is disabled"));
+    }
+
+    let raw_secret = cfg
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let expected_secret = if crate::crypto::MasterKey::is_encrypted(raw_secret) {
+        let mk = state
+            .config
+            .master_key()
+            .ok_or_else(|| AppError::Internal("MASTER_ENCRYPTION_KEY missing".to_string()))?;
+        mk.decrypt_strict(&target_user_id, crate::api::me::KEY_USER_WEBHOOK, raw_secret)
+            .map_err(AppError::Internal)?
+    } else {
+        raw_secret.to_string()
+    };
+    if expected_secret.is_empty() {
+        return Err(AppError::forbidden(
+            "Webhook secret is not configured (fail-closed)",
+        ));
+    }
+
+    let payload: WebhookSignalPayload = serde_json::from_slice(&raw_body)
+        .map_err(|e| AppError::bad_request(42200, format!("Invalid JSON payload: {e}")))?;
+
+    let authed = headers
+        .get("x-sentinel-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(|sig| verify_hmac_header(&expected_secret, sig, &raw_body))
+        .unwrap_or(false)
+        || headers
+            .get("x-webhook-secret")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| constant_time_eq(s.trim(), &expected_secret))
+            .unwrap_or(false)
+        || payload
+            .secret
+            .as_deref()
+            .map(|s| constant_time_eq(s.trim(), &expected_secret))
+            .unwrap_or(false);
+    if !authed {
+        return Err(AppError::unauthorized(40101, "Invalid webhook signature or secret"));
+    }
+
+    let (event_type, pos_side) = normalize_action_and_side(&payload.action, payload.side.as_deref())
+        .map_err(|e| AppError::bad_request(42200, e))?;
+    let inst_id = normalize_symbol_to_okx_inst(&payload.symbol);
+    let trigger_price = parse_opt_decimal(payload.price.as_ref()).unwrap_or(Decimal::ZERO);
+    let pos_size = parse_opt_decimal(payload.size.as_ref());
+
+    let (trader_id, trader_name) =
+        ensure_webhook_trader(&state, &format!("{target_user_id}_{}", payload.source)).await?;
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let sig_id = payload
+        .signal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}_{}_{}", inst_id, event_type, now.timestamp_millis()));
+    let dedup_id = format!(
+        "whu_{target_user_id}_{}_{sig_id}",
+        payload.source.trim().to_ascii_lowercase()
+    );
+
+    let exists: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM position_events WHERE dedup_id = ?1 LIMIT 1")
+            .bind(&dedup_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    if exists.is_some() {
+        return Ok((
+            StatusCode::OK,
+            Json(ResponseEnvelope::ok(json!({
+                "accepted": true,
+                "duplicate": true,
+                "dedup_id": dedup_id,
+            }))),
+        ));
+    }
+
+    let sub_pos_id = format!("wh_{}_{}", inst_id.replace('-', "_"), pos_side);
+    let raw_json = serde_json::to_string(&json!({
+        "source": payload.source,
+        "action": payload.action,
+        "symbol": payload.symbol,
+        "side": pos_side,
+        "price": trigger_price.to_string(),
+        "size": pos_size.map(|d| d.to_string()),
+        "signal_id": sig_id,
+        "user_id": target_user_id,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+
+    sqlx::query(
+        r#"
+        INSERT INTO position_events (
+            user_id, dedup_id, trader_id, sub_pos_id, event_type,
+            inst_id, pos_side, trigger_price, current_price, pos_size, raw_data,
+            notify_status, created_at, updated_at, is_deleted
+        ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10, ?11,
+            'SENT', ?12, ?12, 0
+        )
+        "#,
+    )
+    .bind(&target_user_id)
+    .bind(&dedup_id)
+    .bind(trader_id)
+    .bind(&sub_pos_id)
+    .bind(event_type)
+    .bind(&inst_id)
+    .bind(pos_side)
+    .bind(trigger_price.to_string())
+    .bind((trigger_price > Decimal::ZERO).then(|| trigger_price.to_string()))
+    .bind(pos_size.map(|d| d.to_string()))
+    .bind(&raw_json)
+    .bind(&now_str)
+    .execute(&state.pool)
+    .await?;
+
+    state
+        .notifier
+        .publish_user_app_alert(
+            &target_user_id,
+            "signal",
+            "info",
+            &format!("Webhook · {event_type} {inst_id}"),
+            &format!("{} {} @ {}", trader_name, pos_side, trigger_price),
+        )
+        .await;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ResponseEnvelope::ok(json!({
+            "accepted": true,
+            "duplicate": false,
+            "dedup_id": dedup_id,
+            "event_type": event_type,
+            "inst_id": inst_id,
+            "pos_side": pos_side,
+        }))),
+    ))
+}
+
 pub fn public_router() -> Router<AppState> {
-    Router::new().route("/webhooks/signal", post(receive_webhook_signal))
+    Router::new()
+        .route("/webhooks/signal", post(receive_webhook_signal))
+        .route(
+            "/webhooks/signal/:webhook_token",
+            post(receive_user_webhook_signal),
+        )
 }

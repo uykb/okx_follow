@@ -117,8 +117,8 @@ export function AlertsPage() {
   });
 
   const { data: pluginsList = [] } = useQuery({
-    queryKey: ["plugins"],
-    queryFn: api.getPlugins,
+    queryKey: ["myPlugins"],
+    queryFn: api.getMyPlugins,
     enabled: mainTab === "funding" && showFundingCfg,
   });
   const fundingPlugin = pluginsList.find((p) => p.id === "sentinel.funding_radar");

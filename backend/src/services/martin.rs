@@ -390,12 +390,7 @@ impl MartinStrategyService {
 
     fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
         if let Some(ref tx) = self.state_delta_tx {
-            let _ = tx.send(StateDeltaEvent {
-                topic: topic.to_string(),
-                action: action.to_string(),
-                symbol: symbol.map(|s| s.to_string()),
-                ts: Utc::now().to_rfc3339(),
-            });
+            let _ = tx.send(StateDeltaEvent::global(topic, action, symbol));
         }
     }
 
@@ -1104,6 +1099,14 @@ impl MartinStrategyService {
         let (cycle_id, entry_gen) = {
             let mut g = self.state_mu.write().await;
             if g.state != MartinState::IDLE || g.paused {
+                return;
+            }
+            if self
+                .config
+                .as_ref()
+                .map(|c| c.global_pause().paused)
+                .unwrap_or(false)
+            {
                 return;
             }
             if let Some(last_tp) = g.last_tp_fill {

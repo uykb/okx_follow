@@ -526,12 +526,19 @@ async fn test_p2_cursor_pagination_and_kline_etag() {
 
     // 2. /api/v1/notifications cursor pagination (before_id + filter + page compatibility)
     let trader_res = sqlx::query(
-        "INSERT INTO monitored_traders (user_id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted) VALUES ('default', 'okx', 'T_P2', 'P2Trader', 1, 3, 0)",
+        "INSERT INTO monitored_traders (user_id, exchange, unique_code, nick_name, is_active, poll_interval, is_deleted) VALUES ('owner', 'okx', 'T_P2', 'P2Trader', 1, 3, 0)",
     )
     .execute(&pool)
     .await
     .unwrap();
     let trader_id = trader_res.last_insert_rowid();
+    sqlx::query(
+        "INSERT OR IGNORE INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active) VALUES ('owner', ?1, 1, 'P2Trader', 1, 0, 1)",
+    )
+    .bind(trader_id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let mut notif_ids = Vec::new();
     for i in 1..=5 {

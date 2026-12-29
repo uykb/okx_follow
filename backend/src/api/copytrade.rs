@@ -17,13 +17,12 @@ use sqlx::Row;
 
 use crate::{
     api::auth::{extract_client_ip, record_audit_log, AuthSession},
-    config_store::{upsert_pretty_config, CopyTradeStrategyConfig, KEY_COPYTRADE_STRATEGY},
+    config_store::{upsert_pretty_config, KEY_COPYTRADE_STRATEGY},
     db::{row_to_copy_order, row_to_copy_position, row_to_pending_order},
     error::AppError,
     models::{CopyTradePendingOrder, PageResult, ResponseEnvelope},
     services::{
         copytrade::CopyTradeService,
-        notifier::NotifierBackend,
         rules::{CopyRuleConfig, TraderCopyRule},
     },
     AppState,
@@ -165,10 +164,10 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
         );
     }
 
-    // Reconcile local DB open positions against Binance live net positions
+    // Reconcile local DB open positions against Binance live net positions (Owner only)
     let now_str = Utc::now().to_rfc3339();
     if let Ok(db_rows) = sqlx::query(
-        "SELECT * FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 ORDER BY id DESC",
+        "SELECT * FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND user_id IN ('owner', 'default') ORDER BY id DESC",
     )
     .fetch_all(&state.pool)
     .await
@@ -312,7 +311,7 @@ pub async fn reconcile_with_binance(state: &AppState) -> LiveBinanceSnapshot {
                         side, binance_qty, open_price, leverage, notional_usd,
                         status, created_at, updated_at, is_deleted
                     ) VALUES (
-                        'default', ?1, ?2, ?3, ?4,
+                        'owner', ?1, ?2, ?3, ?4,
                         ?5, ?6, ?7, ?8, ?9,
                         'open', ?10, ?10, 0
                     )
@@ -414,28 +413,143 @@ fn default_page_size() -> i64 {
     50
 }
 
+async fn reconcile_for_user(state: &AppState, session: &AuthSession) -> LiveBinanceSnapshot {
+    if session.is_owner() {
+        return reconcile_with_binance(state).await;
+    }
+    let entry = state.user_runtimes.get_or_build_entry(&session.user_id).await;
+    let Some(ref client) = entry.binance_client else {
+        return LiveBinanceSnapshot::default();
+    };
+    let now_ts = Utc::now().timestamp();
+    {
+        let cache = entry.live_cache.read().await;
+        if cache.1.synced && (now_ts - cache.0 < LIVE_CACHE_TTL_SECS) {
+            return cache.1.clone();
+        }
+    }
+    let _guard = entry.sync_lock.lock().await;
+    let now_ts = Utc::now().timestamp();
+    {
+        let cache = entry.live_cache.read().await;
+        if cache.1.synced && (now_ts - cache.0 < LIVE_CACHE_TTL_SECS) {
+            return cache.1.clone();
+        }
+    }
+    use crate::collectors::binance::BinanceApi;
+    let (pos_res, acc_res, inc_res) = tokio::join!(
+        client.get_position_risk(None),
+        client.get_account_summary(),
+        client.get_realized_pnl_income(1000),
+    );
+    let Ok(pos_list) = pos_res else {
+        return entry.live_cache.read().await.1.clone();
+    };
+    let mut live_map: HashMap<String, LiveBinancePositionInfo> = HashMap::new();
+    for p in pos_list {
+        let amt = parse_dec_val(p.get("positionAmt"));
+        if amt == Decimal::ZERO {
+            continue;
+        }
+        let Some(sym) = p.get("symbol").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let qty = amt.abs();
+        let side = if amt < Decimal::ZERO { "short" } else { "long" }.to_string();
+        let entry_price = parse_dec_val(p.get("entryPrice"));
+        let mark_price = parse_dec_val(p.get("markPrice"));
+        let unrealized_pnl = parse_dec_val(p.get("unRealizedProfit"));
+        let leverage = p
+            .get("leverage")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| v.as_i64())
+            })
+            .unwrap_or(20);
+        let raw_notional = parse_dec_val(p.get("notional")).abs();
+        let notional_usd = if raw_notional > Decimal::ZERO {
+            raw_notional
+        } else {
+            qty * if mark_price > Decimal::ZERO { mark_price } else { entry_price }
+        };
+        let margin_type = p
+            .get("marginType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cross")
+            .to_string();
+        live_map.insert(
+            sym.to_string(),
+            LiveBinancePositionInfo {
+                symbol: sym.to_string(),
+                side,
+                qty,
+                entry_price,
+                mark_price,
+                unrealized_pnl,
+                leverage,
+                notional_usd,
+                margin_type,
+            },
+        );
+    }
+    let total_realized_pnl = inc_res.ok().map(|rows| {
+        rows.iter()
+            .filter_map(|r| {
+                let s = r.get("income").and_then(|v| v.as_str())?;
+                Decimal::from_str(s).ok()
+            })
+            .sum::<Decimal>()
+    });
+    let unrealized_pnl = Some(live_map.values().map(|p| p.unrealized_pnl).sum());
+    let (wallet_balance, available_balance, margin_balance) = match acc_res {
+        Ok(acct) => (
+            acct.get("totalWalletBalance").map(|v| parse_dec_val(Some(v))),
+            acct.get("availableBalance").map(|v| parse_dec_val(Some(v))),
+            acct.get("totalMarginBalance").map(|v| parse_dec_val(Some(v))),
+        ),
+        Err(_) => (None, None, None),
+    };
+    let snap = LiveBinanceSnapshot {
+        synced: true,
+        positions: live_map,
+        total_realized_pnl,
+        unrealized_pnl,
+        wallet_balance,
+        available_balance,
+        margin_balance,
+    };
+    *entry.live_cache.write().await = (now_ts, snap.clone());
+    snap
+}
+
 async fn get_copytrade_status(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let live_snap = reconcile_with_binance(&state).await;
+    let live_snap = reconcile_for_user(&state, &session).await;
 
     let (open_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0",
+        "SELECT COUNT(*) FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
 
-    let (orders_count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0")
-            .fetch_one(&state.pool)
-            .await?;
+    let (orders_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
+    )
+    .bind(&session.user_id)
+    .fetch_one(&state.pool)
+    .await?;
 
     let total_realized_pnl: Decimal = match live_snap.total_realized_pnl {
         Some(live_pnl) => live_pnl,
         None => {
             let pnl_rows = sqlx::query(
-                "SELECT realized_pnl FROM copy_trade_positions WHERE is_deleted = 0 AND realized_pnl IS NOT NULL",
+                "SELECT realized_pnl FROM copy_trade_positions WHERE is_deleted = 0 AND realized_pnl IS NOT NULL AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
             .fetch_all(&state.pool)
             .await?;
             pnl_rows
@@ -446,41 +560,63 @@ async fn get_copytrade_status(
     };
 
     let (pending_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+        "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
 
-    let (dead_jobs_count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD'")
-            .fetch_one(&state.pool)
+    let (dead_jobs_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD' AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
+    )
+    .bind(&session.user_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or((0,));
+
+    let risk_cfg = state.risk.get_config_for(&session.user_id).await;
+    let global_pause = state.config.global_pause();
+    let ws_status = if session.is_owner() {
+        Some(state.okx_ws.status().await)
+    } else {
+        None
+    };
+
+    let strat = state
+        .user_runtimes
+        .load_user_copytrade_strategy(&session.user_id)
+        .await;
+    let has_api_key = if session.is_owner() {
+        let s = state.config.snapshot();
+        !s.binance_api_key.is_empty() && !s.binance_secret_key.is_empty()
+    } else {
+        state
+            .user_runtimes
+            .user_has_binance_credentials(&session.user_id)
             .await
-            .unwrap_or((0,));
-
-    let risk_cfg = state.risk.get_config().await;
-    let ws_status = state.okx_ws.status().await;
-
+    };
     let s = state.config.snapshot();
     Ok(Json(ResponseEnvelope::ok(json!({
-        "enabled": s.binance_copy_trade_enabled,
+        "enabled": strat.enabled,
         "manual_paused": risk_cfg.manual_paused,
+        "global_pause": global_pause,
         "circuit_broken": risk_cfg.circuit_broken,
         "circuit_reason": risk_cfg.circuit_reason,
         "dead_jobs_count": dead_jobs_count,
-        "has_api_key": !s.binance_api_key.is_empty() && !s.binance_secret_key.is_empty(),
-        "target_trader_codes": s.binance_target_trader_codes,
-        "margin_type": s.binance_margin_type,
-        "notional_multiplier": s.binance_notional_multiplier,
-        "max_open_age_sec": s.binance_max_open_age_sec,
-        "max_add_multiplier": s.binance_max_add_multiplier,
-        "avg_px_drift_warn_pct": s.binance_avg_px_drift_warn_pct,
+        "has_api_key": has_api_key,
+        "target_trader_codes": strat.target_trader_codes,
+        "margin_type": strat.margin_type,
+        "notional_multiplier": strat.notional_multiplier,
+        "max_open_age_sec": strat.max_open_age_sec,
+        "max_add_multiplier": strat.max_add_multiplier,
+        "avg_px_drift_warn_pct": strat.avg_px_drift_warn_pct,
         "symbol_leverage_caps": s.binance_symbol_leverage_caps,
-        "copy_unfavorable_half_ratio": s.copy_unfavorable_half_ratio,
-        "copy_limit_time_in_force": s.copy_limit_time_in_force,
-        "copy_limit_max_wait_sec": s.copy_limit_max_wait_sec,
-        "copy_limit_move_price_ticks": s.copy_limit_move_price_ticks,
-        "copy_limit_expire_fallback_market": s.copy_limit_expire_fallback_market,
-        "copy_limit_poll_interval_sec": s.copy_limit_poll_interval_sec,
+        "copy_unfavorable_half_ratio": strat.unfavorable_half_ratio,
+        "copy_limit_time_in_force": strat.limit_time_in_force,
+        "copy_limit_max_wait_sec": strat.limit_max_wait_sec,
+        "copy_limit_move_price_ticks": strat.limit_move_price_ticks,
+        "copy_limit_expire_fallback_market": strat.limit_expire_fallback_market,
+        "copy_limit_poll_interval_sec": strat.limit_poll_interval_sec,
         "open_positions_count": open_count,
         "total_orders_count": orders_count,
         "pending_orders_count": pending_count,
@@ -490,15 +626,16 @@ async fn get_copytrade_status(
         "available_balance": live_snap.available_balance.map(|v| v.to_string()),
         "margin_balance": live_snap.margin_balance.map(|v| v.to_string()),
         "okx_ws": ws_status,
-        "user_stream_connected": state.user_stream.is_connected(),
+        "user_stream_connected": if session.is_owner() { state.user_stream.is_connected() } else { false },
     }))))
 }
 
 async fn list_copytrade_positions(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<CopyPositionsQuery>,
 ) -> Result<Json<ResponseEnvelope<PageResult<Value>>>, AppError> {
-    let live_snap = reconcile_with_binance(&state).await;
+    let live_snap = reconcile_for_user(&state, &session).await;
 
     let page = q.page.max(1);
     let page_size = q.page_size.clamp(1, 100);
@@ -513,15 +650,17 @@ async fn list_copytrade_positions(
     let (total, rows) = match status_clean {
         Some(st) => {
             let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM copy_trade_positions WHERE is_deleted = 0 AND status = ?1",
+                "SELECT COUNT(*) FROM copy_trade_positions WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))",
             )
             .bind(&st)
+            .bind(&session.user_id)
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM copy_trade_positions WHERE is_deleted = 0 AND status = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                "SELECT * FROM copy_trade_positions WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?3 OFFSET ?4",
             )
             .bind(&st)
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -529,13 +668,16 @@ async fn list_copytrade_positions(
             (cnt, rows)
         }
         None => {
-            let (cnt,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM copy_trade_positions WHERE is_deleted = 0")
-                    .fetch_one(&state.pool)
-                    .await?;
-            let rows = sqlx::query(
-                "SELECT * FROM copy_trade_positions WHERE is_deleted = 0 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            let (cnt,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM copy_trade_positions WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
+            .fetch_one(&state.pool)
+            .await?;
+            let rows = sqlx::query(
+                "SELECT * FROM copy_trade_positions WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -604,6 +746,7 @@ async fn list_copytrade_positions(
 
 async fn list_copytrade_orders(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<CopyOrdersQuery>,
 ) -> Result<Json<ResponseEnvelope<PageResult<Value>>>, AppError> {
     let page = q.page.max(1);
@@ -619,15 +762,17 @@ async fn list_copytrade_orders(
     let (total, rows) = match status_clean {
         Some(st) => {
             let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0 AND status = ?1",
+                "SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))",
             )
             .bind(&st)
+            .bind(&session.user_id)
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM copy_trade_orders WHERE is_deleted = 0 AND status = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                "SELECT * FROM copy_trade_orders WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?3 OFFSET ?4",
             )
             .bind(&st)
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -635,13 +780,16 @@ async fn list_copytrade_orders(
             (cnt, rows)
         }
         None => {
-            let (cnt,): (i64,) =
-                sqlx::query_as("SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0")
-                    .fetch_one(&state.pool)
-                    .await?;
-            let rows = sqlx::query(
-                "SELECT * FROM copy_trade_orders WHERE is_deleted = 0 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            let (cnt,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM copy_trade_orders WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
+            .fetch_one(&state.pool)
+            .await?;
+            let rows = sqlx::query(
+                "SELECT * FROM copy_trade_orders WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -691,6 +839,7 @@ async fn list_copytrade_orders(
 
 async fn list_copytrade_pending_orders(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<CopyOrdersQuery>,
 ) -> Result<Json<ResponseEnvelope<PageResult<CopyTradePendingOrder>>>, AppError> {
     let page = q.page.max(1);
@@ -706,13 +855,15 @@ async fn list_copytrade_pending_orders(
     let (total, rows) = match status_clean.as_deref() {
         Some("ACTIVE") => {
             let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status IN ('PENDING', 'PARTIAL')",
+                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status IN ('PENDING', 'PARTIAL') AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status IN ('PENDING', 'PARTIAL') ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status IN ('PENDING', 'PARTIAL') AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
             )
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -721,15 +872,17 @@ async fn list_copytrade_pending_orders(
         }
         Some(st) => {
             let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status = ?1",
+                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))",
             )
             .bind(st)
+            .bind(&session.user_id)
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 AND status = ?1 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?3 OFFSET ?4",
             )
             .bind(st)
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -738,13 +891,15 @@ async fn list_copytrade_pending_orders(
         }
         None => {
             let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0",
+                "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
             .fetch_one(&state.pool)
             .await?;
             let rows = sqlx::query(
-                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+                "SELECT * FROM copy_trade_pending_orders WHERE is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default')) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
             )
+            .bind(&session.user_id)
             .bind(page_size)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -764,12 +919,16 @@ async fn list_copytrade_pending_orders(
 
 async fn get_risk_status(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let cfg = state.risk.get_config().await;
-    let (_, total_exposure_usd, today_realized_loss_usd) =
-        state.risk.get_exposure_snapshot("").await;
+    let cfg = state.risk.get_config_for(&session.user_id).await;
+    let (_, total_exposure_usd, today_realized_loss_usd) = state
+        .risk
+        .get_exposure_snapshot_for(&session.user_id, "")
+        .await;
     Ok(Json(ResponseEnvelope::ok(json!({
         "manual_paused": cfg.manual_paused,
+        "global_pause": state.config.global_pause(),
         "circuit_broken": cfg.circuit_broken,
         "circuit_reason": cfg.circuit_reason,
         "circuit_broken_at": cfg.circuit_broken_at,
@@ -788,7 +947,7 @@ async fn pause_copytrade(
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let cfg = state
         .risk
-        .set_manual_paused(true)
+        .set_manual_paused_for(&session.user_id, true)
         .await
         .map_err(AppError::Internal)?;
     let ip = extract_client_ip(&headers);
@@ -799,7 +958,7 @@ async fn pause_copytrade(
         Some(&ip),
         "PAUSE_COPY",
         "risk",
-        Some("1"),
+        Some(&session.user_id),
         None,
         Some(json!({ "manual_paused": true })),
         "SUCCESS",
@@ -807,13 +966,16 @@ async fn pause_copytrade(
     .await;
     state
         .notifier
-        .send_html_message(&format!(
-            "⏸️ <b>【风控通知 - 已人工暂停跟单】</b>\n操作人: <b>{}</b> (仅拦截新开/加仓，平仓不受影响)",
-            session.username
-        ))
+        .publish_user_app_alert(
+            &session.user_id,
+            "risk",
+            "warning",
+            "已人工暂停跟单",
+            "仅拦截新开/加仓，平仓不受影响",
+        )
         .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -824,7 +986,7 @@ async fn resume_copytrade(
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let cfg = state
         .risk
-        .set_manual_paused(false)
+        .set_manual_paused_for(&session.user_id, false)
         .await
         .map_err(AppError::Internal)?;
     let ip = extract_client_ip(&headers);
@@ -835,7 +997,7 @@ async fn resume_copytrade(
         Some(&ip),
         "RESUME_COPY",
         "risk",
-        Some("1"),
+        Some(&session.user_id),
         None,
         Some(json!({ "manual_paused": false })),
         "SUCCESS",
@@ -843,13 +1005,16 @@ async fn resume_copytrade(
     .await;
     state
         .notifier
-        .send_html_message(&format!(
-            "▶️ <b>【风控通知 - 已恢复跟单】</b>\n操作人: <b>{}</b>",
-            session.username
-        ))
+        .publish_user_app_alert(
+            &session.user_id,
+            "risk",
+            "info",
+            "已恢复跟单",
+            &format!("操作人: {}", session.username),
+        )
         .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "manual_paused": cfg.manual_paused }))))
 }
 
@@ -860,7 +1025,7 @@ async fn reset_risk_circuit(
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let cfg = state
         .risk
-        .reset_circuit()
+        .reset_circuit_for(&session.user_id)
         .await
         .map_err(AppError::Internal)?;
     let ip = extract_client_ip(&headers);
@@ -871,7 +1036,7 @@ async fn reset_risk_circuit(
         Some(&ip),
         "CIRCUIT_RESET",
         "risk",
-        Some("1"),
+        Some(&session.user_id),
         None,
         Some(json!({ "circuit_broken": false })),
         "SUCCESS",
@@ -879,13 +1044,16 @@ async fn reset_risk_circuit(
     .await;
     state
         .notifier
-        .send_html_message(&format!(
-            "✅ <b>【风控通知 - 已解除自动熔断】</b>\n操作人: <b>{}</b>",
-            session.username
-        ))
+        .publish_user_app_alert(
+            &session.user_id,
+            "risk",
+            "info",
+            "已解除自动熔断",
+            &format!("操作人: {}", session.username),
+        )
         .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
     Ok(Json(ResponseEnvelope::ok(json!({ "circuit_broken": cfg.circuit_broken }))))
 }
 
@@ -900,6 +1068,12 @@ async fn emergency_close_positions(
     headers: HeaderMap,
     payload: Option<Json<EmergencyClosePayload>>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    if !session.is_owner() {
+        return Err(AppError::bad_request(
+            40010,
+            "成员级后台跟单执行引擎尚未独立挂载，请直接前往交易所平仓",
+        ));
+    }
     let sym = payload.and_then(|p| p.0.symbol);
     let result = state
         .copytrade
@@ -927,17 +1101,25 @@ async fn emergency_close_positions(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(result)))
 }
 
 async fn list_dead_outbox_jobs(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Vec<Value>>>, AppError> {
     let rows = sqlx::query(
-        "SELECT id, job_key, job_type, payload, attempts, max_attempts, last_error, updated_at FROM outbox_jobs WHERE status = 'DEAD' ORDER BY id DESC LIMIT 50",
+        r#"
+        SELECT id, job_key, job_type, payload, attempts, max_attempts, last_error, updated_at
+        FROM outbox_jobs
+        WHERE status = 'DEAD'
+          AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))
+        ORDER BY id DESC LIMIT 50
+        "#,
     )
+    .bind(&session.user_id)
     .fetch_all(&state.pool)
     .await?;
 
@@ -973,10 +1155,12 @@ async fn retry_dead_outbox_job(
         SET status = 'PENDING', attempts = 0, last_error = NULL,
             next_run_at = ?1, updated_at = ?1
         WHERE id = ?2 AND status = 'DEAD'
+          AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
         "#,
     )
     .bind(&now_str)
     .bind(id)
+    .bind(&session.user_id)
     .execute(&state.pool)
     .await?;
 
@@ -1000,7 +1184,7 @@ async fn retry_dead_outbox_job(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "retried": true,
@@ -1014,10 +1198,17 @@ async fn dismiss_dead_outbox_job(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let res = sqlx::query("DELETE FROM outbox_jobs WHERE id = ?1 AND status = 'DEAD'")
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
+    let res = sqlx::query(
+        r#"
+        DELETE FROM outbox_jobs
+        WHERE id = ?1 AND status = 'DEAD'
+          AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))
+        "#,
+    )
+    .bind(id)
+    .bind(&session.user_id)
+    .execute(&state.pool)
+    .await?;
 
     if res.rows_affected() == 0 {
         return Err(AppError::not_found(format!("未找到 ID={id} 的 DEAD 任务")));
@@ -1039,7 +1230,7 @@ async fn dismiss_dead_outbox_job(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "dismissed": true,
@@ -1056,8 +1247,9 @@ struct CopyRuleUpdateDTO {
 
 async fn get_copy_rules(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let cfg = state.rules.get_config().await;
+    let cfg = state.rules.get_config_for(&session.user_id).await;
     Ok(Json(ResponseEnvelope::ok(json!({
         "direction_filter": cfg.direction_filter,
         "symbol_whitelist": cfg.symbol_whitelist,
@@ -1071,7 +1263,7 @@ async fn update_copy_rules(
     headers: HeaderMap,
     Json(payload): Json<CopyRuleUpdateDTO>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let prev = state.rules.get_config().await;
+    let prev = state.rules.get_config_for(&session.user_id).await;
     let before = serde_json::to_value(&prev).ok();
 
     let next_cfg = CopyRuleConfig {
@@ -1088,7 +1280,7 @@ async fn update_copy_rules(
 
     let updated = state
         .rules
-        .update_config(next_cfg)
+        .update_config_for(&session.user_id, next_cfg)
         .await
         .map_err(|e| AppError::bad_request(42200, e))?;
     let after = serde_json::to_value(&updated).ok();
@@ -1101,14 +1293,14 @@ async fn update_copy_rules(
         Some(&ip),
         "RULE_UPDATE",
         "copy_rules",
-        Some("1"),
+        Some(&session.user_id),
         before,
         after,
         "SUCCESS",
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "direction_filter": updated.direction_filter,
@@ -1119,9 +1311,10 @@ async fn update_copy_rules(
 
 async fn list_trader_copy_rules(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Vec<TraderCopyRule>>>, AppError> {
     Ok(Json(ResponseEnvelope::ok(
-        state.rules.list_trader_rules().await,
+        state.rules.list_trader_rules_for(&session.user_id).await,
     )))
 }
 
@@ -1141,11 +1334,23 @@ async fn upsert_trader_copy_rule(
     if exists.is_none() {
         return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
     }
+    if !session.is_owner() {
+        let sub_exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM trader_subscriptions WHERE user_id = ?1 AND trader_id = ?2 LIMIT 1",
+        )
+        .bind(&session.user_id)
+        .bind(trader_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if sub_exists.is_none() {
+            return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
+        }
+    }
 
     payload.trader_id = trader_id;
     let updated = state
         .rules
-        .upsert_trader_rule(payload)
+        .upsert_trader_rule_for(&session.user_id, payload)
         .await
         .map_err(|e| AppError::bad_request(42200, e))?;
 
@@ -1164,7 +1369,7 @@ async fn upsert_trader_copy_rule(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(updated)))
 }
@@ -1177,7 +1382,7 @@ async fn delete_trader_copy_rule(
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let deleted = state
         .rules
-        .delete_trader_rule(trader_id)
+        .delete_trader_rule_for(&session.user_id, trader_id)
         .await
         .map_err(AppError::Internal)?;
 
@@ -1196,7 +1401,7 @@ async fn delete_trader_copy_rule(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted": deleted,
@@ -1226,11 +1431,38 @@ async fn toggle_copytrade_target(
     .await?
     .ok_or_else(|| AppError::not_found(format!("Trader #{trader_id} not found")))?;
 
+    if !session.is_owner() {
+        let sub_exists: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM trader_subscriptions WHERE user_id = ?1 AND trader_id = ?2 LIMIT 1",
+        )
+        .bind(&session.user_id)
+        .bind(trader_id)
+        .fetch_optional(&state.pool)
+        .await?;
+        if sub_exists.is_none() {
+            return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
+        }
+    }
+
     let unique_code: String = row.get("unique_code");
     let nick_name: String = row.try_get("nick_name").unwrap_or_default();
     let exchange: String = row.try_get("exchange").unwrap_or_default();
+    let now_str = Utc::now().to_rfc3339();
 
-    let mut st = CopyTradeStrategyConfig::from_settings(&state.config.snapshot());
+    sqlx::query(
+        "UPDATE trader_subscriptions SET copy_enabled = ?1, updated_at = ?2 WHERE user_id = ?3 AND trader_id = ?4",
+    )
+    .bind(i64::from(payload.enabled))
+    .bind(&now_str)
+    .bind(&session.user_id)
+    .bind(trader_id)
+    .execute(&state.pool)
+    .await?;
+
+    let mut st = state
+        .user_runtimes
+        .load_user_copytrade_strategy(&session.user_id)
+        .await;
     st.target_trader_codes
         .retain(|c| !c.trim().eq_ignore_ascii_case(unique_code.trim()));
     if payload.enabled {
@@ -1240,19 +1472,40 @@ async fn toggle_copytrade_target(
         }
     }
     let norm = st.normalized();
-    upsert_pretty_config(
-        &state.pool,
-        KEY_COPYTRADE_STRATEGY,
-        &norm,
-        false,
-        &session.username,
+    let raw_json =
+        serde_json::to_string_pretty(&norm).map_err(|e| AppError::Internal(e.to_string()))?;
+    sqlx::query(
+        r#"
+        INSERT INTO user_configs (user_id, key, value_json, is_encrypted, version, updated_at)
+        VALUES (?1, ?2, ?3, 0, 1, ?4)
+        ON CONFLICT(user_id, key) DO UPDATE SET
+            value_json = excluded.value_json,
+            version = user_configs.version + 1,
+            updated_at = excluded.updated_at
+        "#,
     )
+    .bind(&session.user_id)
+    .bind(KEY_COPYTRADE_STRATEGY)
+    .bind(&raw_json)
+    .bind(&now_str)
+    .execute(&state.pool)
     .await?;
-    state
-        .config
-        .reload_from_db(&state.pool)
-        .await
-        .map_err(AppError::Internal)?;
+
+    if session.is_owner() {
+        upsert_pretty_config(
+            &state.pool,
+            KEY_COPYTRADE_STRATEGY,
+            &norm,
+            false,
+            &session.username,
+        )
+        .await?;
+        state
+            .config
+            .reload_from_db(&state.pool)
+            .await
+            .map_err(AppError::Internal)?;
+    }
 
     let ip = extract_client_ip(&headers);
     record_audit_log(
@@ -1275,8 +1528,8 @@ async fn toggle_copytrade_target(
     )
     .await;
     state.r2_backup.trigger_sync();
-    state.emit_state_delta("copytrade", "updated", None);
-    state.emit_state_delta("traders", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
+    state.emit_user_state_delta(&session.user_id, "traders", "updated", None);
 
     Ok(Json(ResponseEnvelope::ok(json!({
         "trader_id": trader_id,

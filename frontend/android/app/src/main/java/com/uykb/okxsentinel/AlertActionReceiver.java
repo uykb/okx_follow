@@ -48,7 +48,7 @@ public class AlertActionReceiver extends BroadcastReceiver {
                 }
 
                 if (ACTION_PAUSE_COPYTRADE.equals(action)) {
-                    int code = postEmpty(apiBase + "/api/v1/copytrade/risk/pause", token);
+                    int code = postEmptyWithRenew(appCtx, apiBase, "/api/v1/copytrade/risk/pause", token);
                     NativeLogBuffer.log(appCtx, TAG, "pause copytrade HTTP " + code);
                     if (code >= 200 && code < 300) {
                         SentinelWidgetProvider.refreshAll(appCtx);
@@ -62,7 +62,7 @@ public class AlertActionReceiver extends BroadcastReceiver {
                         );
                     }
                 } else if (ACTION_ACK_ALERT.equals(action) && alertId > 0L) {
-                    int code = postEmpty(apiBase + "/api/v1/alerts/" + alertId + "/ack", token);
+                    int code = postEmptyWithRenew(appCtx, apiBase, "/api/v1/alerts/" + alertId + "/ack", token);
                     NativeLogBuffer.log(appCtx, TAG, "ack alert " + alertId + " HTTP " + code);
                 }
             } catch (Exception ex) {
@@ -71,6 +71,18 @@ public class AlertActionReceiver extends BroadcastReceiver {
                 result.finish();
             }
         }, "okx-alert-action").start();
+    }
+
+    private int postEmptyWithRenew(Context appCtx, String apiBase, String path, String token) throws Exception {
+        int code = postEmpty(apiBase + path, token);
+        if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+            DeviceKeyStore.RenewResult renewed = DeviceKeyStore.renewTokenSilently(appCtx);
+            if (renewed.status == DeviceKeyStore.RenewStatus.SUCCESS && renewed.token != null && !renewed.token.isEmpty()) {
+                NativeLogBuffer.log(appCtx, TAG, "Retrying action after silent token renewal: " + path);
+                code = postEmpty(apiBase + path, renewed.token);
+            }
+        }
+        return code;
     }
 
     private int postEmpty(String urlStr, String token) throws Exception {

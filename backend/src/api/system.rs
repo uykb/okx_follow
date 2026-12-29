@@ -217,36 +217,66 @@ async fn load_runtime_settings(state: &AppState) -> RuntimeSettingsPayload {
 
 async fn get_app_snapshot(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let cfg = state.config.snapshot();
+    let is_owner = session.is_owner();
     let now = Utc::now();
-    let live_snap = reconcile_with_binance(&state).await;
+    let live_snap = if is_owner {
+        reconcile_with_binance(&state).await
+    } else {
+        crate::api::copytrade::LiveBinanceSnapshot::default()
+    };
 
-    let unread_alerts = state.notifier.unread_app_alerts_count().await.unwrap_or(0);
+    let unread_alerts = state
+        .notifier
+        .unread_user_app_alerts_count(&session.user_id)
+        .await
+        .unwrap_or(0);
 
-    let (traders_total,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM monitored_traders WHERE is_deleted = 0")
-            .fetch_one(&state.pool)
-            .await?;
-    let (traders_active,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM monitored_traders WHERE is_deleted = 0 AND is_active = 1",
+    let (traders_total,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM trader_subscriptions s
+        INNER JOIN monitored_traders t ON t.id = s.trader_id
+        WHERE s.user_id = ?1 AND t.is_deleted = 0
+        "#,
     )
+    .bind(&session.user_id)
+    .fetch_one(&state.pool)
+    .await?;
+    let (traders_active,): (i64,) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*)
+        FROM trader_subscriptions s
+        INNER JOIN monitored_traders t ON t.id = s.trader_id
+        WHERE s.user_id = ?1 AND t.is_deleted = 0 AND s.is_active = 1
+        "#,
+    )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
     let (traders_open_positions,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM trader_positions WHERE is_deleted = 0 AND sub_pos_status = 'open'",
+        r#"
+        SELECT COUNT(*)
+        FROM trader_positions tp
+        INNER JOIN trader_subscriptions s ON s.trader_id = tp.trader_id
+        WHERE s.user_id = ?1 AND tp.is_deleted = 0 AND tp.sub_pos_status = 'open'
+        "#,
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
 
     let (copy_open_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0",
+        "SELECT COUNT(*) FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
     let (copy_pending_count,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+        "SELECT COUNT(*) FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await?;
 
@@ -254,8 +284,9 @@ async fn get_app_snapshot(
         Some(v) => v,
         None => {
             let rows = sqlx::query(
-                "SELECT realized_pnl FROM copy_trade_positions WHERE is_deleted = 0 AND realized_pnl IS NOT NULL",
+                "SELECT realized_pnl FROM copy_trade_positions WHERE is_deleted = 0 AND realized_pnl IS NOT NULL AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(&session.user_id)
             .fetch_all(&state.pool)
             .await?;
             rows.iter()
@@ -264,28 +295,79 @@ async fn get_app_snapshot(
         }
     };
 
-    let risk_cfg = state.risk.get_config().await;
-    let martin_snap = state.martin.snapshot().await;
-    let metrics_snap = state.metrics.snapshot();
-    let ws_status = state.okx_ws.status().await;
+    let risk_cfg = state.risk.get_config_for(&session.user_id).await;
+    let user_strat = state
+        .user_runtimes
+        .load_user_copytrade_strategy(&session.user_id)
+        .await;
+    let global_pause = state.config.global_pause();
+
+    let martin_json = if is_owner {
+        let martin_snap = state.martin.snapshot().await;
+        json!({
+            "running": martin_snap.running,
+            "paused": martin_snap.paused,
+            "cycle_count": martin_snap.cycle_id,
+            "symbol": martin_snap.symbol,
+            "filled_levels": martin_snap.grid.filled_levels,
+            "max_levels": martin_snap.grid.max_levels,
+            "unrealized_pnl": martin_snap.position.unrealized_pnl,
+        })
+    } else {
+        let slot_row = sqlx::query(
+            "SELECT symbol, paused, cycle_id FROM martin_slots WHERE user_id = ?1 ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(&session.user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some(r) = slot_row {
+            let paused: bool = r.try_get("paused").unwrap_or(true);
+            let sym: String = r.try_get("symbol").unwrap_or_default();
+            let cycle_id: i64 = r.try_get("cycle_id").unwrap_or(0);
+            json!({
+                "running": !paused,
+                "paused": paused,
+                "cycle_count": cycle_id,
+                "symbol": sym,
+                "filled_levels": 0,
+                "max_levels": 0,
+                "unrealized_pnl": 0.0,
+            })
+        } else {
+            json!({
+                "running": false,
+                "paused": true,
+                "cycle_count": 0,
+                "symbol": "",
+                "filled_levels": 0,
+                "max_levels": 0,
+                "unrealized_pnl": 0.0,
+            })
+        }
+    };
 
     let pending_outbox_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox_jobs WHERE status IN ('PENDING', 'RUNNING')",
+        "SELECT COUNT(*) FROM outbox_jobs WHERE status IN ('PENDING', 'RUNNING') AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
     )
+    .bind(&session.user_id)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
-    let dead_outbox_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD'")
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0);
+    let dead_outbox_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_jobs WHERE status = 'DEAD' AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
+    )
+    .bind(&session.user_id)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
 
-    let r2_backup = state.r2_backup.status().await;
-
-    Ok(Json(ResponseEnvelope::ok(json!({
+    let mut resp = json!({
         "server_time": now.to_rfc3339(),
         "server_version": env!("CARGO_PKG_VERSION"),
+        "is_owner": is_owner,
+        "global_pause": global_pause,
         "unread_alerts": unread_alerts,
         "traders": {
             "total": traders_total,
@@ -293,7 +375,7 @@ async fn get_app_snapshot(
             "open_positions": traders_open_positions,
         },
         "copytrade": {
-            "enabled": cfg.binance_copy_trade_enabled,
+            "enabled": user_strat.enabled,
             "manual_paused": risk_cfg.manual_paused,
             "circuit_broken": risk_cfg.circuit_broken,
             "open_count": copy_open_count,
@@ -302,30 +384,48 @@ async fn get_app_snapshot(
             "unrealized_pnl": live_snap.unrealized_pnl.and_then(|d| d.to_f64()).unwrap_or(0.0),
             "realized_pnl": realized_dec.to_f64().unwrap_or(0.0),
         },
-        "martin": {
-            "running": martin_snap.running,
-            "paused": martin_snap.paused,
-            "cycle_count": martin_snap.cycle_id,
-            "symbol": martin_snap.symbol,
-            "filled_levels": martin_snap.grid.filled_levels,
-            "max_levels": martin_snap.grid.max_levels,
-            "unrealized_pnl": martin_snap.position.unrealized_pnl,
-        },
-        "metrics": {
-            "order_success_rate_pct": metrics_snap.order_success_rate_pct.unwrap_or(0.0),
-            "ws_connected": ws_status.connected,
-            "pending_outbox_count": pending_outbox_count,
-            "dead_outbox_count": dead_outbox_count,
-            "okx_poll_errors": metrics_snap.okx_poll_errors,
-        },
-        "r2_backup": r2_backup,
-    }))))
+        "martin": martin_json,
+    });
+
+    if is_owner {
+        let metrics_snap = state.metrics.snapshot();
+        let ws_status = state.okx_ws.status().await;
+        let r2_backup = state.r2_backup.status().await;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert(
+                "metrics".to_string(),
+                json!({
+                    "order_success_rate_pct": metrics_snap.order_success_rate_pct.unwrap_or(0.0),
+                    "ws_connected": ws_status.connected,
+                    "pending_outbox_count": pending_outbox_count,
+                    "dead_outbox_count": dead_outbox_count,
+                    "okx_poll_errors": metrics_snap.okx_poll_errors,
+                }),
+            );
+            obj.insert(
+                "r2_backup".to_string(),
+                serde_json::to_value(r2_backup).unwrap_or(Value::Null),
+            );
+        }
+    } else if let Some(obj) = resp.as_object_mut() {
+        obj.insert(
+            "metrics".to_string(),
+            json!({
+                "pending_outbox_count": pending_outbox_count,
+                "dead_outbox_count": dead_outbox_count,
+            }),
+        );
+    }
+
+    Ok(Json(ResponseEnvelope::ok(resp)))
 }
 
 async fn get_settings(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<RuntimeSettingsPayload>>, AppError> {
-    let payload = load_runtime_settings(&state).await;
+    let mut payload = load_runtime_settings(&state).await;
+    payload.alerts = state.notifier.get_user_alert_prefs(&session.user_id).await;
     Ok(Json(ResponseEnvelope::ok(payload)))
 }
 
@@ -335,7 +435,11 @@ async fn update_settings(
     headers: HeaderMap,
     Json(payload): Json<RuntimeSettingsUpdateDTO>,
 ) -> Result<Json<ResponseEnvelope<RuntimeSettingsPayload>>, AppError> {
-    let prev = load_runtime_settings(&state).await;
+    if !session.is_owner() && (payload.app_release.is_some() || payload.polling.is_some()) {
+        return Err(AppError::forbidden("仅主管理员可修改轮询与版本发布设置"));
+    }
+    let mut prev = load_runtime_settings(&state).await;
+    prev.alerts = state.notifier.get_user_alert_prefs(&session.user_id).await;
     let before = serde_json::to_value(&prev).ok();
 
     let next_alerts = payload
@@ -346,49 +450,56 @@ async fn update_settings(
         .validate()
         .map_err(|e| AppError::bad_request(42200, e))?;
 
-    let next_release = payload
-        .app_release
-        .unwrap_or_else(|| prev.app_release.clone())
-        .normalized();
-    next_release
-        .validate()
-        .map_err(|e| AppError::bad_request(42200, e))?;
-
-    let mut next_polling = payload.polling.unwrap_or_else(|| prev.polling.clone());
-    if next_polling.r2_max_backup_age_sec.is_none() {
-        next_polling.r2_max_backup_age_sec = Some(
-            prev.polling
-                .r2_max_backup_age_sec
-                .unwrap_or_else(|| state.config.snapshot().r2_max_backup_age_sec),
-        );
-    }
-    next_polling
-        .validate()
-        .map_err(|e| AppError::bad_request(42200, e))?;
-
     let saved_alerts = state
         .notifier
-        .set_alert_prefs(next_alerts, &session.username)
+        .set_user_alert_prefs(&session.user_id, next_alerts, &session.username)
         .await
         .map_err(|e| AppError::bad_request(42200, e))?;
-    let rel_row = AppReleaseRuntimeConfig {
-        min_app_version: next_release.min_app_version.clone(),
-        latest_app_version: next_release.latest_app_version.clone(),
-        release_url: next_release.release_url.clone(),
-    };
-    let poll_row = PollingRuntimeConfig {
-        default_poll_interval: next_polling.default_poll_interval,
-        r2_sync_interval_sec: next_polling.r2_sync_interval_sec,
-        r2_max_backup_age_sec: next_polling.r2_max_backup_age_sec.unwrap_or(3600),
-    };
-    upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &rel_row, false, &session.username).await?;
-    upsert_pretty_config(&state.pool, KEY_POLLING, &poll_row, false, &session.username).await?;
-    {
-        let mut cache = state.app_update_cache.write().await;
-        *cache = (0, None);
-    }
 
-    let _ = state.config.reload_from_db(&state.pool).await;
+    let (next_release, next_polling) = if session.is_owner() {
+        let next_release = payload
+            .app_release
+            .unwrap_or_else(|| prev.app_release.clone())
+            .normalized();
+        next_release
+            .validate()
+            .map_err(|e| AppError::bad_request(42200, e))?;
+
+        let mut next_polling = payload.polling.unwrap_or_else(|| prev.polling.clone());
+        if next_polling.r2_max_backup_age_sec.is_none() {
+            next_polling.r2_max_backup_age_sec = Some(
+                prev.polling
+                    .r2_max_backup_age_sec
+                    .unwrap_or_else(|| state.config.snapshot().r2_max_backup_age_sec),
+            );
+        }
+        next_polling
+            .validate()
+            .map_err(|e| AppError::bad_request(42200, e))?;
+
+        let rel_row = AppReleaseRuntimeConfig {
+            min_app_version: next_release.min_app_version.clone(),
+            latest_app_version: next_release.latest_app_version.clone(),
+            release_url: next_release.release_url.clone(),
+        };
+        let poll_row = PollingRuntimeConfig {
+            default_poll_interval: next_polling.default_poll_interval,
+            r2_sync_interval_sec: next_polling.r2_sync_interval_sec,
+            r2_max_backup_age_sec: next_polling.r2_max_backup_age_sec.unwrap_or(3600),
+        };
+        upsert_pretty_config(&state.pool, KEY_APP_RELEASE, &rel_row, false, &session.username)
+            .await?;
+        upsert_pretty_config(&state.pool, KEY_POLLING, &poll_row, false, &session.username)
+            .await?;
+        {
+            let mut cache = state.app_update_cache.write().await;
+            *cache = (0, None);
+        }
+        let _ = state.config.reload_from_db(&state.pool).await;
+        (next_release, next_polling)
+    } else {
+        (prev.app_release, prev.polling)
+    };
 
     let updated = RuntimeSettingsPayload {
         alerts: saved_alerts,
@@ -405,7 +516,7 @@ async fn update_settings(
         Some(&ip),
         "SETTINGS_UPDATE",
         "settings",
-        Some("1"),
+        Some(&session.user_id),
         before,
         after,
         "SUCCESS",
@@ -669,8 +780,8 @@ async fn get_system_config(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if session.role != "admin" {
-        return Err(AppError::forbidden("仅管理员可查看系统配置"));
+    if !session.is_owner() {
+        return Err(AppError::forbidden("仅主管理员可查看系统配置"));
     }
     Ok(Json(ResponseEnvelope::ok(
         build_system_config_response(&state).await,
@@ -754,8 +865,8 @@ async fn update_system_config(
     headers: HeaderMap,
     Json(payload): Json<SystemConfigUpdateDTO>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if session.role != "admin" {
-        return Err(AppError::forbidden("仅管理员可修改系统配置"));
+    if !session.is_owner() {
+        return Err(AppError::forbidden("仅主管理员可修改系统配置"));
     }
 
     let before = state.config.snapshot();
@@ -1006,8 +1117,8 @@ async fn test_exchange_config(
     Extension(session): Extension<AuthSession>,
     Json(payload): Json<TestExchangePayload>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if session.role != "admin" {
-        return Err(AppError::forbidden("仅管理员可执行交易所连通性测试"));
+    if !session.is_owner() {
+        return Err(AppError::forbidden("仅主管理员可执行交易所连通性测试"));
     }
 
     let mut temp_settings = (*state.config.snapshot()).clone();
@@ -1595,19 +1706,27 @@ async fn download_app_update_proxy(State(state): State<AppState>) -> Result<Resp
         .map_err(|e| AppError::Internal(format!("构建下载响应失败: {e}")))
 }
 
-pub fn router() -> Router<AppState> {
+pub fn user_router() -> Router<AppState> {
     Router::new()
         .route("/app/snapshot", get(get_app_snapshot))
         .route("/settings", get(get_settings).put(update_settings))
+        .route("/system/app-update", get(get_app_update))
+        .route("/system/app-update/download", get(download_app_update_proxy))
+}
+
+pub fn owner_router() -> Router<AppState> {
+    Router::new()
         .route("/system/diagnostics", get(get_diagnostics))
         .route("/system/backup", post(trigger_manual_backup))
         .route("/system/backups", get(list_r2_backups))
         .route("/system/backups/rollback", post(rollback_r2_backup))
-        .route("/system/app-update", get(get_app_update))
-        .route("/system/app-update/download", get(download_app_update_proxy))
         .route(
             "/system/config",
             get(get_system_config).put(update_system_config),
         )
         .route("/system/config/test-exchange", post(test_exchange_config))
+}
+
+pub fn router() -> Router<AppState> {
+    user_router().merge(owner_router())
 }

@@ -2,7 +2,7 @@ use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration}
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
     routing::{delete, get, post},
@@ -15,6 +15,7 @@ use sqlx::{QueryBuilder, Sqlite};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::{
+    api::auth::AuthSession,
     db::row_to_event,
     error::AppError,
     models::{PageResult, PositionEvent, ResponseEnvelope},
@@ -43,6 +44,7 @@ fn default_page_size() -> i64 {
 
 async fn list_notifications(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<ListNotificationsQuery>,
 ) -> Result<Json<ResponseEnvelope<PageResult<PositionEvent>>>, AppError> {
     let page = q.page.max(1);
@@ -55,8 +57,11 @@ async fn list_notifications(
         .filter(|s| !s.is_empty());
 
     let mut count_qb = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0",
+        "SELECT COUNT(*) FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND (t.is_featured = 1 OR EXISTS (SELECT 1 FROM trader_subscriptions s WHERE s.user_id = ",
     );
+    count_qb
+        .push_bind(&session.user_id)
+        .push(" AND s.trader_id = e.trader_id))");
     if let Some(tid) = q.trader_id {
         count_qb.push(" AND e.trader_id = ").push_bind(tid);
     }
@@ -66,8 +71,10 @@ async fn list_notifications(
     let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.pool).await?;
 
     let mut qb = QueryBuilder::<Sqlite>::new(
-        "SELECT e.* FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0",
+        "SELECT e.* FROM position_events e JOIN monitored_traders t ON e.trader_id = t.id WHERE e.is_deleted = 0 AND t.is_deleted = 0 AND (t.is_featured = 1 OR EXISTS (SELECT 1 FROM trader_subscriptions s WHERE s.user_id = ",
     );
+    qb.push_bind(&session.user_id)
+        .push(" AND s.trader_id = e.trader_id))");
     if let Some(tid) = q.trader_id {
         qb.push(" AND e.trader_id = ").push_bind(tid);
     }
@@ -112,20 +119,24 @@ fn default_alerts_limit() -> i64 {
 
 async fn list_alerts(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<AlertsQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let (items, latest_id) = if let Some(before_id) = q.before_id {
         state
             .notifier
-            .list_app_alerts_before(before_id, q.limit)
+            .list_user_app_alerts_before(&session.user_id, before_id, q.limit)
             .await?
     } else {
         state
             .notifier
-            .list_app_alerts_since(q.since_id, q.limit)
+            .list_user_app_alerts_since(&session.user_id, q.since_id, q.limit)
             .await?
     };
-    let unread_count = state.notifier.unread_app_alerts_count().await?;
+    let unread_count = state
+        .notifier
+        .unread_user_app_alerts_count(&session.user_id)
+        .await?;
     Ok(Json(ResponseEnvelope::ok(json!({
         "items": items,
         "latest_id": latest_id,
@@ -134,6 +145,7 @@ async fn list_alerts(
 }
 
 struct AlertStreamState {
+    user_id: String,
     backlog: VecDeque<AppNotification>,
     rx: tokio::sync::broadcast::Receiver<AppNotification>,
     delta_rx: Option<tokio::sync::broadcast::Receiver<StateDeltaEvent>>,
@@ -157,6 +169,7 @@ fn make_delta_sse_event(delta: &StateDeltaEvent) -> Event {
 
 async fn stream_alerts(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     headers: HeaderMap,
     Query(q): Query<AlertsQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -177,7 +190,7 @@ async fn stream_alerts(
     let backlog: VecDeque<AppNotification> = if since_id > 0 {
         state
             .notifier
-            .list_app_alerts_since(since_id, backlog_limit)
+            .list_user_app_alerts_since(&session.user_id, since_id, backlog_limit)
             .await
             .map(|(items, _)| items.into_iter().collect())
             .unwrap_or_default()
@@ -186,6 +199,7 @@ async fn stream_alerts(
     };
 
     let init = AlertStreamState {
+        user_id: session.user_id,
         backlog,
         rx,
         delta_rx,
@@ -208,6 +222,9 @@ async fn stream_alerts(
                     _ = st.shutdown.cancelled() => return None,
                     alert_res = st.rx.recv() => match alert_res {
                         Ok(alert) => {
+                            if alert.user_id != st.user_id {
+                                continue;
+                            }
                             if alert.id > 0 && alert.id <= st.last_sent_id {
                                 continue;
                             }
@@ -222,8 +239,10 @@ async fn stream_alerts(
                                 last_sent_id = st.last_sent_id,
                                 "Alert SSE stream lagged; recovering missed alerts from SQLite"
                             );
-                            if let Ok((mut missed, _)) =
-                                st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
+                            if let Ok((mut missed, _)) = st
+                                .notifier
+                                .list_user_app_alerts_since(&st.user_id, st.last_sent_id, 50)
+                                .await
                             {
                                 if st.last_sent_id == 0 {
                                     missed.reverse();
@@ -246,6 +265,11 @@ async fn stream_alerts(
                     },
                     delta_res = drx.recv() => match delta_res {
                         Ok(delta) => {
+                            if let Some(ref target) = delta.target_user_id {
+                                if target != &st.user_id {
+                                    continue;
+                                }
+                            }
                             return Some((Ok(make_delta_sse_event(&delta)), st));
                         }
                         Err(RecvError::Lagged(_)) => continue,
@@ -262,6 +286,9 @@ async fn stream_alerts(
                 };
                 match alert_res {
                     Ok(alert) => {
+                        if alert.user_id != st.user_id {
+                            continue;
+                        }
                         if alert.id > 0 && alert.id <= st.last_sent_id {
                             continue;
                         }
@@ -276,8 +303,10 @@ async fn stream_alerts(
                             last_sent_id = st.last_sent_id,
                             "Alert SSE stream lagged; recovering missed alerts from SQLite"
                         );
-                        if let Ok((mut missed, _)) =
-                            st.notifier.list_app_alerts_since(st.last_sent_id, 50).await
+                        if let Ok((mut missed, _)) = st
+                            .notifier
+                            .list_user_app_alerts_since(&st.user_id, st.last_sent_id, 50)
+                            .await
                         {
                             if st.last_sent_id == 0 {
                                 missed.reverse();
@@ -316,6 +345,7 @@ pub struct ReadAlertsPayload {
 
 async fn mark_alerts_read(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     body: Bytes,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let payload: ReadAlertsPayload = if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -324,7 +354,10 @@ async fn mark_alerts_read(
         serde_json::from_slice(&body)
             .map_err(|_| AppError::bad_request(40001, "Invalid JSON payload"))?
     };
-    let updated = state.notifier.mark_app_alerts_read(payload.up_to_id).await?;
+    let updated = state
+        .notifier
+        .mark_user_app_alerts_read(&session.user_id, payload.up_to_id)
+        .await?;
     Ok(Json(ResponseEnvelope::ok(json!({
         "updated": updated,
     }))))
@@ -332,9 +365,10 @@ async fn mark_alerts_read(
 
 async fn ack_alert(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Path(id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let acked = state.notifier.ack_app_alert(id).await?;
+    let acked = state.notifier.ack_user_app_alert(&session.user_id, id).await?;
     if !acked {
         return Err(AppError::not_found("提醒不存在"));
     }
@@ -346,9 +380,13 @@ async fn ack_alert(
 
 async fn delete_alert(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Path(id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let deleted = state.notifier.delete_app_alert(id).await?;
+    let deleted = state
+        .notifier
+        .delete_user_app_alert(&session.user_id, id)
+        .await?;
     if !deleted {
         return Err(AppError::not_found("提醒不存在"));
     }
@@ -366,9 +404,13 @@ pub struct ClearAlertsQuery {
 
 async fn clear_alerts(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<ClearAlertsQuery>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let deleted_count = state.notifier.clear_app_alerts(q.read_only).await?;
+    let deleted_count = state
+        .notifier
+        .clear_user_app_alerts(&session.user_id, q.read_only)
+        .await?;
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted_count": deleted_count,
     }))))
@@ -376,8 +418,9 @@ async fn clear_alerts(
 
 async fn test_app_alert(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let alert = state.notifier.send_app_test_alert().await;
+    let alert = state.notifier.send_user_app_test_alert(&session.user_id).await;
     Ok(Json(ResponseEnvelope::ok(json!({
         "status": "ok",
         "message": "已发送本机测试提醒",

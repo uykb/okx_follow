@@ -1,7 +1,7 @@
 use std::{collections::HashMap, str::FromStr};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
+    api::auth::AuthSession,
     db::row_to_position,
     error::AppError,
     models::{ResponseEnvelope, SyncResultDTO, TraderPosition, TraderPositionsResponseDTO},
@@ -27,19 +28,43 @@ fn default_status() -> String {
     "open".to_string()
 }
 
+async fn can_access_trader(
+    pool: &sqlx::SqlitePool,
+    session: &AuthSession,
+    trader_id: i64,
+) -> Result<bool, AppError> {
+    if session.is_owner() {
+        return Ok(true);
+    }
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT is_featured FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(trader_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((is_featured,)) = row else {
+        return Ok(false);
+    };
+    if is_featured {
+        return Ok(true);
+    }
+    let sub: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM trader_subscriptions WHERE user_id = ?1 AND trader_id = ?2 LIMIT 1",
+    )
+    .bind(&session.user_id)
+    .bind(trader_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(sub.is_some())
+}
+
 async fn get_trader_positions(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Path(trader_id): Path<i64>,
     Query(q): Query<PositionsQuery>,
 ) -> Result<Json<ResponseEnvelope<TraderPositionsResponseDTO>>, AppError> {
-    let exists: Option<(i64,)> = sqlx::query_as(
-        "SELECT id FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
-    )
-    .bind(trader_id)
-    .fetch_optional(&state.pool)
-    .await?;
-
-    if exists.is_none() {
+    if !can_access_trader(&state.pool, &session, trader_id).await? {
         return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
     }
 
@@ -162,8 +187,12 @@ async fn get_trader_positions(
 
 async fn manual_sync_trader(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Path(trader_id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<SyncResultDTO>>, AppError> {
+    if !can_access_trader(&state.pool, &session, trader_id).await? {
+        return Err(AppError::not_found(format!("Trader #{trader_id} not found")));
+    }
     let exists: Option<(i64, String, String)> = sqlx::query_as(
         "SELECT id, exchange, unique_code FROM monitored_traders WHERE id = ?1 AND is_deleted = 0 LIMIT 1",
     )

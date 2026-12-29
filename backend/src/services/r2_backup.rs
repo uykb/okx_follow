@@ -505,18 +505,20 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     }
 
     hasher.update(b"RK:");
-    if let Some(r) = sqlx::query(
+    let risk_rows = sqlx::query(
         r#"
-        SELECT manual_paused, circuit_broken, circuit_reason, consecutive_failures, max_consecutive_failures
+        SELECT user_id, manual_paused, circuit_broken, circuit_reason, consecutive_failures, max_consecutive_failures
         FROM risk_limits
-        WHERE id = 1
+        ORDER BY user_id ASC
         "#,
     )
-    .fetch_optional(pool)
-    .await?
-    {
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for r in risk_rows {
         let line = format!(
-            "{}|{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<String, _>("user_id").unwrap_or_default(),
             r.try_get::<bool, _>("manual_paused").unwrap_or(false),
             r.try_get::<bool, _>("circuit_broken").unwrap_or(false),
             r.try_get::<Option<String>, _>("circuit_reason").ok().flatten().unwrap_or_default(),
@@ -527,14 +529,16 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     }
 
     hasher.update(b"CR:");
-    if let Some(r) = sqlx::query(
-        "SELECT direction_filter, symbol_whitelist, symbol_blacklist FROM copy_rules WHERE id = 1",
+    let cr_rows = sqlx::query(
+        "SELECT user_id, direction_filter, symbol_whitelist, symbol_blacklist FROM copy_rules ORDER BY user_id ASC",
     )
-    .fetch_optional(pool)
-    .await?
-    {
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for r in cr_rows {
         let line = format!(
-            "{}|{}|{}\n",
+            "{}|{}|{}|{}\n",
+            r.try_get::<String, _>("user_id").unwrap_or_default(),
             r.try_get::<String, _>("direction_filter").unwrap_or_default(),
             r.try_get::<String, _>("symbol_whitelist").unwrap_or_default(),
             r.try_get::<String, _>("symbol_blacklist").unwrap_or_default(),
@@ -543,18 +547,20 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     }
 
     hasher.update(b"MS:");
-    if let Some(r) = sqlx::query(
+    let ms_rows = sqlx::query(
         r#"
-        SELECT paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count
+        SELECT user_id, paused, state, cycle_id, initial_entry_price, current_tp_order_id, last_tp_qty, last_tp_price, grid_placed, grid_filled_count
         FROM martin_state
-        WHERE id = 1
+        ORDER BY user_id ASC
         "#,
     )
-    .fetch_optional(pool)
-    .await?
-    {
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for r in ms_rows {
         let line = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            r.try_get::<String, _>("user_id").unwrap_or_default(),
             r.try_get::<bool, _>("paused").unwrap_or(false),
             r.try_get::<String, _>("state").unwrap_or_default(),
             r.try_get::<i64, _>("cycle_id").unwrap_or(0),
@@ -615,9 +621,9 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 
     let slots = sqlx::query(
         r#"
-        SELECT slot_id, symbol, config_json, paused, state, cycle_id, grid_placed, grid_filled_count
+        SELECT user_id, slot_id, symbol, config_json, paused, state, cycle_id, grid_placed, grid_filled_count
         FROM martin_slots
-        ORDER BY slot_id ASC
+        ORDER BY user_id ASC, slot_id ASC
         "#,
     )
     .fetch_all(pool)
@@ -627,7 +633,8 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         hasher.update(b"MS2:");
         for r in slots {
             let line = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
                 r.try_get::<String, _>("slot_id").unwrap_or_default(),
                 r.try_get::<String, _>("symbol").unwrap_or_default(),
                 r.try_get::<String, _>("config_json").unwrap_or_default(),
@@ -643,10 +650,10 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 
     let tcr = sqlx::query(
         r#"
-        SELECT trader_id, enabled, notional_multiplier, direction_filter, reverse_copy,
+        SELECT user_id, trader_id, enabled, notional_multiplier, direction_filter, reverse_copy,
                take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist
         FROM trader_copy_rules
-        ORDER BY trader_id ASC
+        ORDER BY user_id ASC, trader_id ASC
         "#,
     )
     .fetch_all(pool)
@@ -656,7 +663,8 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         hasher.update(b"TCR:");
         for r in tcr {
             let line = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
                 r.try_get::<i64, _>("trader_id").unwrap_or(0),
                 r.try_get::<bool, _>("enabled").unwrap_or(true),
                 r.try_get::<Option<String>, _>("notional_multiplier").ok().flatten().unwrap_or_default(),
@@ -673,7 +681,7 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 
     let alerts = sqlx::query(
         r#"
-        SELECT id, symbol, condition, target_price, note, triggered
+        SELECT id, user_id, symbol, condition, target_price, note, triggered
         FROM price_alerts
         ORDER BY id ASC
         "#,
@@ -685,13 +693,128 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         hasher.update(b"PA:");
         for r in alerts {
             let line = format!(
-                "{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}\n",
                 r.try_get::<i64, _>("id").unwrap_or(0),
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
                 r.try_get::<String, _>("symbol").unwrap_or_default(),
                 r.try_get::<String, _>("condition").unwrap_or_default(),
                 r.try_get::<String, _>("target_price").unwrap_or_default(),
                 r.try_get::<String, _>("note").unwrap_or_default(),
                 r.try_get::<i64, _>("triggered").unwrap_or(0),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let users = sqlx::query(
+        r#"
+        SELECT id, display_name, role, status, quota_max_traders, quota_max_martin_slots, quota_max_price_alerts, quota_max_devices, updated_at
+        FROM users
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !users.is_empty() {
+        hasher.update(b"U:");
+        for r in users {
+            let line = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<String, _>("id").unwrap_or_default(),
+                r.try_get::<String, _>("display_name").unwrap_or_default(),
+                r.try_get::<String, _>("role").unwrap_or_default(),
+                r.try_get::<String, _>("status").unwrap_or_default(),
+                r.try_get::<Option<i64>, _>("quota_max_traders").ok().flatten().unwrap_or(-1),
+                r.try_get::<Option<i64>, _>("quota_max_martin_slots").ok().flatten().unwrap_or(-1),
+                r.try_get::<Option<i64>, _>("quota_max_price_alerts").ok().flatten().unwrap_or(-1),
+                r.try_get::<Option<i64>, _>("quota_max_devices").ok().flatten().unwrap_or(-1),
+                r.try_get::<String, _>("updated_at").unwrap_or_default(),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let devices = sqlx::query(
+        "SELECT id, user_id, fingerprint, revoked_at FROM user_devices ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !devices.is_empty() {
+        hasher.update(b"UD:");
+        for r in devices {
+            let line = format!(
+                "{}|{}|{}|{}\n",
+                r.try_get::<String, _>("id").unwrap_or_default(),
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
+                r.try_get::<String, _>("fingerprint").unwrap_or_default(),
+                r.try_get::<Option<String>, _>("revoked_at").ok().flatten().unwrap_or_default(),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let subs = sqlx::query(
+        "SELECT id, user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active FROM trader_subscriptions ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !subs.is_empty() {
+        hasher.update(b"TS:");
+        for r in subs {
+            let line = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}\n",
+                r.try_get::<i64, _>("id").unwrap_or(0),
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
+                r.try_get::<i64, _>("trader_id").unwrap_or(0),
+                r.try_get::<i64, _>("slot_no").unwrap_or(0),
+                r.try_get::<Option<String>, _>("alias").ok().flatten().unwrap_or_default(),
+                r.try_get::<i64, _>("alert_enabled").unwrap_or(0),
+                r.try_get::<i64, _>("copy_enabled").unwrap_or(0),
+                r.try_get::<i64, _>("is_active").unwrap_or(0),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let uc_rows = sqlx::query(
+        "SELECT user_id, key, version, updated_at FROM user_configs ORDER BY user_id ASC, key ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !uc_rows.is_empty() {
+        hasher.update(b"UC:");
+        for r in uc_rows {
+            let line = format!(
+                "{}|{}|{}|{}\n",
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
+                r.try_get::<String, _>("key").unwrap_or_default(),
+                r.try_get::<i64, _>("version").unwrap_or(0),
+                r.try_get::<String, _>("updated_at").unwrap_or_default(),
+            );
+            hasher.update(line.as_bytes());
+        }
+    }
+
+    let claims = sqlx::query(
+        "SELECT id, user_id, venue, api_key_fingerprint, exchange_uid_fingerprint FROM exchange_account_claims ORDER BY id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !claims.is_empty() {
+        hasher.update(b"EC:");
+        for r in claims {
+            let line = format!(
+                "{}|{}|{}|{}|{}\n",
+                r.try_get::<i64, _>("id").unwrap_or(0),
+                r.try_get::<String, _>("user_id").unwrap_or_default(),
+                r.try_get::<String, _>("venue").unwrap_or_default(),
+                r.try_get::<String, _>("api_key_fingerprint").unwrap_or_default(),
+                r.try_get::<Option<String>, _>("exchange_uid_fingerprint").ok().flatten().unwrap_or_default(),
             );
             hasher.update(line.as_bytes());
         }
@@ -1307,7 +1430,11 @@ impl R2BackupService {
 
     async fn apply_pitr_attach_restore(&self, src_path: &Path) -> Result<usize, String> {
         const TIER1_TABLES: &[&str] = &[
+            "users",
+            "user_devices",
+            "enrollment_codes",
             "monitored_traders",
+            "trader_subscriptions",
             "trader_positions",
             "copy_trade_positions",
             "copy_trade_orders",
@@ -1319,6 +1446,8 @@ impl R2BackupService {
             "martin_alerts",
             "price_alerts",
             "runtime_configs",
+            "user_configs",
+            "exchange_account_claims",
             "risk_limits",
             "copy_rules",
             "position_events",

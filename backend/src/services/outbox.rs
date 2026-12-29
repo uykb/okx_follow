@@ -49,12 +49,7 @@ impl OutboxWorker {
 
     fn emit_delta(&self, topic: &str, action: &str) {
         if let Some(ref tx) = self.state_delta_tx {
-            let _ = tx.send(StateDeltaEvent {
-                topic: topic.to_string(),
-                action: action.to_string(),
-                symbol: None,
-                ts: Utc::now().to_rfc3339(),
-            });
+            let _ = tx.send(StateDeltaEvent::global(topic, action, None));
         }
     }
 

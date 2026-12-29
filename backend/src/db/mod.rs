@@ -557,11 +557,13 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await?;
 
     ensure_column_exists(pool, "martin_fills", "order_id", "VARCHAR(64) NULL").await?;
-    sqlx::query(
-        "CREATE UNIQUE INDEX IF NOT EXISTS ux_martin_fills_order_id ON martin_fills (order_id) WHERE order_id IS NOT NULL",
-    )
-    .execute(pool)
-    .await?;
+    if !table_has_column(pool, "martin_fills", "user_id").await? {
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_martin_fills_order_id ON martin_fills (order_id) WHERE order_id IS NOT NULL",
+        )
+        .execute(pool)
+        .await?;
+    }
 
     sqlx::query(
         r#"
@@ -731,18 +733,19 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Keep at most `keep_limit` most recent active rows in `position_events` and purge soft-deleted rows.
+/// Keep at most `keep_limit` most recent active rows per `trader_id` in `position_events` and purge soft-deleted rows.
 pub async fn prune_position_events(pool: &SqlitePool, keep_limit: i64) {
     let limit = keep_limit.max(1);
     let _ = sqlx::query(
         r#"
         DELETE FROM position_events
         WHERE is_deleted = 1
-           OR id NOT IN (
-               SELECT id FROM position_events
-               WHERE is_deleted = 0
-               ORDER BY id DESC
-               LIMIT ?1
+           OR id IN (
+               SELECT id FROM (
+                   SELECT id, ROW_NUMBER() OVER (PARTITION BY trader_id ORDER BY id DESC) AS rn
+                   FROM position_events
+                   WHERE is_deleted = 0
+               ) WHERE rn > ?1
            )
         "#,
     )
@@ -751,7 +754,7 @@ pub async fn prune_position_events(pool: &SqlitePool, keep_limit: i64) {
     .await;
 }
 
-/// Cap historical/closed records across SQLite tables and truncate WAL to bound disk & memory usage.
+/// Cap historical/closed records per user/trader across SQLite tables and truncate WAL to bound disk & memory usage.
 pub async fn prune_historical_tables(pool: &SqlitePool) {
     prune_position_events(pool, 20).await;
 
@@ -759,11 +762,12 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         r#"
         DELETE FROM copy_trade_orders
         WHERE is_deleted = 1
-           OR id NOT IN (
-               SELECT id FROM copy_trade_orders
-               WHERE is_deleted = 0
-               ORDER BY id DESC
-               LIMIT 200
+           OR id IN (
+               SELECT id FROM (
+                   SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                   FROM copy_trade_orders
+                   WHERE is_deleted = 0
+               ) WHERE rn > 200
            )
         "#,
     )
@@ -776,11 +780,12 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         WHERE is_deleted = 1
            OR (
                status NOT IN ('PENDING', 'PARTIAL')
-               AND id NOT IN (
-                   SELECT id FROM copy_trade_pending_orders
-                   WHERE is_deleted = 0 AND status NOT IN ('PENDING', 'PARTIAL')
-                   ORDER BY id DESC
-                   LIMIT 50
+               AND id IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                       FROM copy_trade_pending_orders
+                       WHERE is_deleted = 0 AND status NOT IN ('PENDING', 'PARTIAL')
+                   ) WHERE rn > 50
                )
            )
         "#,
@@ -794,11 +799,12 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         WHERE is_deleted = 1
            OR (
                sub_pos_status != 'open'
-               AND id NOT IN (
-                   SELECT id FROM trader_positions
-                   WHERE is_deleted = 0 AND sub_pos_status != 'open'
-                   ORDER BY id DESC
-                   LIMIT 50
+               AND id IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (PARTITION BY trader_id ORDER BY id DESC) AS rn
+                       FROM trader_positions
+                       WHERE is_deleted = 0 AND sub_pos_status != 'open'
+                   ) WHERE rn > 50
                )
            )
         "#,
@@ -812,11 +818,12 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         WHERE is_deleted = 1
            OR (
                status != 'open'
-               AND id NOT IN (
-                   SELECT id FROM copy_trade_positions
-                   WHERE is_deleted = 0 AND status != 'open'
-                   ORDER BY id DESC
-                   LIMIT 100
+               AND id IN (
+                   SELECT id FROM (
+                       SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                       FROM copy_trade_positions
+                       WHERE is_deleted = 0 AND status != 'open'
+                   ) WHERE rn > 100
                )
            )
         "#,
@@ -829,6 +836,14 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         .bind(&now_str)
         .execute(pool)
         .await;
+
+    let stale_code_cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+    let _ = sqlx::query(
+        "DELETE FROM enrollment_codes WHERE expires_at <= ?1 OR (consumed_at IS NOT NULL AND consumed_at <= ?1)",
+    )
+    .bind(&stale_code_cutoff)
+    .execute(pool)
+    .await;
 
     let _ = sqlx::query(
         r#"
@@ -847,11 +862,12 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
         r#"
         DELETE FROM outbox_jobs
         WHERE status = 'DONE'
-          AND id NOT IN (
-              SELECT id FROM outbox_jobs
-              WHERE status = 'DONE'
-              ORDER BY id DESC
-              LIMIT 200
+          AND id IN (
+              SELECT id FROM (
+                  SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                  FROM outbox_jobs
+                  WHERE status = 'DONE'
+              ) WHERE rn > 200
           )
         "#,
     )
@@ -861,10 +877,11 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     let _ = sqlx::query(
         r#"
         DELETE FROM martin_fills
-        WHERE id NOT IN (
-            SELECT id FROM martin_fills
-            ORDER BY id DESC
-            LIMIT 100
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                FROM martin_fills
+            ) WHERE rn > 100
         )
         "#,
     )
@@ -874,10 +891,11 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     let _ = sqlx::query(
         r#"
         DELETE FROM martin_alerts
-        WHERE id NOT IN (
-            SELECT id FROM martin_alerts
-            ORDER BY id DESC
-            LIMIT 100
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                FROM martin_alerts
+            ) WHERE rn > 100
         )
         "#,
     )
@@ -887,10 +905,11 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     let _ = sqlx::query(
         r#"
         DELETE FROM app_notifications
-        WHERE id NOT IN (
-            SELECT id FROM app_notifications
-            ORDER BY id DESC
-            LIMIT 300
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY id DESC) AS rn
+                FROM app_notifications
+            ) WHERE rn > 300
         )
         "#,
     )
@@ -900,26 +919,42 @@ pub async fn prune_historical_tables(pool: &SqlitePool) {
     let _ = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)").execute(pool).await;
 }
 
-/// Force both copy-trading and Martin strategy into paused state (fail-closed safety guard).
+/// Force all users' copy-trading, Martin state, and Martin slots into paused state (fail-closed safety guard).
 pub async fn force_fail_closed_pause(pool: &SqlitePool, reason: &str) {
     let now_str = Utc::now().to_rfc3339();
     let _ = sqlx::query("INSERT OR IGNORE INTO risk_limits (id) VALUES (1)")
         .execute(pool)
         .await;
-    let _ = sqlx::query(
-        "UPDATE risk_limits SET manual_paused = 1, updated_at = ?1 WHERE id = 1",
-    )
-    .bind(&now_str)
-    .execute(pool)
-    .await;
-    let _ = sqlx::query("INSERT OR IGNORE INTO martin_state (id) VALUES (1)")
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("UPDATE martin_state SET paused = 1, updated_at = ?1 WHERE id = 1")
+    let _ = sqlx::query("UPDATE risk_limits SET manual_paused = 1, updated_at = ?1")
         .bind(&now_str)
         .execute(pool)
         .await;
-    tracing::error!(reason = %reason, "Fail-closed guard engaged: manual_paused=1 and martin.paused=1");
+    let _ = sqlx::query("INSERT OR IGNORE INTO martin_state (id) VALUES (1)")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE martin_state SET paused = 1, updated_at = ?1")
+        .bind(&now_str)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE martin_slots SET paused = 1, updated_at = ?1")
+        .bind(&now_str)
+        .execute(pool)
+        .await;
+    tracing::error!(reason = %reason, "Fail-closed guard engaged: all risk_limits, martin_state, and martin_slots paused");
+}
+
+async fn table_has_column(
+    pool: &SqlitePool,
+    table: &str,
+    col: &str,
+) -> Result<bool, sqlx::Error> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let rows = sqlx::query(&pragma).fetch_all(pool).await?;
+    Ok(rows.iter().any(|r| {
+        r.try_get::<String, _>("name")
+            .map(|n| n.eq_ignore_ascii_case(col))
+            .unwrap_or(false)
+    }))
 }
 
 async fn ensure_column_exists(
@@ -928,14 +963,7 @@ async fn ensure_column_exists(
     col: &str,
     col_def: &str,
 ) -> Result<(), sqlx::Error> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let rows = sqlx::query(&pragma).fetch_all(pool).await?;
-    let exists = rows.iter().any(|r| {
-        r.try_get::<String, _>("name")
-            .map(|n| n.eq_ignore_ascii_case(col))
-            .unwrap_or(false)
-    });
-    if !exists {
+    if !table_has_column(pool, table, col).await? {
         let alter = format!("ALTER TABLE {table} ADD COLUMN {col} {col_def}");
         sqlx::query(&alter).execute(pool).await?;
     }

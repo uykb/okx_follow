@@ -141,8 +141,15 @@ fn try_handle_cli() -> Option<i32> {
                         }
                     }
                 }
+                "keygen" => {
+                    println!(
+                        "MASTER_ENCRYPTION_KEY={}",
+                        okx_sentinel_backend::crypto::MasterKey::generate_hex()
+                    );
+                    Some(0)
+                }
                 _ => {
-                    eprintln!("Usage:\n  okx-sentinel-backend boot pack [--endpoint URL] [--bucket NAME] [--access-key AK] [--secret-key SK] [--region auto] [--object-key okx-sentinel/app.db] [--require-restore]\n  okx-sentinel-backend boot inspect [SENTINEL_BOOT] [--show-secret]");
+                    eprintln!("Usage:\n  okx-sentinel-backend boot pack [--endpoint URL] [--bucket NAME] [--access-key AK] [--secret-key SK] [--region auto] [--object-key okx-sentinel/app.db] [--require-restore]\n  okx-sentinel-backend boot inspect [SENTINEL_BOOT] [--show-secret]\n  okx-sentinel-backend boot keygen");
                     Some(1)
                 }
             }
@@ -188,6 +195,20 @@ async fn main() {
         Ok(s) => s,
         Err(err) => {
             eprintln!("FATAL configuration error: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let master_key = match settings.master_encryption_key.as_deref() {
+        Some(raw) => match okx_sentinel_backend::crypto::MasterKey::parse(raw) {
+            Ok(k) => Arc::new(k),
+            Err(err) => {
+                eprintln!("FATAL MASTER_ENCRYPTION_KEY error: {err}");
+                std::process::exit(1);
+            }
+        },
+        None => {
+            eprintln!("FATAL configuration error: MASTER_ENCRYPTION_KEY is required (generate one with `okx-sentinel-backend boot keygen`)");
             std::process::exit(1);
         }
     };
@@ -260,6 +281,27 @@ async fn main() {
         .await
         .expect("Failed to initialize SQLite database");
 
+    if let Err(err) = master_key.verify_or_init_key_check(&pool).await {
+        tracing::error!(error = %err, "Master encryption key verification failed; aborting boot (fail-closed)");
+        std::process::exit(1);
+    }
+
+    let migrated_legacy_secrets = match master_key
+        .migrate_legacy_plaintext_secrets(&pool, "owner")
+        .await
+    {
+        Ok(changed) => {
+            if changed {
+                tracing::info!("Encrypted legacy plaintext exchange credentials under owner account");
+            }
+            changed
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed migrating legacy plaintext credentials; aborting boot (fail-closed)");
+            std::process::exit(1);
+        }
+    };
+
     if force_safe_pause_on_boot {
         force_fail_closed_pause(&pool, "R2 启动恢复失败，已自动暂停跟单与马丁策略").await;
     }
@@ -302,7 +344,7 @@ async fn main() {
     state.r2_backup.mark_restored_on_boot(restored_on_boot).await;
     state.r2_backup.set_remote_etag(restored_etag).await;
 
-    if hydrate_report.mutated
+    if (hydrate_report.mutated || migrated_legacy_secrets)
         && state.r2_backup.is_enabled()
         && config_store.boot_mode() == BootMode::Ready
     {

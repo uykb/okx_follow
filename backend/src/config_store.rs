@@ -15,13 +15,19 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::watch;
 
-use crate::{config::Settings, db::force_fail_closed_pause, error::AppError};
+use crate::{
+    config::Settings,
+    crypto::MasterKey,
+    db::force_fail_closed_pause,
+    error::AppError,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const PAIRING_WINDOW_MINUTES: i64 = 10;
 pub const CHALLENGE_MESSAGE_PREFIX: &str = "coinsent-auth-v1:";
 
+pub const OWNER_USER_ID: &str = "owner";
 pub const KEY_AUTH_TRUSTED_DEVICE: &str = "auth.trusted_device";
 pub const KEY_AUTH_CREDENTIALS: &str = "auth.credentials";
 pub const KEY_EXCHANGE_OKX: &str = "exchange.okx";
@@ -31,6 +37,51 @@ pub const KEY_SECURITY_HTTP: &str = "security.http";
 pub const KEY_POLLING: &str = "polling";
 pub const KEY_APP_RELEASE: &str = "app_release";
 pub const KEY_PLUGINS_REGISTRY: &str = "plugins.registry";
+pub const KEY_SYSTEM_GLOBAL_PAUSE: &str = "system.global_pause";
+pub const KEY_SYSTEM_DEFAULT_QUOTAS: &str = "system.default_quotas";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalPauseState {
+    pub paused: bool,
+    pub reason: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DefaultQuotasConfig {
+    #[serde(default = "default_quota_traders")]
+    pub max_traders: i64,
+    #[serde(default = "default_quota_martin_slots")]
+    pub max_martin_slots: i64,
+    #[serde(default = "default_quota_price_alerts")]
+    pub max_price_alerts: i64,
+    #[serde(default = "default_quota_devices")]
+    pub max_devices: i64,
+}
+
+fn default_quota_traders() -> i64 {
+    20
+}
+fn default_quota_martin_slots() -> i64 {
+    5
+}
+fn default_quota_price_alerts() -> i64 {
+    50
+}
+fn default_quota_devices() -> i64 {
+    5
+}
+
+impl Default for DefaultQuotasConfig {
+    fn default() -> Self {
+        Self {
+            max_traders: default_quota_traders(),
+            max_martin_slots: default_quota_martin_slots(),
+            max_price_alerts: default_quota_price_alerts(),
+            max_devices: default_quota_devices(),
+        }
+    }
+}
 
 fn decode_b64_flexible(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
@@ -616,24 +667,91 @@ fn derive_setup_code(settings: &Settings) -> String {
 
 pub struct ConfigStore {
     settings: RwLock<Arc<Settings>>,
+    master_key: Option<Arc<MasterKey>>,
     trusted_device: RwLock<Option<TrustedDeviceConfig>>,
     enrollment_required: RwLock<bool>,
     boot_mode: RwLock<BootMode>,
     pairing_window: RwLock<Option<PairingWindowState>>,
+    global_pause: RwLock<GlobalPauseState>,
+    default_quotas: RwLock<DefaultQuotasConfig>,
     reload_tx: watch::Sender<u64>,
 }
 
 impl ConfigStore {
     pub fn from_settings(settings: Settings) -> Self {
+        let master_key = settings
+            .master_encryption_key
+            .as_deref()
+            .and_then(|raw| MasterKey::parse(raw).ok())
+            .map(Arc::new);
         let (reload_tx, _rx) = watch::channel(0u64);
         Self {
             settings: RwLock::new(Arc::new(settings)),
+            master_key,
             trusted_device: RwLock::new(None),
             enrollment_required: RwLock::new(false),
             boot_mode: RwLock::new(BootMode::Ready),
             pairing_window: RwLock::new(None),
+            global_pause: RwLock::new(GlobalPauseState::default()),
+            default_quotas: RwLock::new(DefaultQuotasConfig::default()),
             reload_tx,
         }
+    }
+
+    pub fn global_pause(&self) -> GlobalPauseState {
+        self.global_pause
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_global_pause(&self, state: GlobalPauseState) {
+        *self.global_pause.write().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    pub fn default_quotas(&self) -> DefaultQuotasConfig {
+        self.default_quotas
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_default_quotas(&self, quotas: DefaultQuotasConfig) {
+        *self
+            .default_quotas
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = quotas;
+    }
+
+    pub fn master_key(&self) -> Option<Arc<MasterKey>> {
+        self.master_key.clone()
+    }
+
+    fn decrypt_secret_field(&self, aad_key: &str, value: &str) -> Result<String, String> {
+        if !MasterKey::is_encrypted(value) {
+            return Ok(value.to_string());
+        }
+        let mk = self
+            .master_key
+            .as_ref()
+            .ok_or_else(|| "MASTER_ENCRYPTION_KEY missing while decrypting config secret".to_string())?;
+        mk.decrypt_or_legacy_plaintext("owner", aad_key, value)
+    }
+
+    fn decrypt_okx_config(&self, mut cfg: ExchangeOkxConfig) -> Result<ExchangeOkxConfig, String> {
+        cfg.api_key = self.decrypt_secret_field(KEY_EXCHANGE_OKX, &cfg.api_key)?;
+        cfg.secret_key = self.decrypt_secret_field(KEY_EXCHANGE_OKX, &cfg.secret_key)?;
+        cfg.passphrase = self.decrypt_secret_field(KEY_EXCHANGE_OKX, &cfg.passphrase)?;
+        Ok(cfg)
+    }
+
+    fn decrypt_binance_config(
+        &self,
+        mut cfg: ExchangeBinanceConfig,
+    ) -> Result<ExchangeBinanceConfig, String> {
+        cfg.api_key = self.decrypt_secret_field(KEY_EXCHANGE_BINANCE, &cfg.api_key)?;
+        cfg.secret_key = self.decrypt_secret_field(KEY_EXCHANGE_BINANCE, &cfg.secret_key)?;
+        Ok(cfg)
     }
 
     pub fn snapshot(&self) -> Arc<Settings> {
@@ -750,6 +868,7 @@ impl ConfigStore {
     }
 
     async fn load_or_seed_non_auth_tx(
+        &self,
         tx: &mut Transaction<'_, Sqlite>,
         rows: &HashMap<String, String>,
         next: &mut Settings,
@@ -759,7 +878,7 @@ impl ConfigStore {
             Some(raw) => {
                 let cfg: ExchangeOkxConfig = serde_json::from_str(raw)
                     .map_err(|e| format!("Invalid {KEY_EXCHANGE_OKX} JSON: {e}"))?;
-                cfg.apply_to(next);
+                self.decrypt_okx_config(cfg)?.apply_to(next);
             }
             None => {
                 let cfg = ExchangeOkxConfig::from_settings(next);
@@ -772,7 +891,7 @@ impl ConfigStore {
             Some(raw) => {
                 let cfg: ExchangeBinanceConfig = serde_json::from_str(raw)
                     .map_err(|e| format!("Invalid {KEY_EXCHANGE_BINANCE} JSON: {e}"))?;
-                cfg.apply_to(next);
+                self.decrypt_binance_config(cfg)?.apply_to(next);
             }
             None => {
                 let cfg = ExchangeBinanceConfig::from_settings(next);
@@ -849,12 +968,16 @@ impl ConfigStore {
 
         if let Some(raw) = rows.get(KEY_EXCHANGE_OKX) {
             if let Ok(cfg) = serde_json::from_str::<ExchangeOkxConfig>(raw) {
-                cfg.apply_to(&mut next);
+                if let Ok(dec) = self.decrypt_okx_config(cfg) {
+                    dec.apply_to(&mut next);
+                }
             }
         }
         if let Some(raw) = rows.get(KEY_EXCHANGE_BINANCE) {
             if let Ok(cfg) = serde_json::from_str::<ExchangeBinanceConfig>(raw) {
-                cfg.apply_to(&mut next);
+                if let Ok(dec) = self.decrypt_binance_config(cfg) {
+                    dec.apply_to(&mut next);
+                }
             }
         }
         if let Some(raw) = rows.get(KEY_COPYTRADE_STRATEGY) {
@@ -877,6 +1000,16 @@ impl ConfigStore {
                 cfg.apply_to(&mut next);
             }
         }
+        if let Some(raw) = rows.get(KEY_SYSTEM_GLOBAL_PAUSE) {
+            if let Ok(gp) = serde_json::from_str::<GlobalPauseState>(raw) {
+                self.set_global_pause(gp);
+            }
+        }
+        if let Some(raw) = rows.get(KEY_SYSTEM_DEFAULT_QUOTAS) {
+            if let Ok(dq) = serde_json::from_str::<DefaultQuotasConfig>(raw) {
+                self.set_default_quotas(dq);
+            }
+        }
 
         self.apply_settings_snapshot(next);
         Ok(())
@@ -897,6 +1030,52 @@ impl ConfigStore {
                 .await
                 .map_err(|e| format!("Failed starting config hydrate txn: {e}"))?;
 
+            let now_str = Utc::now().to_rfc3339();
+            sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO users (id, display_name, role, status, created_at, updated_at)
+                VALUES (?1, 'Owner', 'owner', 'active', ?2, ?2)
+                "#,
+            )
+            .bind(OWNER_USER_ID)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed ensuring owner user: {e}"))?;
+
+            let dev_cnt: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM user_devices WHERE user_id = ?1 AND revoked_at IS NULL",
+            )
+            .bind(OWNER_USER_ID)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0);
+            if dev_cnt == 0 {
+                let mut id_buf = [0u8; 8];
+                let _ = getrandom::getrandom(&mut id_buf);
+                let dev_row_id = format!("dev_{}", hex::encode(id_buf));
+                sqlx::query(
+                    r#"
+                    INSERT OR IGNORE INTO user_devices (
+                        id, user_id, public_key, fingerprint, device_id, device_name,
+                        platform, app_version, bound_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "#,
+                )
+                .bind(&dev_row_id)
+                .bind(OWNER_USER_ID)
+                .bind(&dev.public_key)
+                .bind(&dev.fingerprint)
+                .bind(&dev.device_id)
+                .bind(&dev.device_name)
+                .bind(&dev.platform)
+                .bind(&dev.app_version)
+                .bind(&dev.bound_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("Failed seeding owner device into user_devices: {e}"))?;
+            }
+
             if rows.contains_key(KEY_AUTH_CREDENTIALS) {
                 sqlx::query("DELETE FROM runtime_configs WHERE key = ?1")
                     .bind(KEY_AUTH_CREDENTIALS)
@@ -906,7 +1085,9 @@ impl ConfigStore {
                 report.mutated = true;
             }
 
-            Self::load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report).await?;
+            Self::apply_optional_platform_state(&rows, self);
+            self.load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report)
+                .await?;
             tx.commit()
                 .await
                 .map_err(|e| format!("Failed committing config hydrate txn: {e}"))?;
@@ -941,7 +1122,8 @@ impl ConfigStore {
                 .begin()
                 .await
                 .map_err(|e| format!("Failed starting legacy hydrate txn: {e}"))?;
-            Self::load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report).await?;
+            self.load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report)
+                .await?;
             tx.commit()
                 .await
                 .map_err(|e| format!("Failed committing legacy hydrate txn: {e}"))?;
@@ -990,16 +1172,99 @@ impl ConfigStore {
         Ok(report)
     }
 
+    fn apply_optional_platform_state(rows: &HashMap<String, String>, store: &ConfigStore) {
+        if let Some(raw) = rows.get(KEY_SYSTEM_GLOBAL_PAUSE) {
+            if let Ok(gp) = serde_json::from_str::<GlobalPauseState>(raw) {
+                store.set_global_pause(gp);
+            }
+        }
+        if let Some(raw) = rows.get(KEY_SYSTEM_DEFAULT_QUOTAS) {
+            if let Ok(dq) = serde_json::from_str::<DefaultQuotasConfig>(raw) {
+                store.set_default_quotas(dq);
+            }
+        }
+    }
+
     pub async fn bind_trusted_device(
         &self,
         pool: &SqlitePool,
         dev: TrustedDeviceConfig,
         seed_defaults: bool,
-    ) -> Result<TrustedDeviceConfig, AppError> {
+    ) -> Result<(TrustedDeviceConfig, String), AppError> {
         let mut tx = pool.begin().await?;
         let dev_json = serde_json::to_string_pretty(&dev)
             .map_err(|e| AppError::Internal(format!("序列化受信任设备配置失败: {e}")))?;
         let now_str = Utc::now().to_rfc3339();
+
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO users (id, display_name, role, status, created_at, updated_at)
+            VALUES (?1, 'Owner', 'owner', 'active', ?2, ?2)
+            "#,
+        )
+        .bind(OWNER_USER_ID)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE user_devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now_str)
+        .bind(OWNER_USER_ID)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut id_buf = [0u8; 8];
+        getrandom::getrandom(&mut id_buf).expect("OS RNG failure");
+        let dev_row_id = format!("dev_{}", hex::encode(id_buf));
+        let existing_dev_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM user_devices WHERE public_key = ?1 AND user_id = ?2 LIMIT 1",
+        )
+        .bind(&dev.public_key)
+        .bind(OWNER_USER_ID)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let active_dev_id = if let Some(eid) = existing_dev_id {
+            sqlx::query(
+                r#"
+                UPDATE user_devices
+                SET device_id = ?1, device_name = ?2, platform = ?3, app_version = ?4,
+                    bound_at = ?5, revoked_at = NULL
+                WHERE id = ?6
+                "#,
+            )
+            .bind(&dev.device_id)
+            .bind(&dev.device_name)
+            .bind(&dev.platform)
+            .bind(&dev.app_version)
+            .bind(&dev.bound_at)
+            .bind(&eid)
+            .execute(&mut *tx)
+            .await?;
+            eid
+        } else {
+            sqlx::query(
+                r#"
+                INSERT INTO user_devices (
+                    id, user_id, public_key, fingerprint, device_id, device_name,
+                    platform, app_version, bound_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+            )
+            .bind(&dev_row_id)
+            .bind(OWNER_USER_ID)
+            .bind(&dev.public_key)
+            .bind(&dev.fingerprint)
+            .bind(&dev.device_id)
+            .bind(&dev.device_name)
+            .bind(&dev.platform)
+            .bind(&dev.app_version)
+            .bind(&dev.bound_at)
+            .execute(&mut *tx)
+            .await?;
+            dev_row_id
+        };
 
         sqlx::query(
             r#"
@@ -1073,7 +1338,9 @@ impl ConfigStore {
             }
         }
 
-        sqlx::query("DELETE FROM auth_sessions")
+        // Scoped to Owner ONLY so PAIRING_MODE=1 recovery never disrupts Member sessions (ADR 0012).
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id = ?1")
+            .bind(OWNER_USER_ID)
             .execute(&mut *tx)
             .await?;
 
@@ -1088,17 +1355,26 @@ impl ConfigStore {
         } else {
             self.notify_reload();
         }
-        Ok(dev)
+        Ok((dev, active_dev_id))
     }
 
     pub async fn unbind_trusted_device(&self, pool: &SqlitePool) -> Result<String, AppError> {
+        let now_str = Utc::now().to_rfc3339();
         let mut tx = pool.begin().await?;
         sqlx::query("DELETE FROM runtime_configs WHERE key IN (?1, ?2)")
             .bind(KEY_AUTH_TRUSTED_DEVICE)
             .bind(KEY_AUTH_CREDENTIALS)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM auth_sessions")
+        sqlx::query(
+            "UPDATE user_devices SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+        )
+        .bind(&now_str)
+        .bind(OWNER_USER_ID)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM auth_sessions WHERE user_id = ?1")
+            .bind(OWNER_USER_ID)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;

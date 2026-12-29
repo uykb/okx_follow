@@ -1,7 +1,9 @@
+pub mod admin;
 pub mod analytics;
 pub mod auth;
 pub mod copytrade;
 pub mod martin;
+pub mod me;
 pub mod notifications;
 pub mod plugins;
 pub mod positions;
@@ -14,7 +16,7 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Query, State},
-    http::{header, HeaderName, HeaderValue, Method},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method},
     middleware,
     routing::get,
     Json, Router,
@@ -113,6 +115,7 @@ pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> 
 
 async fn health_check(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HealthQuery>,
 ) -> Json<Value> {
     let cfg = state.config.snapshot();
@@ -122,11 +125,42 @@ async fn health_check(
     let pairing_expires_at = pairing_window
         .as_ref()
         .and_then(|w| w.expires_at.map(|dt| dt.to_rfc3339()));
+    let release = system::effective_app_release_from_settings(&cfg);
+    let server_version = env!("CARGO_PKG_VERSION");
+
+    let is_owner = auth::lookup_valid_session(&state.pool, &headers)
+        .await
+        .map(|s| s.is_owner())
+        .unwrap_or(false);
+
+    if !is_owner {
+        return Json(json!({
+            "code": 0,
+            "msg": "success",
+            "status": "ok",
+            "boot_mode": boot_mode,
+            "pairing_open": pairing_open,
+            "pairing_expires_at": pairing_expires_at,
+            "server_version": server_version,
+            "min_app_version": release.min_app_version,
+            "latest_app_version": release.latest_app_version,
+            "release_url": release.release_url,
+            "data": {
+                "status": "ok",
+                "boot_mode": boot_mode,
+                "pairing_open": pairing_open,
+                "pairing_expires_at": pairing_expires_at,
+                "server_version": server_version,
+                "min_app_version": release.min_app_version,
+                "latest_app_version": release.latest_app_version,
+                "release_url": release.release_url,
+            },
+        }));
+    }
+
     let has_trusted_device = state.config.trusted_device().is_some();
     let pairing_mode_env_active = state.config.pairing_mode_env_active();
     let r2_status = state.r2_backup.status().await;
-    let release = system::effective_app_release_from_settings(&cfg);
-    let server_version = env!("CARGO_PKG_VERSION");
     let public_ip = if q.refresh_ip {
         resolve_server_public_ip(&state, true).await
     } else {
@@ -229,13 +263,21 @@ fn app_compression_layer() -> CompressionLayer<impl tower_http::compression::Pre
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(state.config.clone());
     let compression = app_compression_layer();
+    let owner_v1 = Router::new()
+        .merge(system::owner_router())
+        .merge(plugins::owner_router())
+        .merge(admin::router())
+        .route_layer(middleware::from_fn(auth::require_owner));
+
     let protected_v1 = Router::new()
         .merge(traders::router())
         .merge(positions::router())
         .merge(notifications::router())
         .merge(copytrade::router())
         .merge(martin::router())
-        .merge(system::router())
+        .merge(system::user_router())
+        .merge(me::router())
+        .merge(owner_v1)
         .merge(plugins::router())
         .merge(analytics::router())
         .merge(sentinels::router())

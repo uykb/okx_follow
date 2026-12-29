@@ -104,6 +104,16 @@ pub async fn compute_analytics_overview(
     metrics: &MetricsRegistry,
     days: i64,
 ) -> AnalyticsOverview {
+    compute_analytics_overview_for_user(pool, metrics, crate::config_store::OWNER_USER_ID, days)
+        .await
+}
+
+pub async fn compute_analytics_overview_for_user(
+    pool: &SqlitePool,
+    metrics: &MetricsRegistry,
+    user_id: &str,
+    days: i64,
+) -> AnalyticsOverview {
     let window_days = days.clamp(1, 365);
     let cutoff = Utc::now() - Duration::days(window_days);
     let gmt8 = FixedOffset::east_opt(8 * 3600).unwrap();
@@ -113,8 +123,10 @@ pub async fn compute_analytics_overview(
         SELECT binance_symbol, realized_pnl, closed_at
         FROM copy_trade_positions
         WHERE status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL
+          AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))
         "#,
     )
+    .bind(user_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -163,8 +175,10 @@ pub async fn compute_analytics_overview(
         SELECT binance_symbol, status, slippage_bps, created_at
         FROM copy_trade_orders
         WHERE is_deleted = 0
+          AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))
         "#,
     )
+    .bind(user_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -281,12 +295,29 @@ pub async fn compute_analytics_overview(
 }
 
 pub async fn compute_trader_scores(pool: &SqlitePool, days: i64) -> Vec<TraderScoreCard> {
+    compute_trader_scores_for_user(pool, crate::config_store::OWNER_USER_ID, days).await
+}
+
+pub async fn compute_trader_scores_for_user(
+    pool: &SqlitePool,
+    user_id: &str,
+    days: i64,
+) -> Vec<TraderScoreCard> {
     let window_days = days.clamp(1, 365);
     let cutoff = Utc::now() - Duration::days(window_days);
 
     let traders = sqlx::query(
-        "SELECT id, exchange, nick_name, unique_code FROM monitored_traders WHERE is_deleted = 0 ORDER BY id ASC",
+        r#"
+        SELECT t.id, t.exchange,
+               COALESCE(NULLIF(s.alias, ''), t.nick_name) AS nick_name,
+               t.unique_code
+        FROM trader_subscriptions s
+        INNER JOIN monitored_traders t ON t.id = s.trader_id
+        WHERE s.user_id = ?1 AND t.is_deleted = 0
+        ORDER BY t.id ASC
+        "#,
     )
+    .bind(user_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -299,9 +330,14 @@ pub async fn compute_trader_scores(pool: &SqlitePool, days: i64) -> Vec<TraderSc
         let unique_code: String = tr.get("unique_code");
 
         let open_positions: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0",
+            r#"
+            SELECT COUNT(*) FROM copy_trade_positions
+            WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0
+              AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))
+            "#,
         )
         .bind(trader_id)
+        .bind(user_id)
         .fetch_one(pool)
         .await
         .unwrap_or(0);
@@ -311,10 +347,12 @@ pub async fn compute_trader_scores(pool: &SqlitePool, days: i64) -> Vec<TraderSc
             SELECT realized_pnl, created_at, closed_at
             FROM copy_trade_positions
             WHERE trader_id = ?1 AND status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL
+              AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))
             ORDER BY closed_at ASC, id ASC
             "#,
         )
         .bind(trader_id)
+        .bind(user_id)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
@@ -358,9 +396,14 @@ pub async fn compute_trader_scores(pool: &SqlitePool, days: i64) -> Vec<TraderSc
         }
 
         let slip_rows = sqlx::query(
-            "SELECT slippage_bps, created_at FROM copy_trade_orders WHERE trader_id = ?1 AND is_deleted = 0 AND slippage_bps IS NOT NULL",
+            r#"
+            SELECT slippage_bps, created_at FROM copy_trade_orders
+            WHERE trader_id = ?1 AND is_deleted = 0 AND slippage_bps IS NOT NULL
+              AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))
+            "#,
         )
         .bind(trader_id)
+        .bind(user_id)
         .fetch_all(pool)
         .await
         .unwrap_or_default();

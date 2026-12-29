@@ -2,6 +2,7 @@ pub mod api;
 pub mod collectors;
 pub mod config;
 pub mod config_store;
+pub mod crypto;
 pub mod db;
 pub mod error;
 pub mod lifecycle;
@@ -50,6 +51,7 @@ use crate::{
         rules::CopyRuleEngine,
         sentinels::SentinelsService,
         sync::SyncService,
+        user_runtime::UserRuntimeManager,
     },
 };
 
@@ -90,6 +92,7 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub kline_hub: Arc<Mutex<HashMap<String, broadcast::Sender<Value>>>>,
     pub state_delta_tx: broadcast::Sender<StateDeltaEvent>,
+    pub user_runtimes: Arc<UserRuntimeManager>,
     pub shutdown_token: CancellationToken,
 }
 
@@ -99,12 +102,19 @@ impl AppState {
     }
 
     pub fn emit_state_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
-        let _ = self.state_delta_tx.send(StateDeltaEvent {
-            topic: topic.to_string(),
-            action: action.to_string(),
-            symbol: symbol.map(|s| s.to_string()),
-            ts: Utc::now().to_rfc3339(),
-        });
+        let _ = self.state_delta_tx.send(StateDeltaEvent::global(topic, action, symbol));
+    }
+
+    pub fn emit_user_state_delta(
+        &self,
+        user_id: &str,
+        topic: &str,
+        action: &str,
+        symbol: Option<&str>,
+    ) {
+        let _ = self
+            .state_delta_tx
+            .send(StateDeltaEvent::for_user(user_id, topic, action, symbol));
     }
 
     pub fn build(pool: SqlitePool, settings: Settings) -> Self {
@@ -123,7 +133,9 @@ impl AppState {
         let hyperliquid = Arc::new(HyperliquidAdapter::new(plugins.clone()));
         let binance_lead = Arc::new(BinanceLeadAdapter::new(pool.clone(), plugins.clone()));
         let user_stream = BinanceUserStreamHub::new();
-        let risk = Arc::new(RiskEngine::with_plugins(pool.clone(), plugins.clone()));
+        let risk = Arc::new(
+            RiskEngine::with_plugins(pool.clone(), plugins.clone()).with_config(config.clone()),
+        );
         let rules = Arc::new(CopyRuleEngine::new(pool.clone()));
         let metrics = Arc::new(MetricsRegistry::new());
         let (state_delta_tx, _) = broadcast::channel(256);
@@ -232,6 +244,7 @@ impl AppState {
             sync_service.clone(),
             plugins.clone(),
         ));
+        let user_runtimes = Arc::new(UserRuntimeManager::new(pool.clone(), config.clone()));
 
         Self {
             pool,
@@ -272,6 +285,7 @@ impl AppState {
             started_at: Utc::now(),
             kline_hub: Arc::new(Mutex::new(HashMap::new())),
             state_delta_tx,
+            user_runtimes,
             shutdown_token: CancellationToken::new(),
         }
     }

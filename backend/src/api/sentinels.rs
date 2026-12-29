@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Extension, Path, Query, State},
     routing::{delete, get},
     Json, Router,
 };
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
+    api::auth::AuthSession,
     error::AppError,
     models::ResponseEnvelope,
     services::sentinels::{FundingRadarSnapshot, PriceAlertRow},
@@ -25,11 +26,12 @@ struct ListPriceAlertsQuery {
 
 async fn list_price_alerts(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Query(q): Query<ListPriceAlertsQuery>,
 ) -> Result<Json<ResponseEnvelope<Vec<PriceAlertRow>>>, AppError> {
     let items = state
         .sentinels
-        .list_price_alerts(q.symbol.as_deref(), q.include_triggered)
+        .list_user_price_alerts(&session.user_id, q.symbol.as_deref(), q.include_triggered)
         .await?;
     Ok(Json(ResponseEnvelope::ok(items)))
 }
@@ -45,6 +47,7 @@ struct CreatePriceAlertDTO {
 
 async fn create_price_alert(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Json(payload): Json<CreatePriceAlertDTO>,
 ) -> Result<Json<ResponseEnvelope<PriceAlertRow>>, AppError> {
     let px_str = match &payload.target_price {
@@ -56,16 +59,26 @@ async fn create_price_alert(
         .map_err(|_| AppError::bad_request(42200, "target_price 格式错误"))?;
     let row = state
         .sentinels
-        .create_price_alert(&payload.symbol, &payload.condition, price, &payload.note)
+        .create_user_price_alert(
+            &session.user_id,
+            &payload.symbol,
+            &payload.condition,
+            price,
+            &payload.note,
+        )
         .await?;
     Ok(Json(ResponseEnvelope::ok(row)))
 }
 
 async fn delete_price_alert(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Path(id): Path<i64>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let deleted = state.sentinels.delete_price_alert(id).await?;
+    let deleted = state
+        .sentinels
+        .delete_user_price_alert(&session.user_id, id)
+        .await?;
     if !deleted {
         return Err(AppError::not_found("价格警报不存在"));
     }
