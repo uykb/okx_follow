@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use reqwest::{
@@ -835,6 +835,29 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 }
 
 const R2_WRITER_TAG: &str = "coinsent-backend";
+const R2_ROLLING_OVERLAP_WINDOW_SECS: i64 = 300;
+
+struct RemoteObjectMeta {
+    etag: String,
+    is_backend_writer: bool,
+    last_modified: Option<DateTime<Utc>>,
+}
+
+fn parse_http_last_modified(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    NaiveDateTime::parse_from_str(trimmed, "%a, %d %b %Y %H:%M:%S GMT")
+        .ok()
+        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+}
 
 pub struct R2BackupService {
     pool: SqlitePool,
@@ -844,6 +867,7 @@ pub struct R2BackupService {
     db_path: String,
     client: Client,
     boot_instant: Instant,
+    boot_utc: DateTime<Utc>,
     sync_lock: Mutex<()>,
     state: RwLock<SyncState>,
     notify: Notify,
@@ -877,6 +901,7 @@ impl R2BackupService {
             db_path,
             client: build_http_client(15),
             boot_instant: Instant::now(),
+            boot_utc: Utc::now(),
             sync_lock: Mutex::new(()),
             state: RwLock::new(initial_state),
             notify: Notify::new(),
@@ -885,6 +910,13 @@ impl R2BackupService {
 
     pub fn with_plugins(mut self, plugins: Arc<PluginRegistry>) -> Self {
         self.plugins = Some(plugins);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_boot_time(mut self, boot_utc: DateTime<Utc>, boot_instant: Instant) -> Self {
+        self.boot_utc = boot_utc;
+        self.boot_instant = boot_instant;
         self
     }
 
@@ -939,7 +971,11 @@ impl R2BackupService {
         }
     }
 
-    async fn head_remote_metadata(&self, cfg: &Settings, url: &Url) -> Option<(String, bool)> {
+    async fn head_remote_metadata(
+        &self,
+        cfg: &Settings,
+        url: &Url,
+    ) -> Option<RemoteObjectMeta> {
         let empty_sha = sha256_hex(&[]);
         let amz_date = current_amz_date();
         let headers = build_sigv4_headers(
@@ -973,7 +1009,16 @@ impl R2BackupService {
                 t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
             })
             .unwrap_or(false);
-        Some((etag, writer_matches || sha_looks_backend))
+        let last_modified = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_last_modified);
+        Some(RemoteObjectMeta {
+            etag,
+            is_backend_writer: writer_matches || sha_looks_backend,
+            last_modified,
+        })
     }
 
     pub async fn sync_if_needed(&self, force: bool, reason: &str) -> Result<bool, String> {
@@ -1179,28 +1224,38 @@ impl R2BackupService {
                     return Ok(true);
                 }
                 Ok(resp) if resp.status() == StatusCode::PRECONDITION_FAILED => {
-                    if !is_manual_force
-                        && !rolling_etag_refreshed
-                        && sync_count == 0
-                        && self.boot_instant.elapsed() <= Duration::from_secs(120)
-                    {
-                        if let Some((remote_etag, is_backend_writer)) =
-                            self.head_remote_metadata(&cfg, &url).await
-                        {
-                            if is_backend_writer
-                                && current_etag.as_deref() != Some(remote_etag.as_str())
+                    if !is_manual_force && !rolling_etag_refreshed && sync_count == 0 {
+                        if let Some(meta) = self.head_remote_metadata(&cfg, &url).await {
+                            let within_rolling_window = match meta.last_modified {
+                                Some(lm) => {
+                                    lm <= self.boot_utc
+                                        + chrono::Duration::seconds(R2_ROLLING_OVERLAP_WINDOW_SECS)
+                                }
+                                None => {
+                                    self.boot_instant.elapsed()
+                                        <= Duration::from_secs(
+                                            R2_ROLLING_OVERLAP_WINDOW_SECS as u64,
+                                        )
+                                }
+                            };
+                            if meta.is_backend_writer
+                                && within_rolling_window
+                                && current_etag.as_deref() != Some(meta.etag.as_str())
                             {
                                 tracing::info!(
                                     old_etag = ?current_etag,
-                                    new_etag = %remote_etag,
+                                    new_etag = %meta.etag,
+                                    remote_last_modified = ?meta.last_modified,
+                                    boot_utc = %self.boot_utc,
+                                    uptime_secs = self.boot_instant.elapsed().as_secs(),
                                     reason = %reason,
                                     "Refreshed R2 ETag after rolling-deploy overlap; retrying conditional PUT"
                                 );
                                 rolling_etag_refreshed = true;
-                                current_etag = Some(remote_etag.clone());
+                                current_etag = Some(meta.etag.clone());
                                 let mut st = self.state.write().await;
-                                st.last_etag = Some(remote_etag.clone());
-                                st.status.remote_etag = Some(remote_etag);
+                                st.last_etag = Some(meta.etag.clone());
+                                st.status.remote_etag = Some(meta.etag);
                                 continue;
                             }
                         }
@@ -1772,4 +1827,19 @@ fn parse_list_objects_xml(xml: &str) -> Vec<R2SnapshotVersion> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_http_last_modified_handles_imf_fixdate_and_rfc2822() {
+        let imf = parse_http_last_modified("Tue, 29 Dec 2026 14:21:15 GMT").unwrap();
+        let rfc2822 = parse_http_last_modified("Tue, 29 Dec 2026 14:21:15 +0000").unwrap();
+        assert_eq!(imf, rfc2822);
+        assert_eq!(imf.to_rfc3339(), "2026-12-29T14:21:15+00:00");
+        assert!(parse_http_last_modified("not-a-date").is_none());
+        assert!(parse_http_last_modified("").is_none());
+    }
 }

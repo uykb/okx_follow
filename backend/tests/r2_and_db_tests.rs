@@ -2175,3 +2175,209 @@ async fn test_r2_rolling_deploy_boot_overlap_recovers_while_external_412_still_h
     pool_b.close().await;
     pool_c.close().await;
 }
+
+#[tokio::test]
+async fn test_r2_delayed_first_sync_recovers_rolling_overlap_and_blocks_late_split_brain() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use chrono::{DateTime, Utc};
+    use okx_sentinel_backend::{
+        config_store::{upsert_pretty_config, ConfigStore},
+        services::{notifier::AppNotifier, r2_backup::R2BackupService},
+    };
+    use tokio::sync::RwLock as TokioRwLock;
+
+    #[derive(Clone)]
+    struct DelayedS3Obj {
+        bytes: Vec<u8>,
+        etag: String,
+        sha: Option<String>,
+        writer: Option<String>,
+        last_modified: Option<String>,
+    }
+
+    #[derive(Clone)]
+    struct DelayedS3 {
+        objects: Arc<TokioRwLock<std::collections::HashMap<String, DelayedS3Obj>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    async fn put_obj(
+        AxumState(s): AxumState<DelayedS3>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap) {
+        let mut guard = s.objects.write().await;
+        if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+            let cur = guard.get(&key).map(|o| o.etag.as_str()).unwrap_or("");
+            if cur != if_match {
+                return (StatusCode::PRECONDITION_FAILED, HeaderMap::new());
+            }
+        }
+        let n = s.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let etag = format!("\"etag-{n}\"");
+        let sha = headers
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_string());
+        let writer = headers
+            .get("x-amz-meta-writer")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_string());
+        let lm = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        guard.insert(
+            key,
+            DelayedS3Obj {
+                bytes: body.to_vec(),
+                etag: etag.clone(),
+                sha,
+                writer,
+                last_modified: Some(lm),
+            },
+        );
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert("etag", etag.parse().unwrap());
+        (StatusCode::OK, resp_h)
+    }
+
+    async fn get_obj(
+        AxumState(s): AxumState<DelayedS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let guard = s.objects.read().await;
+        match guard.get(&key) {
+            Some(obj) => {
+                let mut h = HeaderMap::new();
+                h.insert("etag", obj.etag.parse().unwrap());
+                if let Some(ref sh) = obj.sha {
+                    h.insert("x-amz-meta-sha256", sh.parse().unwrap());
+                }
+                if let Some(ref w) = obj.writer {
+                    h.insert("x-amz-meta-writer", w.parse().unwrap());
+                }
+                if let Some(ref lm) = obj.last_modified {
+                    h.insert("last-modified", lm.parse().unwrap());
+                }
+                (StatusCode::OK, h, obj.bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    let fmt_http_date = |dt: DateTime<Utc>| dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+
+    let s3 = DelayedS3 {
+        objects: Arc::new(TokioRwLock::new(std::collections::HashMap::new())),
+        seq: Arc::new(AtomicUsize::new(0)),
+    };
+    let s3_app = Router::new()
+        .route("/*key", put(put_obj).get(get_obj).head(get_obj))
+        .with_state(s3.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, s3_app).await.unwrap();
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let boot_utc = Utc::now() - chrono::Duration::seconds(3600);
+    let boot_instant = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(3600))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let make_svc = |name: &str| {
+        let endpoint = endpoint.clone();
+        let db_path = tmp_dir.path().join(name);
+        let db_url = format!("sqlite://{}", db_path.to_string_lossy());
+        async move {
+            let pool = create_pool(&db_url).await.unwrap();
+            let mut s = test_settings(&db_url);
+            s.r2_endpoint = endpoint;
+            s.r2_bucket = "bucket".to_string();
+            s.r2_access_key_id = "ak".to_string();
+            s.r2_secret_access_key = "sk".to_string();
+            s.r2_region = "auto".to_string();
+            s.r2_object_key = "okx-sentinel/app.db".to_string();
+            let cfg = Arc::new(ConfigStore::from_settings(s));
+            cfg.set_boot_mode(okx_sentinel_backend::config_store::BootMode::Ready);
+            let svc = R2BackupService::with_config(
+                pool.clone(),
+                cfg,
+                Some(Arc::new(AppNotifier::default())),
+            )
+            .with_boot_time(boot_utc, boot_instant);
+            (pool, svc)
+        }
+    };
+
+    // Case 1: Delayed first sync (1h after boot) recovers when remote writer is backend within boot_utc + 300s
+    let (pool_1, svc_1) = make_svc("case1.db").await;
+    s3.objects.write().await.insert(
+        "bucket/okx-sentinel/app.db".to_string(),
+        DelayedS3Obj {
+            bytes: vec![0u8; 4096],
+            etag: "\"etag-old-shutdown\"".to_string(),
+            sha: Some("a".repeat(64)),
+            writer: Some("coinsent-backend".to_string()),
+            last_modified: Some(fmt_http_date(boot_utc + chrono::Duration::seconds(15))),
+        },
+    );
+    svc_1.set_remote_etag(Some("\"etag-boot\"".to_string())).await;
+    upsert_pretty_config(&pool_1, "test.case", &json!({ "c": 1 }), false, "t1")
+        .await
+        .unwrap();
+    assert!(svc_1.sync_if_needed(false, "stale_age").await.unwrap());
+    assert!(!svc_1.status().await.conflict_detected);
+    assert_eq!(svc_1.status().await.remote_etag.as_deref(), Some("\"etag-1\""));
+
+    // Case 2: Late split-brain backend writer (>300s after boot_utc) MUST fail closed with 412
+    let (pool_2, svc_2) = make_svc("case2.db").await;
+    s3.objects.write().await.insert(
+        "bucket/okx-sentinel/app.db".to_string(),
+        DelayedS3Obj {
+            bytes: vec![0u8; 4096],
+            etag: "\"etag-split-brain\"".to_string(),
+            sha: Some("b".repeat(64)),
+            writer: Some("coinsent-backend".to_string()),
+            last_modified: Some(fmt_http_date(boot_utc + chrono::Duration::seconds(1800))),
+        },
+    );
+    svc_2.set_remote_etag(Some("\"etag-boot\"".to_string())).await;
+    upsert_pretty_config(&pool_2, "test.case", &json!({ "c": 2 }), false, "t2")
+        .await
+        .unwrap();
+    let err_2 = svc_2.sync_if_needed(false, "stale_age").await.unwrap_err();
+    assert!(err_2.contains("412"), "expected 412 for late split-brain writer, got: {err_2}");
+    assert!(svc_2.status().await.conflict_detected);
+
+    // Case 3: External manual edit within overlap window (no backend metadata) MUST still halt with 412
+    let (pool_3, svc_3) = make_svc("case3.db").await;
+    s3.objects.write().await.insert(
+        "bucket/okx-sentinel/app.db".to_string(),
+        DelayedS3Obj {
+            bytes: vec![0u8; 4096],
+            etag: "\"etag-manual\"".to_string(),
+            sha: None,
+            writer: None,
+            last_modified: Some(fmt_http_date(boot_utc + chrono::Duration::seconds(15))),
+        },
+    );
+    svc_3.set_remote_etag(Some("\"etag-boot\"".to_string())).await;
+    upsert_pretty_config(&pool_3, "test.case", &json!({ "c": 3 }), false, "t3")
+        .await
+        .unwrap();
+    let err_3 = svc_3.sync_if_needed(false, "stale_age").await.unwrap_err();
+    assert!(err_3.contains("412"), "expected 412 for external edit, got: {err_3}");
+    assert!(svc_3.status().await.conflict_detected);
+
+    pool_1.close().await;
+    pool_2.close().await;
+    pool_3.close().await;
+}
