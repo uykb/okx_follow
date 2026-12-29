@@ -409,6 +409,114 @@ async fn test_exchange_credential_encryption_and_409_collision_guard() {
         .unwrap();
     assert_eq!(bob_ok.status(), StatusCode::OK);
 
+    // Hyperliquid credential encryption, signer derivation, 409 guard, and live /info test
+    const TEST_PK_1: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const TEST_SIGNER_1: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+    const TEST_WALLET_1: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+
+    let hl_stub = axum::Router::new().route(
+        "/info",
+        axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+            match body["type"].as_str().unwrap_or("") {
+                "clearinghouseState" => axum::Json(json!({
+                    "marginSummary": { "accountValue": "12345.67" },
+                    "assetPositions": []
+                })),
+                "extraAgents" => axum::Json(json!([
+                    { "name": "coinsent", "address": TEST_SIGNER_1 }
+                ])),
+                _ => axum::Json(json!({})),
+            }
+        }),
+    );
+    let hl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hl_info_url = format!("http://{}/info", hl_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(hl_listener, hl_stub).await;
+    });
+
+    let hl_save = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_hyperliquid": {
+                            "wallet_address": TEST_WALLET_1,
+                            "private_key": TEST_PK_1,
+                            "info_url": hl_info_url
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hl_save.status(), StatusCode::OK);
+    let hl_save_json: Value =
+        serde_json::from_slice(&hl_save.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hl_save_json["data"]["exchange_hyperliquid"]["configured"], true);
+    assert_eq!(hl_save_json["data"]["exchange_hyperliquid"]["signer_address"], TEST_SIGNER_1);
+    assert!(!hl_save_json.to_string().contains("ac0974bec39a"));
+
+    let raw_db_hl: String = sqlx::query_scalar(
+        "SELECT value_json FROM user_configs WHERE user_id = ?1 AND key = 'exchange.hyperliquid'",
+    )
+    .bind(&alice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(raw_db_hl.contains("enc:v1:"));
+    assert!(!raw_db_hl.contains("ac0974bec39a"));
+
+    let bob_hl_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/credentials")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_hyperliquid": {
+                            "wallet_address": TEST_WALLET_1,
+                            "private_key": "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_hl_conflict.status(), StatusCode::CONFLICT);
+
+    let hl_test = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/me/credentials/test-exchange")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hl_test.status(), StatusCode::OK);
+    let hl_test_json: Value =
+        serde_json::from_slice(&hl_test.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hl_test_json["data"]["hyperliquid"]["ok"], true);
+    assert_eq!(hl_test_json["data"]["hyperliquid"]["agent_authorized"], true);
+    assert_eq!(hl_test_json["data"]["hyperliquid"]["account_value_usd"], "12345.67");
+
     pool.close().await;
 }
 

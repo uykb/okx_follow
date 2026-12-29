@@ -555,12 +555,23 @@ fn is_rate_limit_error(err: &AppError) -> bool {
         || s.contains("429 Too Many Requests")
 }
 
+pub fn parse_lead_margin_balance(detail: &Value) -> Option<Decimal> {
+    // Strictly use lead trader's own marginBalance; NEVER fall back to follower AUM (`aum`).
+    let val = parse_dec(detail.get("marginBalance"));
+    if val > Decimal::ZERO {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 pub struct BinanceLeadAdapter {
     pool: SqlitePool,
     http: reqwest::Client,
     plugins: Arc<PluginRegistry>,
     override_base_url: Option<String>,
     poll_cache: Mutex<HashMap<String, PortfolioPollCache>>,
+    equity_cache: tokio::sync::RwLock<HashMap<String, (i64, Decimal)>>,
 }
 
 impl BinanceLeadAdapter {
@@ -577,7 +588,58 @@ impl BinanceLeadAdapter {
             plugins,
             override_base_url: None,
             poll_cache: Mutex::new(HashMap::new()),
+            equity_cache: tokio::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    pub async fn seed_equity_cache(&self, portfolio_id: &str, equity_usd: Decimal) {
+        let key = extract_portfolio_id(portfolio_id).unwrap_or_else(|| portfolio_id.trim().to_string());
+        if !key.is_empty() && equity_usd > Decimal::ZERO {
+            self.equity_cache
+                .write()
+                .await
+                .insert(key, (Utc::now().timestamp(), equity_usd));
+        }
+    }
+
+    pub async fn get_cached_equity(&self, portfolio_id: &str) -> Option<Decimal> {
+        let key = extract_portfolio_id(portfolio_id).unwrap_or_else(|| portfolio_id.trim().to_string());
+        let now = Utc::now().timestamp();
+        let guard = self.equity_cache.read().await;
+        let (ts, eq) = guard.get(&key).copied()?;
+        if now - ts <= 600 && eq > Decimal::ZERO {
+            Some(eq)
+        } else {
+            None
+        }
+    }
+
+    pub async fn get_all_cached_equities(&self) -> HashMap<String, Decimal> {
+        let now = Utc::now().timestamp();
+        self.equity_cache
+            .read()
+            .await
+            .iter()
+            .filter(|(_, (ts, eq))| now - *ts <= 600 && *eq > Decimal::ZERO)
+            .map(|(k, (_, eq))| (k.clone(), *eq))
+            .collect()
+    }
+
+    pub async fn get_or_fetch_equity(&self, raw_portfolio_id: &str) -> Option<Decimal> {
+        let portfolio_id = extract_portfolio_id(raw_portfolio_id)?;
+        if let Some(cached) = self.get_cached_equity(&portfolio_id).await {
+            return Some(cached);
+        }
+        let detail = self
+            .get_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail",
+                &[("portfolioId", &portfolio_id)],
+            )
+            .await
+            .ok()?;
+        let eq = parse_lead_margin_balance(&detail)?;
+        self.seed_equity_cache(&portfolio_id, eq).await;
+        Some(eq)
     }
 
     pub async fn invalidate_poll_cache(&self, portfolio_id: &str) {
@@ -743,6 +805,9 @@ impl BinanceLeadAdapter {
             .await
         {
             Ok(data) if data.is_object() => {
+                if let Some(eq) = parse_lead_margin_balance(&data) {
+                    self.seed_equity_cache(&portfolio_id, eq).await;
+                }
                 let nick = data
                     .get("nickname")
                     .or_else(|| data.get("nickName"))
@@ -933,6 +998,9 @@ impl BinanceLeadAdapter {
             .get("positionShow")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        if let Some(eq) = parse_lead_margin_balance(&detail) {
+            self.seed_equity_cache(&portfolio_id, eq).await;
+        }
         let last_trade_ms = parse_i64(detail.get("lastTradeTime"));
 
         let use_shadow = match mode {
@@ -1267,6 +1335,25 @@ mod tests {
         assert_eq!(parsed[0].pos_side, "short");
         assert_eq!(parsed[0].margin_mode, "isolated");
         assert_eq!(parsed[0].raw_data["pos"], "5000");
+    }
+
+    #[test]
+    fn test_parse_lead_margin_balance_ignores_aum() {
+        let with_aum_only = json!({ "aum": "3500000.00", "positionShow": true });
+        assert_eq!(parse_lead_margin_balance(&with_aum_only), None);
+
+        let with_both = json!({
+            "aum": "3500000.00",
+            "marginBalance": "12450.75",
+            "positionShow": true
+        });
+        assert_eq!(
+            parse_lead_margin_balance(&with_both),
+            Some(Decimal::from_str("12450.75").unwrap())
+        );
+
+        let zero_bal = json!({ "marginBalance": "0" });
+        assert_eq!(parse_lead_margin_balance(&zero_bal), None);
     }
 
     #[test]

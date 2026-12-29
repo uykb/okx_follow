@@ -29,6 +29,9 @@ thiserror = "2"
 getrandom = "0.2"
 ring = "0.17"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+k256 = { version = "0.13", features = ["ecdsa"] }
+sha3 = "0.10"
+rmp-serde = "1"
 
 [dev-dependencies]
 tempfile = "3"

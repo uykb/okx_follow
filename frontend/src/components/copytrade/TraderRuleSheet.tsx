@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { Trader, TraderCopyRule } from "@/types";
+import { BelowMinAction, CopySizingMode, LeverageMode, Trader, TraderCopyRule } from "@/types";
+import { formatSizingPreview } from "@/lib/copySizing";
 import { BottomSheet } from "@/components/BottomSheet";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -19,6 +20,17 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
   const [isTarget, setIsTarget] = useState(false);
   const [enabled, setEnabled] = useState(false);
   const [multInput, setMultInput] = useState("");
+  const [sizingModeInput, setSizingModeInput] = useState<"" | CopySizingMode>("");
+  const [copyRatioInput, setCopyRatioInput] = useState("");
+  const [fixedNotionalInput, setFixedNotionalInput] = useState("");
+  const [maxNotionalInput, setMaxNotionalInput] = useState("");
+  const [belowMinInput, setBelowMinInput] = useState<"" | BelowMinAction>("");
+  const [leverageModeInput, setLeverageModeInput] = useState<"" | LeverageMode>("");
+  const [fixedLevInput, setFixedLevInput] = useState("");
+  const [investAmountInput, setInvestAmountInput] = useState("");
+  const [refEquityInput, setRefEquityInput] = useState("");
+  const [smartScaleInput, setSmartScaleInput] = useState("");
+  const [traderStopLossUsdInput, setTraderStopLossUsdInput] = useState("");
   const [dirInput, setDirInput] = useState("");
   const [reverseCopy, setReverseCopy] = useState(false);
   const [tpInput, setTpInput] = useState("");
@@ -35,6 +47,37 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
       setMultInput(
         effectiveRule.notional_multiplier != null ? String(effectiveRule.notional_multiplier) : ""
       );
+      setSizingModeInput(effectiveRule.sizing_mode || "");
+      setCopyRatioInput(effectiveRule.copy_ratio != null ? String(effectiveRule.copy_ratio) : "");
+      setFixedNotionalInput(
+        effectiveRule.fixed_notional_usd != null ? String(effectiveRule.fixed_notional_usd) : ""
+      );
+      setMaxNotionalInput(
+        effectiveRule.max_order_notional_usd != null
+          ? String(effectiveRule.max_order_notional_usd)
+          : ""
+      );
+      setBelowMinInput(effectiveRule.below_min_action || "");
+      setLeverageModeInput(effectiveRule.leverage_mode || "");
+      setFixedLevInput(
+        effectiveRule.fixed_leverage != null ? String(effectiveRule.fixed_leverage) : ""
+      );
+      setInvestAmountInput(
+        effectiveRule.invest_amount_usd != null ? String(effectiveRule.invest_amount_usd) : ""
+      );
+      setRefEquityInput(
+        effectiveRule.trader_ref_equity_usd != null
+          ? String(effectiveRule.trader_ref_equity_usd)
+          : ""
+      );
+      setSmartScaleInput(
+        effectiveRule.smart_scale != null ? String(effectiveRule.smart_scale) : ""
+      );
+      setTraderStopLossUsdInput(
+        effectiveRule.trader_stop_loss_usd != null
+          ? String(effectiveRule.trader_stop_loss_usd)
+          : ""
+      );
       setDirInput(effectiveRule.direction_filter || "");
       setReverseCopy(effectiveRule.reverse_copy);
       setTpInput(
@@ -46,6 +89,17 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
     } else {
       setEnabled(false);
       setMultInput("");
+      setSizingModeInput("");
+      setCopyRatioInput("");
+      setFixedNotionalInput("");
+      setMaxNotionalInput("");
+      setBelowMinInput("");
+      setLeverageModeInput("");
+      setFixedLevInput("");
+      setInvestAmountInput("");
+      setRefEquityInput("");
+      setSmartScaleInput("");
+      setTraderStopLossUsdInput("");
       setDirInput("");
       setReverseCopy(false);
       setTpInput("");
@@ -121,6 +175,20 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
       trader_id: trader.id,
       enabled,
       notional_multiplier: parseOptNum(multInput),
+      sizing_mode: sizingModeInput || null,
+      copy_ratio: parseOptNum(copyRatioInput),
+      fixed_notional_usd: parseOptNum(fixedNotionalInput),
+      max_order_notional_usd: parseOptNum(maxNotionalInput),
+      below_min_action: belowMinInput || null,
+      leverage_mode: leverageModeInput || null,
+      fixed_leverage:
+        leverageModeInput === "FIXED" && parseOptNum(fixedLevInput) != null
+          ? Math.round(parseOptNum(fixedLevInput)!)
+          : null,
+      invest_amount_usd: parseOptNum(investAmountInput),
+      trader_ref_equity_usd: parseOptNum(refEquityInput),
+      smart_scale: parseOptNum(smartScaleInput),
+      trader_stop_loss_usd: parseOptNum(traderStopLossUsdInput),
       direction_filter: dirInput || null,
       reverse_copy: reverseCopy,
       take_profit_pct: parseOptNum(tpInput),
@@ -155,33 +223,201 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
           />
         </div>
 
+        {trader.detected_equity_usd && (
+          <div className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-surface-subtle border border-surface-border text-[11px]">
+            <span className="text-gray-500">交易员实时权益</span>
+            <span className="font-mono font-semibold text-gray-900 dark:text-white">
+              {Number(trader.detected_equity_usd).toLocaleString("en-US", {
+                maximumFractionDigits: 2,
+              })}{" "}
+              U
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-2 gap-2">
           <div className="space-y-1">
-            <label className="text-[11px] text-gray-500">倍率</label>
+            <label className="text-[11px] text-gray-500">仓位模式</label>
+            <GlassSelect
+              size="sm"
+              value={sizingModeInput}
+              options={[
+                { value: "", label: "全局默认" },
+                { value: "smart_ratio", label: "智能跟单" },
+                { value: "proportional", label: "等比跟单" },
+                { value: "fixed_notional", label: "固定金额" },
+                { value: "min_notional_mult", label: "最小额倍率" },
+              ]}
+              onChange={(val) => setSizingModeInput(val as "" | CopySizingMode)}
+              ariaLabel="仓位模式"
+            />
+          </div>
+          {sizingModeInput === "smart_ratio" && (
+            <>
+              <div className="space-y-1">
+                <label className="text-[11px] text-gray-500">跟单投资额 (U)</label>
+                <input
+                  type="number"
+                  step="50"
+                  placeholder="默认"
+                  value={investAmountInput}
+                  onChange={(e) => setInvestAmountInput(e.target.value)}
+                  className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-gray-500">风险系数 (x)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0.1"
+                  max="10"
+                  placeholder="1"
+                  value={smartScaleInput}
+                  onChange={(e) => setSmartScaleInput(e.target.value)}
+                  className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-gray-500">参考权益 (U)</label>
+                <input
+                  type="number"
+                  step="100"
+                  placeholder={trader.exchange === "okx" ? "OKX 必填" : "留空自动"}
+                  value={refEquityInput}
+                  onChange={(e) => setRefEquityInput(e.target.value)}
+                  className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+                />
+              </div>
+            </>
+          )}
+          {sizingModeInput === "proportional" && (
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500">等比系数</label>
+              <input
+                type="number"
+                step="0.01"
+                placeholder="默认"
+                value={copyRatioInput}
+                onChange={(e) => setCopyRatioInput(e.target.value)}
+                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+              />
+            </div>
+          )}
+          {sizingModeInput === "fixed_notional" && (
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500">固定名义 (U)</label>
+              <input
+                type="number"
+                step="10"
+                placeholder="默认"
+                value={fixedNotionalInput}
+                onChange={(e) => setFixedNotionalInput(e.target.value)}
+                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+              />
+            </div>
+          )}
+          {(sizingModeInput === "" || sizingModeInput === "min_notional_mult") && (
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500">倍率</label>
+              <input
+                type="number"
+                step="0.5"
+                placeholder="默认"
+                value={multInput}
+                onChange={(e) => setMultInput(e.target.value)}
+                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+              />
+            </div>
+          )}
+          <div className="space-y-1">
+            <label className="text-[11px] text-gray-500">单笔上限 (U)</label>
             <input
               type="number"
-              step="0.5"
-              placeholder="默认"
-              value={multInput}
-              onChange={(e) => setMultInput(e.target.value)}
+              step="10"
+              placeholder="全局默认"
+              value={maxNotionalInput}
+              onChange={(e) => setMaxNotionalInput(e.target.value)}
               className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
             />
           </div>
           <div className="space-y-1">
-            <label className="text-[11px] text-gray-500">方向</label>
+            <label className="text-[11px] text-gray-500">低于最小额</label>
             <GlassSelect
               size="sm"
-              value={dirInput}
+              value={belowMinInput}
               options={[
                 { value: "", label: "全局默认" },
-                { value: "BOTH", label: "双向" },
-                { value: "LONG_ONLY", label: "仅多" },
-                { value: "SHORT_ONLY", label: "仅空" },
+                { value: "SKIP", label: "跳过" },
+                { value: "CLAMP_MIN", label: "补齐最小额" },
               ]}
-              onChange={(val) => setDirInput(val)}
-              ariaLabel="方向过滤"
+              onChange={(val) => setBelowMinInput(val as "" | BelowMinAction)}
+              ariaLabel="低于最小额策略"
             />
           </div>
+          <div className="space-y-1">
+            <label className="text-[11px] text-gray-500">杠杆策略</label>
+            <GlassSelect
+              size="sm"
+              value={leverageModeInput}
+              options={[
+                { value: "", label: "全局默认" },
+                { value: "FOLLOW_TRADER", label: "跟随交易员" },
+                { value: "MAX_CAP", label: "最大杠杆上限" },
+                { value: "FIXED", label: "固定杠杆" },
+              ]}
+              onChange={(val) => setLeverageModeInput(val as "" | LeverageMode)}
+              ariaLabel="杠杆策略"
+            />
+          </div>
+          {leverageModeInput === "FIXED" ? (
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500">固定杠杆 (x)</label>
+              <input
+                type="number"
+                step="1"
+                min="1"
+                max="125"
+                placeholder="10"
+                value={fixedLevInput}
+                onChange={(e) => setFixedLevInput(e.target.value)}
+                className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+              />
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <label className="text-[11px] text-gray-500">方向</label>
+              <GlassSelect
+                size="sm"
+                value={dirInput}
+                options={[
+                  { value: "", label: "全局默认" },
+                  { value: "BOTH", label: "双向" },
+                  { value: "LONG_ONLY", label: "仅多" },
+                  { value: "SHORT_ONLY", label: "仅空" },
+                ]}
+                onChange={(val) => setDirInput(val)}
+                ariaLabel="方向过滤"
+              />
+            </div>
+          )}
+          {leverageModeInput === "FIXED" && (
+            <div className="col-span-2 space-y-1">
+              <label className="text-[11px] text-gray-500">方向</label>
+              <GlassSelect
+                size="sm"
+                value={dirInput}
+                options={[
+                  { value: "", label: "全局默认" },
+                  { value: "BOTH", label: "双向" },
+                  { value: "LONG_ONLY", label: "仅多" },
+                  { value: "SHORT_ONLY", label: "仅空" },
+                ]}
+                onChange={(val) => setDirInput(val)}
+                ariaLabel="方向过滤"
+              />
+            </div>
+          )}
           <div className="space-y-1">
             <label className="text-[11px] text-gray-500">本地止盈 (%)</label>
             <input
@@ -214,6 +450,17 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
               className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
             />
           </div>
+          <div className="space-y-1">
+            <label className="text-[11px] text-gray-500">跟单总止损 (U)</label>
+            <input
+              type="number"
+              step="10"
+              placeholder="关闭"
+              value={traderStopLossUsdInput}
+              onChange={(e) => setTraderStopLossUsdInput(e.target.value)}
+              className="w-full h-8 px-2 rounded-lg border border-surface-border bg-surface font-mono"
+            />
+          </div>
           <div className="col-span-2 space-y-1">
             <label className="text-[11px] text-gray-500">黑名单币种</label>
             <input
@@ -225,6 +472,22 @@ export function TraderRuleSheet({ open, onClose, trader, rule }: TraderRuleSheet
             />
           </div>
         </div>
+
+        {sizingModeInput !== "" && (
+          <div className="px-2.5 py-2 rounded-lg bg-surface-subtle border border-surface-border font-mono text-[11px] text-gray-700 dark:text-gray-200">
+            {formatSizingPreview({
+              sizingMode: sizingModeInput,
+              copyRatio: copyRatioInput,
+              fixedNotionalUsd: fixedNotionalInput,
+              notionalMultiplier: multInput,
+              investAmountUsd: investAmountInput,
+              smartScale: smartScaleInput,
+              traderEquityUsd: refEquityInput || trader.detected_equity_usd,
+              maxOrderNotionalUsd: maxNotionalInput,
+              belowMinAction: belowMinInput,
+            })}
+          </div>
+        )}
 
         <div className="flex items-center justify-between pt-2 border-t border-surface-border">
           <div className="flex items-center gap-2">

@@ -7,7 +7,7 @@ use sqlx::{Row, SqlitePool};
 pub const BASELINE_VERSION: i64 = 1;
 pub const BASELINE_NAME: &str = "0001_initial_baseline";
 pub const BASELINE_SQL: &str = "-- v1 baseline managed idempotently by db::init_schema";
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 const V2_MULTI_USER_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -238,16 +238,45 @@ WHERE is_deleted = 0
   AND EXISTS (SELECT 1 FROM users WHERE id = 'owner');
 "#;
 
+const V3_COPY_SIZING_SQL: &str = r#"
+ALTER TABLE trader_copy_rules ADD COLUMN sizing_mode VARCHAR(32) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN copy_ratio NUMERIC(12, 6) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN fixed_notional_usd NUMERIC(24, 8) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN max_order_notional_usd NUMERIC(24, 8) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN below_min_action VARCHAR(16) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN leverage_mode VARCHAR(16) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN fixed_leverage INTEGER NULL;
+"#;
+
+const V4_SMART_COPY_SQL: &str = r#"
+ALTER TABLE trader_copy_rules ADD COLUMN invest_amount_usd NUMERIC(24, 8) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN trader_ref_equity_usd NUMERIC(24, 8) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN smart_scale NUMERIC(10, 4) NULL;
+ALTER TABLE trader_copy_rules ADD COLUMN trader_stop_loss_usd NUMERIC(24, 8) NULL;
+"#;
+
 /// Registered incremental schema migrations (`version > 1`), executed in ascending version order.
 ///
 /// The v1 baseline schema itself remains managed idempotently by `db::init_schema` so legacy
 /// production `app.db` files and Cloudflare R2 snapshots without `schema_migrations` bootstrap
 /// with zero errors.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 2,
-    name: "0002_multi_user_foundation",
-    sql: V2_MULTI_USER_SQL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 2,
+        name: "0002_multi_user_foundation",
+        sql: V2_MULTI_USER_SQL,
+    },
+    Migration {
+        version: 3,
+        name: "0003_copy_sizing_and_leverage",
+        sql: V3_COPY_SIZING_SQL,
+    },
+    Migration {
+        version: 4,
+        name: "0004_smart_copy_fields",
+        sql: V4_SMART_COPY_SQL,
+    },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Migration {
@@ -502,12 +531,16 @@ mod tests {
         assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         let first = list_applied_migrations(&pool).await.expect("list first");
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), 4);
         assert_eq!(first[0].version, BASELINE_VERSION);
         assert_eq!(first[0].name, BASELINE_NAME);
         assert_eq!(first[0].checksum, compute_migration_checksum(BASELINE_SQL));
         assert_eq!(first[1].version, 2);
         assert_eq!(first[1].name, "0002_multi_user_foundation");
+        assert_eq!(first[2].version, 3);
+        assert_eq!(first[2].name, "0003_copy_sizing_and_leverage");
+        assert_eq!(first[3].version, 4);
+        assert_eq!(first[3].name, "0004_smart_copy_fields");
 
         // Repeated init_schema must be completely idempotent and preserve migration metadata.
         init_schema(&pool).await.expect("second init_schema");
@@ -585,6 +618,17 @@ mod tests {
         assert!(column_exists(&raw_pool, "monitored_traders", "slot_no").await);
         assert!(column_exists(&raw_pool, "copy_trade_positions", "tp_pct").await);
         assert!(column_exists(&raw_pool, "copy_trade_positions", "sl_pct").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "sizing_mode").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "copy_ratio").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "fixed_notional_usd").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "max_order_notional_usd").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "below_min_action").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "leverage_mode").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "fixed_leverage").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "invest_amount_usd").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "trader_ref_equity_usd").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "smart_scale").await);
+        assert!(column_exists(&raw_pool, "trader_copy_rules", "trader_stop_loss_usd").await);
         assert_eq!(
             get_schema_version(&raw_pool).await.expect("version"),
             LATEST_SCHEMA_VERSION
@@ -744,7 +788,7 @@ mod tests {
 
         let applied = list_applied_migrations(&pool).await.expect("applied list");
         let versions: Vec<i64> = applied.into_iter().map(|m| m.version).collect();
-        assert_eq!(versions, vec![1, 2, 100]);
+        assert_eq!(versions, vec![1, 2, 3, 4, 100]);
     }
 
     #[tokio::test]

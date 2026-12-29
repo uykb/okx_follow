@@ -23,7 +23,7 @@ use crate::{
         mask_secret, upsert_pretty_config, AppReleaseRuntimeConfig, ConfigStore,
         CopyTradeStrategyConfig, ExchangeBinanceConfig, ExchangeOkxConfig, PollingRuntimeConfig,
         SecurityHttpConfig, KEY_APP_RELEASE, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE,
-        KEY_EXCHANGE_OKX, KEY_POLLING, KEY_SECURITY_HTTP,
+        KEY_EXCHANGE_HYPERLIQUID, KEY_EXCHANGE_OKX, KEY_POLLING, KEY_SECURITY_HTTP,
     },
     error::AppError,
     models::ResponseEnvelope,
@@ -717,6 +717,13 @@ async fn build_system_config_response(state: &AppState) -> Value {
         && !cfg.okx_secret_key.is_empty()
         && !cfg.okx_passphrase.is_empty();
     let has_binance = !cfg.binance_api_key.is_empty() && !cfg.binance_secret_key.is_empty();
+    let has_hl = !cfg.hyperliquid_private_key.is_empty();
+    let hl_signer = if has_hl {
+        crate::collectors::hyperliquid::derive_eth_address(&cfg.hyperliquid_private_key)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let caps_str = format_symbol_caps(&cfg.binance_symbol_leverage_caps);
 
     json!({
@@ -735,11 +742,29 @@ async fn build_system_config_response(state: &AppState) -> Value {
             "api_key_masked": mask_secret(&cfg.binance_api_key),
             "futures_base_url": cfg.binance_futures_base_url,
         },
+        "exchange_hyperliquid": {
+            "has_credentials": has_hl,
+            "private_key_masked": mask_secret(&cfg.hyperliquid_private_key),
+            "wallet_address": cfg.hyperliquid_wallet_address,
+            "signer_address": hl_signer,
+            "vault_address": cfg.hyperliquid_vault_address,
+            "exchange_url": cfg.hyperliquid_exchange_url,
+            "info_url": cfg.hyperliquid_info_url,
+        },
         "copytrade_strategy": {
             "enabled": cfg.binance_copy_trade_enabled,
             "target_trader_codes": cfg.binance_target_trader_codes,
             "notional_multiplier": cfg.binance_notional_multiplier,
             "margin_type": cfg.binance_margin_type,
+            "sizing_mode": cfg.copy_sizing_mode,
+            "fixed_notional_usd": cfg.copy_fixed_notional_usd,
+            "copy_ratio": cfg.copy_ratio,
+            "max_order_notional_usd": cfg.copy_max_order_notional_usd,
+            "below_min_action": cfg.copy_below_min_action,
+            "leverage_mode": cfg.copy_leverage_mode,
+            "fixed_leverage": cfg.copy_fixed_leverage,
+            "invest_amount_usd": cfg.copy_invest_amount_usd,
+            "smart_scale": cfg.copy_smart_scale,
             "max_open_age_sec": cfg.binance_max_open_age_sec,
             "max_add_multiplier": cfg.binance_max_add_multiplier,
             "avg_px_drift_warn_pct": cfg.binance_avg_px_drift_warn_pct,
@@ -815,11 +840,30 @@ struct BinanceConfigPatch {
 }
 
 #[derive(Deserialize, Default)]
+struct HyperliquidConfigPatch {
+    wallet_address: Option<String>,
+    private_key: Option<String>,
+    vault_address: Option<String>,
+    exchange_url: Option<String>,
+    info_url: Option<String>,
+    clear_credentials: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
 struct CopyTradeStrategyPatch {
     enabled: Option<bool>,
     target_trader_codes: Option<Vec<String>>,
     notional_multiplier: Option<f64>,
     margin_type: Option<String>,
+    sizing_mode: Option<String>,
+    fixed_notional_usd: Option<f64>,
+    copy_ratio: Option<f64>,
+    max_order_notional_usd: Option<f64>,
+    below_min_action: Option<String>,
+    leverage_mode: Option<String>,
+    fixed_leverage: Option<i64>,
+    invest_amount_usd: Option<f64>,
+    smart_scale: Option<f64>,
     max_open_age_sec: Option<i64>,
     max_add_multiplier: Option<f64>,
     avg_px_drift_warn_pct: Option<f64>,
@@ -843,6 +887,7 @@ struct SecurityHttpPatch {
 struct SystemConfigUpdateDTO {
     exchange_okx: Option<OkxConfigPatch>,
     exchange_binance: Option<BinanceConfigPatch>,
+    exchange_hyperliquid: Option<HyperliquidConfigPatch>,
     copytrade_strategy: Option<CopyTradeStrategyPatch>,
     security_http: Option<SecurityHttpPatch>,
     polling: Option<PollingSettings>,
@@ -943,6 +988,69 @@ async fn update_system_config(
         updated_sections.push(KEY_EXCHANGE_BINANCE);
     }
 
+    if let Some(patch) = payload.exchange_hyperliquid {
+        let mut hl = crate::config_store::ExchangeHyperliquidConfig::from_settings(&before);
+        if patch.clear_credentials.unwrap_or(false) {
+            hl.wallet_address.clear();
+            hl.private_key.clear();
+            hl.vault_address.clear();
+        } else {
+            if let Some(w) = patch.wallet_address {
+                let wt = w.trim();
+                if !wt.is_empty() && !crate::collectors::hyperliquid::is_valid_hl_address(wt) {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "Hyperliquid wallet_address 必须是合法的 0x 地址",
+                    ));
+                }
+                hl.wallet_address = wt.to_ascii_lowercase();
+            }
+            if let Some(v) = patch.vault_address {
+                let vt = v.trim();
+                if !vt.is_empty() && !crate::collectors::hyperliquid::is_valid_hl_address(vt) {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "Hyperliquid vault_address 必须是合法的 0x 地址",
+                    ));
+                }
+                hl.vault_address = vt.to_ascii_lowercase();
+            }
+            hl.private_key = keep_or_replace(&hl.private_key, patch.private_key.as_deref());
+            if !hl.private_key.is_empty() {
+                crate::collectors::hyperliquid::derive_eth_address(&hl.private_key)
+                    .map_err(|e| AppError::bad_request(42200, format!("Hyperliquid 私钥无效: {e}")))?;
+            }
+        }
+        if let Some(u) = patch.exchange_url {
+            let cleaned = u.trim().trim_end_matches('/');
+            if !cleaned.is_empty() {
+                hl.exchange_url = cleaned.to_string();
+            }
+        }
+        if let Some(u) = patch.info_url {
+            let cleaned = u.trim().trim_end_matches('/');
+            if !cleaned.is_empty() {
+                hl.info_url = cleaned.to_string();
+            }
+        }
+        if let Some(mk) = state.config.master_key() {
+            if !hl.private_key.is_empty() && !crate::crypto::MasterKey::is_encrypted(&hl.private_key) {
+                hl.private_key = mk
+                    .encrypt_str(&session.user_id, KEY_EXCHANGE_HYPERLIQUID, &hl.private_key)
+                    .map_err(AppError::Internal)?;
+            }
+        }
+        upsert_pretty_config(
+            &state.pool,
+            KEY_EXCHANGE_HYPERLIQUID,
+            &hl,
+            true,
+            &session.username,
+        )
+        .await?;
+        updated_sections.push(KEY_EXCHANGE_HYPERLIQUID);
+    }
+
     if let Some(patch) = payload.copytrade_strategy {
         let mut st = CopyTradeStrategyConfig::from_settings(&before);
         if let Some(v) = patch.enabled {
@@ -956,6 +1064,33 @@ async fn update_system_config(
         }
         if let Some(v) = patch.margin_type {
             st.margin_type = v;
+        }
+        if let Some(v) = patch.sizing_mode {
+            st.sizing_mode = v;
+        }
+        if let Some(v) = patch.fixed_notional_usd {
+            st.fixed_notional_usd = v;
+        }
+        if let Some(v) = patch.copy_ratio {
+            st.copy_ratio = v;
+        }
+        if patch.max_order_notional_usd.is_some() {
+            st.max_order_notional_usd = patch.max_order_notional_usd;
+        }
+        if let Some(v) = patch.below_min_action {
+            st.below_min_action = v;
+        }
+        if let Some(v) = patch.leverage_mode {
+            st.leverage_mode = v;
+        }
+        if let Some(v) = patch.fixed_leverage {
+            st.fixed_leverage = v;
+        }
+        if let Some(v) = patch.invest_amount_usd {
+            st.invest_amount_usd = v;
+        }
+        if let Some(v) = patch.smart_scale {
+            st.smart_scale = v;
         }
         if let Some(v) = patch.max_open_age_sec {
             st.max_open_age_sec = v;
@@ -1114,6 +1249,10 @@ struct TestExchangePayload {
     binance_api_key: Option<String>,
     binance_secret_key: Option<String>,
     binance_futures_base_url: Option<String>,
+    hyperliquid_wallet_address: Option<String>,
+    hyperliquid_private_key: Option<String>,
+    hyperliquid_vault_address: Option<String>,
+    hyperliquid_info_url: Option<String>,
 }
 
 async fn test_exchange_config(
@@ -1155,7 +1294,26 @@ async fn test_exchange_config(
     {
         let adapter = OKXExchangeAdapter::with_config(temp_cfg.clone());
         match adapter.test_credentials().await {
-            Ok(_) => json!({ "ok": true, "message": "OKX API 鉴权通过" }),
+            Ok(cfg_resp) => {
+                let pos_mode = cfg_resp
+                    .pointer("/data/0/posMode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let bal_usdt = match adapter.get_account_balance().await {
+                    Ok(b) => b
+                        .pointer("/data/0/details/0/eq")
+                        .or_else(|| b.pointer("/data/0/totalEq"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    Err(_) => None,
+                };
+                json!({
+                    "ok": true,
+                    "balance_usdt": bal_usdt,
+                    "pos_mode": pos_mode,
+                    "message": "OKX API 鉴权通过",
+                })
+            }
             Err(e) => json!({ "ok": false, "message": e.to_string() }),
         }
     } else {
@@ -1193,9 +1351,98 @@ async fn test_exchange_config(
             json!({ "ok": false, "skipped": true, "message": "未配置完整币安 API" })
         };
 
+    let hl_pk = keep_or_replace(
+        &temp_settings.hyperliquid_private_key,
+        payload.hyperliquid_private_key.as_deref(),
+    );
+    let hl_wallet = payload
+        .hyperliquid_wallet_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| temp_settings.hyperliquid_wallet_address.clone());
+    let hl_vault = payload
+        .hyperliquid_vault_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| temp_settings.hyperliquid_vault_address.clone());
+    let hl_info_url = payload
+        .hyperliquid_info_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| temp_settings.hyperliquid_info_url.clone());
+
+    let hl_result = if !hl_pk.is_empty() {
+        match crate::collectors::hyperliquid::derive_eth_address(&hl_pk) {
+            Ok(signer_addr) => {
+                let query_addr = if !hl_vault.is_empty() {
+                    hl_vault.clone()
+                } else if !hl_wallet.is_empty() {
+                    hl_wallet.clone()
+                } else {
+                    signer_addr.clone()
+                };
+                match state
+                    .hyperliquid
+                    .get_account_state_at(&hl_info_url, &query_addr)
+                    .await
+                {
+                    Ok(acct) => {
+                        let acct_val = acct
+                            .pointer("/marginSummary/accountValue")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let mut agent_authorized: Option<bool> = None;
+                        if !hl_wallet.is_empty() && !hl_wallet.eq_ignore_ascii_case(&signer_addr) {
+                            if let Ok(agents) = state
+                                .hyperliquid
+                                .get_extra_agents_at(&hl_info_url, &hl_wallet)
+                                .await
+                            {
+                                let found = agents.iter().any(|a| {
+                                    a.get("address")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.eq_ignore_ascii_case(&signer_addr))
+                                        .unwrap_or(false)
+                                });
+                                agent_authorized = Some(found);
+                            }
+                        }
+                        let msg = if agent_authorized == Some(false) {
+                            "Hyperliquid 连接成功，但该 API 私钥尚未在主钱包授权 (extraAgents)"
+                        } else {
+                            "Hyperliquid 连通性正常"
+                        };
+                        json!({
+                            "ok": agent_authorized != Some(false),
+                            "account_value_usd": acct_val,
+                            "signer_address": signer_addr,
+                            "agent_authorized": agent_authorized,
+                            "message": msg,
+                        })
+                    }
+                    Err(e) => json!({
+                        "ok": false,
+                        "signer_address": signer_addr,
+                        "message": e.to_string(),
+                    }),
+                }
+            }
+            Err(e) => json!({ "ok": false, "message": format!("私钥无效: {e}") }),
+        }
+    } else {
+        json!({ "ok": false, "skipped": true, "message": "未配置 Hyperliquid API 私钥" })
+    };
+
     Ok(Json(ResponseEnvelope::ok(json!({
         "okx": okx_result,
         "binance": binance_result,
+        "hyperliquid": hl_result,
     }))))
 }
 

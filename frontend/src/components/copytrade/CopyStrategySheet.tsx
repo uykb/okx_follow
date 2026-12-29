@@ -2,7 +2,15 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import { api } from "@/lib/api";
-import { CopyRuleConfig, PluginItem, Trader } from "@/types";
+import {
+  BelowMinAction,
+  CopyRuleConfig,
+  CopySizingMode,
+  LeverageMode,
+  PluginItem,
+  Trader,
+} from "@/types";
+import { formatSizingPreview } from "@/lib/copySizing";
 import { BottomSheet } from "@/components/BottomSheet";
 import { TraderRulesPanel } from "@/components/TraderRulesPanel";
 import { PluginSchemaForm } from "@/plugins/PluginSchemaForm";
@@ -29,7 +37,16 @@ export function CopyStrategySheet({
   const [editingVenuePlugin, setEditingVenuePlugin] = useState<string | null>(null);
 
   // Strategy params
+  const [sizingMode, setSizingMode] = useState<CopySizingMode>("min_notional_mult");
   const [multiplier, setMultiplier] = useState("1");
+  const [fixedNotional, setFixedNotional] = useState("50");
+  const [copyRatio, setCopyRatio] = useState("0.1");
+  const [maxOrderNotional, setMaxOrderNotional] = useState("");
+  const [belowMinAction, setBelowMinAction] = useState<BelowMinAction>("CLAMP_MIN");
+  const [leverageMode, setLeverageMode] = useState<LeverageMode>("MAX_CAP");
+  const [fixedLeverage, setFixedLeverage] = useState("10");
+  const [investAmount, setInvestAmount] = useState("500");
+  const [smartScale, setSmartScale] = useState("1");
   const [marginType, setMarginType] = useState("CROSSED");
   const [leverageCaps, setLeverageCaps] = useState("");
   const [maxOpenAge, setMaxOpenAge] = useState("60");
@@ -62,7 +79,18 @@ export function CopyStrategySheet({
 
   useEffect(() => {
     if (!myStrategy) return;
+    setSizingMode(myStrategy.sizing_mode || "min_notional_mult");
     setMultiplier(String(myStrategy.notional_multiplier ?? 1));
+    setFixedNotional(String(myStrategy.fixed_notional_usd ?? 50));
+    setCopyRatio(String(myStrategy.copy_ratio ?? 0.1));
+    setMaxOrderNotional(
+      myStrategy.max_order_notional_usd != null ? String(myStrategy.max_order_notional_usd) : ""
+    );
+    setBelowMinAction(myStrategy.below_min_action || "CLAMP_MIN");
+    setLeverageMode(myStrategy.leverage_mode || "MAX_CAP");
+    setFixedLeverage(String(myStrategy.fixed_leverage ?? 10));
+    setInvestAmount(String(myStrategy.invest_amount_usd ?? 500));
+    setSmartScale(String(myStrategy.smart_scale ?? 1));
     setMarginType(myStrategy.margin_type || "CROSSED");
     setLeverageCaps(
       Object.entries(myStrategy.symbol_leverage_caps || {})
@@ -96,9 +124,20 @@ export function CopyStrategySheet({
   const saveParamsMutation = useMutation({
     mutationFn: async () => {
       const base = myStrategy || (await api.getMyCopyTradeStrategy());
+      const maxCapNum = maxOrderNotional.trim() ? Number(maxOrderNotional.trim()) : null;
       return api.updateMyCopyTradeStrategy({
         ...base,
+        sizing_mode: sizingMode,
         notional_multiplier: Number(multiplier) || 1,
+        fixed_notional_usd: Number(fixedNotional) || 50,
+        copy_ratio: Number(copyRatio) || 0.1,
+        max_order_notional_usd:
+          maxCapNum != null && Number.isFinite(maxCapNum) && maxCapNum > 0 ? maxCapNum : null,
+        below_min_action: belowMinAction,
+        leverage_mode: leverageMode,
+        fixed_leverage: Math.round(Number(fixedLeverage) || 10),
+        invest_amount_usd: Number(investAmount) || 500,
+        smart_scale: Number(smartScale) || 1,
         margin_type: marginType,
         symbol_leverage_caps: parseCapsText(leverageCaps),
         max_open_age_sec: Number(maxOpenAge) || 60,
@@ -191,31 +230,186 @@ export function CopyStrategySheet({
         {tab === "params" && (
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <span className="text-[11px] text-gray-500 block">仓位模式</span>
+                <GlassSelect
+                  size="sm"
+                  triggerClassName="h-9"
+                  value={sizingMode}
+                  options={[
+                    { value: "smart_ratio", label: "智能跟单 (BN/HL)" },
+                    { value: "proportional", label: "等比跟单" },
+                    { value: "fixed_notional", label: "固定金额" },
+                    { value: "min_notional_mult", label: "最小额倍率" },
+                  ]}
+                  onChange={(val) => {
+                    const next = val as CopySizingMode;
+                    setSizingMode(next);
+                    if (
+                      (next === "proportional" || next === "smart_ratio") &&
+                      belowMinAction === "CLAMP_MIN"
+                    ) {
+                      setBelowMinAction("SKIP");
+                    }
+                    if (next === "smart_ratio" && leverageMode === "MAX_CAP") {
+                      setLeverageMode("FOLLOW_TRADER");
+                    }
+                  }}
+                  ariaLabel="仓位模式"
+                />
+              </div>
+              {sizingMode === "smart_ratio" && (
+                <>
+                  <label className="space-y-1 block">
+                    <span className="text-[11px] text-gray-500">跟单投资额 (U)</span>
+                    <input
+                      type="number"
+                      step="50"
+                      min="1"
+                      value={investAmount}
+                      onChange={(e) => setInvestAmount(e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="text-[11px] text-gray-500">风险系数 (x)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      max="10"
+                      value={smartScale}
+                      onChange={(e) => setSmartScale(e.target.value)}
+                      className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                    />
+                  </label>
+                </>
+              )}
+              {sizingMode === "proportional" && (
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-gray-500">等比系数</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.0001"
+                    value={copyRatio}
+                    onChange={(e) => setCopyRatio(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                  />
+                </label>
+              )}
+              {sizingMode === "fixed_notional" && (
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-gray-500">固定名义 (U)</span>
+                  <input
+                    type="number"
+                    step="10"
+                    min="1"
+                    value={fixedNotional}
+                    onChange={(e) => setFixedNotional(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                  />
+                </label>
+              )}
+              {sizingMode === "min_notional_mult" && (
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-gray-500">名义倍率</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.1"
+                    value={multiplier}
+                    onChange={(e) => setMultiplier(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                  />
+                </label>
+              )}
               <label className="space-y-1 block">
-                <span className="text-[11px] text-gray-500">名义倍率</span>
+                <span className="text-[11px] text-gray-500">单笔上限 (U)</span>
                 <input
                   type="number"
-                  step="0.1"
-                  min="0.1"
-                  value={multiplier}
-                  onChange={(e) => setMultiplier(e.target.value)}
+                  step="10"
+                  min="1"
+                  placeholder="不限"
+                  value={maxOrderNotional}
+                  onChange={(e) => setMaxOrderNotional(e.target.value)}
                   className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
                 />
               </label>
               <div className="space-y-1">
-                <span className="text-[11px] text-gray-500 block">保证金模式</span>
+                <span className="text-[11px] text-gray-500 block">低于最小额</span>
                 <GlassSelect
                   size="sm"
                   triggerClassName="h-9"
-                  value={marginType}
+                  value={belowMinAction}
                   options={[
-                    { value: "CROSSED", label: "全仓 (CROSSED)" },
-                    { value: "ISOLATED", label: "逐仓 (ISOLATED)" },
+                    { value: "SKIP", label: "跳过" },
+                    { value: "CLAMP_MIN", label: "补齐最小额" },
                   ]}
-                  onChange={(val) => setMarginType(val)}
-                  ariaLabel="保证金模式"
+                  onChange={(val) => setBelowMinAction(val as BelowMinAction)}
+                  ariaLabel="低于最小额策略"
                 />
               </div>
+              <div className="space-y-1">
+                <span className="text-[11px] text-gray-500 block">杠杆策略</span>
+                <GlassSelect
+                  size="sm"
+                  triggerClassName="h-9"
+                  value={leverageMode}
+                  options={[
+                    { value: "FOLLOW_TRADER", label: "跟随交易员" },
+                    { value: "MAX_CAP", label: "最大杠杆上限" },
+                    { value: "FIXED", label: "固定杠杆" },
+                  ]}
+                  onChange={(val) => setLeverageMode(val as LeverageMode)}
+                  ariaLabel="杠杆策略"
+                />
+              </div>
+              {leverageMode === "FIXED" ? (
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-gray-500">固定杠杆 (x)</span>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="125"
+                    value={fixedLeverage}
+                    onChange={(e) => setFixedLeverage(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
+                  />
+                </label>
+              ) : (
+                <div className="space-y-1">
+                  <span className="text-[11px] text-gray-500 block">保证金模式</span>
+                  <GlassSelect
+                    size="sm"
+                    triggerClassName="h-9"
+                    value={marginType}
+                    options={[
+                      { value: "CROSSED", label: "全仓 (CROSSED)" },
+                      { value: "ISOLATED", label: "逐仓 (ISOLATED)" },
+                    ]}
+                    onChange={(val) => setMarginType(val)}
+                    ariaLabel="保证金模式"
+                  />
+                </div>
+              )}
+              {leverageMode === "FIXED" && (
+                <div className="col-span-2 space-y-1">
+                  <span className="text-[11px] text-gray-500 block">保证金模式</span>
+                  <GlassSelect
+                    size="sm"
+                    triggerClassName="h-9"
+                    value={marginType}
+                    options={[
+                      { value: "CROSSED", label: "全仓 (CROSSED)" },
+                      { value: "ISOLATED", label: "逐仓 (ISOLATED)" },
+                    ]}
+                    onChange={(val) => setMarginType(val)}
+                    ariaLabel="保证金模式"
+                  />
+                </div>
+              )}
               <label className="space-y-1 block">
                 <span className="text-[11px] text-gray-500">开仓时效 (s)</span>
                 <input
@@ -247,6 +441,18 @@ export function CopyStrategySheet({
                   className="w-full h-9 px-2.5 rounded-lg border border-surface-border bg-surface font-mono"
                 />
               </label>
+            </div>
+            <div className="px-2.5 py-2 rounded-lg bg-surface-subtle border border-surface-border font-mono text-[11px] text-gray-700 dark:text-gray-200">
+              {formatSizingPreview({
+                sizingMode,
+                copyRatio,
+                fixedNotionalUsd: fixedNotional,
+                notionalMultiplier: multiplier,
+                investAmountUsd: investAmount,
+                smartScale,
+                maxOrderNotionalUsd: maxOrderNotional,
+                belowMinAction,
+              })}
             </div>
             <div className="flex justify-end">
               <button

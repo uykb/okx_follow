@@ -209,22 +209,16 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
         { value: "long_short", label: "开平仓" },
       ],
     },
-    {
-      key: "dry_run",
-      label: "模拟模式",
-      type: "boolean",
-    },
   ],
   "venue.hyperliquid": [
     {
-      key: "exchange_url",
-      label: "Exchange URL",
-      type: "string",
-    },
-    {
-      key: "wallet_address",
-      label: "钱包地址",
-      type: "string",
+      key: "margin_mode",
+      label: "保证金模式",
+      type: "select",
+      options: [
+        { value: "cross", label: "全仓" },
+        { value: "isolated", label: "逐仓" },
+      ],
     },
     {
       key: "slippage_bps",
@@ -233,11 +227,6 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
       step: "5",
       min: 1,
       max: 1000,
-    },
-    {
-      key: "dry_run",
-      label: "模拟模式",
-      type: "boolean",
     },
   ],
   "sentinel.funding_radar": [

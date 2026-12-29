@@ -32,6 +32,7 @@ pub const KEY_AUTH_TRUSTED_DEVICE: &str = "auth.trusted_device";
 pub const KEY_AUTH_CREDENTIALS: &str = "auth.credentials";
 pub const KEY_EXCHANGE_OKX: &str = "exchange.okx";
 pub const KEY_EXCHANGE_BINANCE: &str = "exchange.binance";
+pub const KEY_EXCHANGE_HYPERLIQUID: &str = "exchange.hyperliquid";
 pub const KEY_COPYTRADE_STRATEGY: &str = "copytrade.strategy";
 pub const KEY_SECURITY_HTTP: &str = "security.http";
 pub const KEY_POLLING: &str = "polling";
@@ -320,6 +321,62 @@ impl ExchangeBinanceConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExchangeHyperliquidConfig {
+    #[serde(default)]
+    pub wallet_address: String,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
+    pub vault_address: String,
+    #[serde(default = "default_hl_exchange_url")]
+    pub exchange_url: String,
+    #[serde(default = "default_hl_info_url")]
+    pub info_url: String,
+}
+
+fn default_hl_exchange_url() -> String {
+    "https://api.hyperliquid.xyz/exchange".to_string()
+}
+
+fn default_hl_info_url() -> String {
+    "https://api.hyperliquid.xyz/info".to_string()
+}
+
+impl ExchangeHyperliquidConfig {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            wallet_address: s.hyperliquid_wallet_address.clone(),
+            private_key: s.hyperliquid_private_key.clone(),
+            vault_address: s.hyperliquid_vault_address.clone(),
+            exchange_url: if s.hyperliquid_exchange_url.trim().is_empty() {
+                default_hl_exchange_url()
+            } else {
+                s.hyperliquid_exchange_url.clone()
+            },
+            info_url: if s.hyperliquid_info_url.trim().is_empty() {
+                default_hl_info_url()
+            } else {
+                s.hyperliquid_info_url.clone()
+            },
+        }
+    }
+
+    pub fn apply_to(&self, s: &mut Settings) {
+        s.hyperliquid_wallet_address = self.wallet_address.trim().to_ascii_lowercase();
+        s.hyperliquid_private_key = self.private_key.trim().to_string();
+        s.hyperliquid_vault_address = self.vault_address.trim().to_ascii_lowercase();
+        let ex_url = self.exchange_url.trim().trim_end_matches('/');
+        if !ex_url.is_empty() {
+            s.hyperliquid_exchange_url = ex_url.to_string();
+        }
+        let info_url = self.info_url.trim().trim_end_matches('/');
+        if !info_url.is_empty() {
+            s.hyperliquid_info_url = info_url.to_string();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CopyTradeStrategyConfig {
     #[serde(default)]
@@ -352,6 +409,24 @@ pub struct CopyTradeStrategyConfig {
     pub limit_expire_fallback_market: bool,
     #[serde(default = "default_limit_poll")]
     pub limit_poll_interval_sec: u64,
+    #[serde(default = "default_sizing_mode")]
+    pub sizing_mode: String,
+    #[serde(default = "default_fixed_notional_usd")]
+    pub fixed_notional_usd: f64,
+    #[serde(default = "default_copy_ratio")]
+    pub copy_ratio: f64,
+    #[serde(default)]
+    pub max_order_notional_usd: Option<f64>,
+    #[serde(default = "default_below_min_action")]
+    pub below_min_action: String,
+    #[serde(default = "default_leverage_mode")]
+    pub leverage_mode: String,
+    #[serde(default = "default_fixed_leverage")]
+    pub fixed_leverage: i64,
+    #[serde(default = "default_invest_amount_usd")]
+    pub invest_amount_usd: f64,
+    #[serde(default = "default_smart_scale")]
+    pub smart_scale: f64,
 }
 
 fn default_mult() -> f64 {
@@ -381,6 +456,30 @@ fn default_max_wait() -> i64 {
 fn default_limit_poll() -> u64 {
     5
 }
+fn default_sizing_mode() -> String {
+    "min_notional_mult".to_string()
+}
+fn default_fixed_notional_usd() -> f64 {
+    50.0
+}
+fn default_copy_ratio() -> f64 {
+    0.1
+}
+fn default_below_min_action() -> String {
+    "CLAMP_MIN".to_string()
+}
+fn default_leverage_mode() -> String {
+    "MAX_CAP".to_string()
+}
+fn default_fixed_leverage() -> i64 {
+    10
+}
+fn default_invest_amount_usd() -> f64 {
+    500.0
+}
+fn default_smart_scale() -> f64 {
+    1.0
+}
 
 impl CopyTradeStrategyConfig {
     pub fn from_settings(s: &Settings) -> Self {
@@ -400,6 +499,15 @@ impl CopyTradeStrategyConfig {
             limit_move_price_ticks: s.copy_limit_move_price_ticks,
             limit_expire_fallback_market: s.copy_limit_expire_fallback_market,
             limit_poll_interval_sec: s.copy_limit_poll_interval_sec,
+            sizing_mode: s.copy_sizing_mode.clone(),
+            fixed_notional_usd: s.copy_fixed_notional_usd,
+            copy_ratio: s.copy_ratio,
+            max_order_notional_usd: s.copy_max_order_notional_usd,
+            below_min_action: s.copy_below_min_action.clone(),
+            leverage_mode: s.copy_leverage_mode.clone(),
+            fixed_leverage: s.copy_fixed_leverage,
+            invest_amount_usd: s.copy_invest_amount_usd,
+            smart_scale: s.copy_smart_scale,
         }
     }
 
@@ -453,6 +561,58 @@ impl CopyTradeStrategyConfig {
             limit_move_price_ticks: self.limit_move_price_ticks.max(0),
             limit_expire_fallback_market: self.limit_expire_fallback_market,
             limit_poll_interval_sec: self.limit_poll_interval_sec.clamp(2, 60),
+            sizing_mode: {
+                let m = self.sizing_mode.trim().to_ascii_lowercase();
+                if matches!(
+                    m.as_str(),
+                    "min_notional_mult" | "fixed_notional" | "proportional" | "smart_ratio"
+                ) {
+                    m
+                } else {
+                    "min_notional_mult".to_string()
+                }
+            },
+            fixed_notional_usd: if self.fixed_notional_usd.is_finite() {
+                self.fixed_notional_usd.clamp(1.0, 1_000_000.0)
+            } else {
+                50.0
+            },
+            copy_ratio: if self.copy_ratio.is_finite() {
+                self.copy_ratio.clamp(0.0001, 100.0)
+            } else {
+                0.1
+            },
+            max_order_notional_usd: self
+                .max_order_notional_usd
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(1.0, 10_000_000.0)),
+            below_min_action: {
+                let a = self.below_min_action.trim().to_ascii_uppercase();
+                if matches!(a.as_str(), "SKIP" | "CLAMP_MIN") {
+                    a
+                } else {
+                    "CLAMP_MIN".to_string()
+                }
+            },
+            leverage_mode: {
+                let lm = self.leverage_mode.trim().to_ascii_uppercase();
+                if matches!(lm.as_str(), "MAX_CAP" | "FOLLOW_TRADER" | "FIXED") {
+                    lm
+                } else {
+                    "MAX_CAP".to_string()
+                }
+            },
+            fixed_leverage: self.fixed_leverage.clamp(1, 125),
+            invest_amount_usd: if self.invest_amount_usd.is_finite() {
+                self.invest_amount_usd.clamp(1.0, 10_000_000.0)
+            } else {
+                500.0
+            },
+            smart_scale: if self.smart_scale.is_finite() {
+                self.smart_scale.clamp(0.1, 10.0)
+            } else {
+                1.0
+            },
         }
     }
 
@@ -473,6 +633,15 @@ impl CopyTradeStrategyConfig {
         s.copy_limit_move_price_ticks = n.limit_move_price_ticks;
         s.copy_limit_expire_fallback_market = n.limit_expire_fallback_market;
         s.copy_limit_poll_interval_sec = n.limit_poll_interval_sec;
+        s.copy_sizing_mode = n.sizing_mode;
+        s.copy_fixed_notional_usd = n.fixed_notional_usd;
+        s.copy_ratio = n.copy_ratio;
+        s.copy_max_order_notional_usd = n.max_order_notional_usd;
+        s.copy_below_min_action = n.below_min_action;
+        s.copy_leverage_mode = n.leverage_mode;
+        s.copy_fixed_leverage = n.fixed_leverage;
+        s.copy_invest_amount_usd = n.invest_amount_usd;
+        s.copy_smart_scale = n.smart_scale;
     }
 }
 
@@ -754,6 +923,14 @@ impl ConfigStore {
         Ok(cfg)
     }
 
+    fn decrypt_hyperliquid_config(
+        &self,
+        mut cfg: ExchangeHyperliquidConfig,
+    ) -> Result<ExchangeHyperliquidConfig, String> {
+        cfg.private_key = self.decrypt_secret_field(KEY_EXCHANGE_HYPERLIQUID, &cfg.private_key)?;
+        Ok(cfg)
+    }
+
     pub fn snapshot(&self) -> Arc<Settings> {
         self.settings
             .read()
@@ -900,6 +1077,19 @@ impl ConfigStore {
                 report.seeded_keys.push(KEY_EXCHANGE_BINANCE.to_string());
             }
         }
+        match rows.get(KEY_EXCHANGE_HYPERLIQUID) {
+            Some(raw) => {
+                let cfg: ExchangeHyperliquidConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_EXCHANGE_HYPERLIQUID} JSON: {e}"))?;
+                self.decrypt_hyperliquid_config(cfg)?.apply_to(next);
+            }
+            None => {
+                let cfg = ExchangeHyperliquidConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_EXCHANGE_HYPERLIQUID, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_EXCHANGE_HYPERLIQUID.to_string());
+            }
+        }
         match rows.get(KEY_COPYTRADE_STRATEGY) {
             Some(raw) => {
                 let cfg: CopyTradeStrategyConfig = serde_json::from_str(raw)
@@ -976,6 +1166,13 @@ impl ConfigStore {
         if let Some(raw) = rows.get(KEY_EXCHANGE_BINANCE) {
             if let Ok(cfg) = serde_json::from_str::<ExchangeBinanceConfig>(raw) {
                 if let Ok(dec) = self.decrypt_binance_config(cfg) {
+                    dec.apply_to(&mut next);
+                }
+            }
+        }
+        if let Some(raw) = rows.get(KEY_EXCHANGE_HYPERLIQUID) {
+            if let Ok(cfg) = serde_json::from_str::<ExchangeHyperliquidConfig>(raw) {
+                if let Ok(dec) = self.decrypt_hyperliquid_config(cfg) {
                     dec.apply_to(&mut next);
                 }
             }
@@ -1300,6 +1497,11 @@ impl ConfigStore {
                 (
                     KEY_EXCHANGE_BINANCE,
                     serde_json::to_string_pretty(&ExchangeBinanceConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_EXCHANGE_HYPERLIQUID,
+                    serde_json::to_string_pretty(&ExchangeHyperliquidConfig::from_settings(&snap))
                         .map_err(|e| AppError::Internal(e.to_string()))?,
                 ),
                 (

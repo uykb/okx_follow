@@ -332,8 +332,8 @@ fn validate_okx_swap_venue_config(cfg: &Value) -> Result<(), String> {
         }
     }
     if let Some(d) = obj.get("dry_run") {
-        if !d.is_boolean() {
-            return Err("dry_run must be a boolean".to_string());
+        if d.as_bool() == Some(true) {
+            return Err("dry_run simulation mode has been removed; live execution only".to_string());
         }
     }
     Ok(())
@@ -343,18 +343,21 @@ fn validate_hyperliquid_venue_config(cfg: &Value) -> Result<(), String> {
     let Some(obj) = cfg.as_object() else {
         return Err("config must be a JSON object".to_string());
     };
+    if let Some(m) = obj.get("margin_mode") {
+        let s = m
+            .as_str()
+            .ok_or_else(|| "margin_mode must be a string".to_string())?;
+        if !matches!(s, "cross" | "isolated") {
+            return Err("margin_mode must be 'cross' or 'isolated'".to_string());
+        }
+    }
     if let Some(u) = obj.get("exchange_url") {
         let s = u
             .as_str()
             .ok_or_else(|| "exchange_url must be a string".to_string())?
             .trim();
-        if !s.starts_with("http://") && !s.starts_with("https://") {
+        if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") {
             return Err("exchange_url must start with http:// or https://".to_string());
-        }
-    }
-    if let Some(w) = obj.get("wallet_address") {
-        if !w.is_string() {
-            return Err("wallet_address must be a string".to_string());
         }
     }
     if let Some(s) = obj.get("slippage_bps") {
@@ -366,8 +369,8 @@ fn validate_hyperliquid_venue_config(cfg: &Value) -> Result<(), String> {
         }
     }
     if let Some(d) = obj.get("dry_run") {
-        if !d.is_boolean() {
-            return Err("dry_run must be a boolean".to_string());
+        if d.as_bool() == Some(true) {
+            return Err("dry_run simulation mode has been removed; live execution only".to_string());
         }
     }
     Ok(())
@@ -646,7 +649,6 @@ impl PluginRegistry {
             default_config: json!({
                 "td_mode": "cross",
                 "position_mode": "net",
-                "dry_run": true,
             }),
             validator: Some(validate_okx_swap_venue_config),
         });
@@ -655,18 +657,16 @@ impl PluginRegistry {
             meta: PluginMeta {
                 id: "venue.hyperliquid".to_string(),
                 kind: PluginKind::ExecutionVenue,
-                name: "Hyperliquid 执行".to_string(),
-                version: "1.0.0".to_string(),
+                name: "Hyperliquid 合约".to_string(),
+                version: "2.0.0".to_string(),
                 default_enabled: false,
                 configurable: true,
                 core: false,
                 ui_scope: PluginUiScope::Extension,
             },
             default_config: json!({
-                "exchange_url": "https://api.hyperliquid.xyz/exchange",
-                "wallet_address": "",
+                "margin_mode": "cross",
                 "slippage_bps": 50,
-                "dry_run": true,
             }),
             validator: Some(validate_hyperliquid_venue_config),
         });

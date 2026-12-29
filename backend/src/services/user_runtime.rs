@@ -9,8 +9,8 @@ use crate::{
     config::Settings,
     config_store::{
         ConfigStore, CopyTradeStrategyConfig, DefaultQuotasConfig, ExchangeBinanceConfig,
-        ExchangeOkxConfig, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_OKX,
-        OWNER_USER_ID,
+        ExchangeHyperliquidConfig, ExchangeOkxConfig, KEY_COPYTRADE_STRATEGY,
+        KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_HYPERLIQUID, KEY_EXCHANGE_OKX, OWNER_USER_ID,
     },
     crypto::MasterKey,
 };
@@ -141,6 +141,38 @@ impl UserRuntimeManager {
             okx_api_key: String::new(),
             okx_secret_key: String::new(),
             okx_passphrase: String::new(),
+            ..(*self.config.snapshot()).clone()
+        }))
+    }
+
+    pub async fn load_user_hyperliquid_plain(
+        &self,
+        user_id: &str,
+    ) -> Result<ExchangeHyperliquidConfig, String> {
+        let mk = self.config.master_key();
+        if let Some(raw) = self
+            .load_user_config_json(user_id, KEY_EXCHANGE_HYPERLIQUID)
+            .await
+        {
+            if let Ok(mut cfg) = serde_json::from_str::<ExchangeHyperliquidConfig>(&raw) {
+                cfg.private_key = Self::decrypt_field(
+                    mk.as_deref(),
+                    user_id,
+                    KEY_EXCHANGE_HYPERLIQUID,
+                    &cfg.private_key,
+                )?;
+                return Ok(cfg);
+            }
+        }
+        if user_id == OWNER_USER_ID {
+            return Ok(ExchangeHyperliquidConfig::from_settings(
+                &self.config.snapshot(),
+            ));
+        }
+        Ok(ExchangeHyperliquidConfig::from_settings(&Settings {
+            hyperliquid_wallet_address: String::new(),
+            hyperliquid_private_key: String::new(),
+            hyperliquid_vault_address: String::new(),
             ..(*self.config.snapshot()).clone()
         }))
     }

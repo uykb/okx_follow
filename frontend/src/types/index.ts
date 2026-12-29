@@ -22,6 +22,7 @@ export interface Trader {
   source_mode?: "positions" | "shadow_ledger" | "drift" | string;
   is_copy_target?: boolean;
   copy_rule?: TraderCopyRule | null;
+  detected_equity_usd?: string | null;
 }
 
 export interface TraderCreatePayload {
@@ -97,6 +98,14 @@ export interface EffectiveQuotas {
   max_devices: number;
 }
 
+export type CopySizingMode =
+  | "min_notional_mult"
+  | "fixed_notional"
+  | "proportional"
+  | "smart_ratio";
+export type BelowMinAction = "SKIP" | "CLAMP_MIN";
+export type LeverageMode = "MAX_CAP" | "FOLLOW_TRADER" | "FIXED";
+
 export interface CopyTradeStatus {
   enabled: boolean;
   manual_paused?: boolean;
@@ -108,6 +117,15 @@ export interface CopyTradeStatus {
   target_trader_codes: string[];
   margin_type: string;
   notional_multiplier: number;
+  sizing_mode?: CopySizingMode;
+  fixed_notional_usd?: number;
+  copy_ratio?: number;
+  max_order_notional_usd?: number | null;
+  below_min_action?: BelowMinAction;
+  leverage_mode?: LeverageMode;
+  fixed_leverage?: number;
+  invest_amount_usd?: number;
+  smart_scale?: number;
   max_open_age_sec: number;
   max_add_multiplier: number;
   avg_px_drift_warn_pct: number;
@@ -257,6 +275,17 @@ export interface TraderCopyRule {
   stop_loss_pct: number | null;
   symbol_whitelist: string[];
   symbol_blacklist: string[];
+  sizing_mode?: CopySizingMode | null;
+  copy_ratio?: number | null;
+  fixed_notional_usd?: number | null;
+  max_order_notional_usd?: number | null;
+  below_min_action?: BelowMinAction | null;
+  leverage_mode?: LeverageMode | null;
+  fixed_leverage?: number | null;
+  invest_amount_usd?: number | null;
+  trader_ref_equity_usd?: number | null;
+  smart_scale?: number | null;
+  trader_stop_loss_usd?: number | null;
 }
 
 export interface MartinSlotConfig {
@@ -601,6 +630,16 @@ export interface MyCredentialsResponse {
     has_passphrase: boolean;
     base_url: string;
   };
+  exchange_hyperliquid?: {
+    configured: boolean;
+    has_private_key: boolean;
+    private_key_masked: string;
+    wallet_address: string;
+    signer_address: string;
+    vault_address: string;
+    exchange_url: string;
+    info_url: string;
+  };
   webhook: {
     configured: boolean;
     webhook_url_path?: string | null;
@@ -624,6 +663,14 @@ export interface MyCredentialsPatch {
     base_url?: string;
     clear_credentials?: boolean;
   };
+  exchange_hyperliquid?: {
+    wallet_address?: string;
+    private_key?: string;
+    vault_address?: string;
+    exchange_url?: string;
+    info_url?: string;
+    clear_credentials?: boolean;
+  };
 }
 
 export interface MyCopyTradeStrategy {
@@ -631,6 +678,15 @@ export interface MyCopyTradeStrategy {
   target_trader_codes: string[];
   notional_multiplier: number;
   margin_type: string;
+  sizing_mode?: CopySizingMode;
+  fixed_notional_usd?: number;
+  copy_ratio?: number;
+  max_order_notional_usd?: number | null;
+  below_min_action?: BelowMinAction;
+  leverage_mode?: LeverageMode;
+  fixed_leverage?: number;
+  invest_amount_usd?: number;
+  smart_scale?: number;
   max_open_age_sec: number;
   max_add_multiplier: number;
   avg_px_drift_warn_pct: number;
@@ -725,6 +781,15 @@ export interface RuntimeConfigResponse {
     target_trader_codes: string[];
     notional_multiplier: number;
     margin_type: string;
+    sizing_mode?: CopySizingMode;
+    fixed_notional_usd?: number;
+    copy_ratio?: number;
+    max_order_notional_usd?: number | null;
+    below_min_action?: BelowMinAction;
+    leverage_mode?: LeverageMode;
+    fixed_leverage?: number;
+    invest_amount_usd?: number;
+    smart_scale?: number;
     max_open_age_sec: number;
     max_add_multiplier: number;
     avg_px_drift_warn_pct: number;
@@ -783,6 +848,15 @@ export interface RuntimeConfigUpdatePayload {
     target_trader_codes?: string[];
     notional_multiplier?: number;
     margin_type?: string;
+    sizing_mode?: CopySizingMode;
+    fixed_notional_usd?: number;
+    copy_ratio?: number;
+    max_order_notional_usd?: number | null;
+    below_min_action?: BelowMinAction;
+    leverage_mode?: LeverageMode;
+    fixed_leverage?: number;
+    invest_amount_usd?: number;
+    smart_scale?: number;
     max_open_age_sec?: number;
     max_add_multiplier?: number;
     avg_px_drift_warn_pct?: number;
@@ -806,6 +880,8 @@ export interface ExchangeTestResponse {
   okx: {
     ok: boolean;
     skipped?: boolean;
+    balance_usdt?: string | null;
+    pos_mode?: string | null;
     message: string;
   };
   binance: {
@@ -813,6 +889,14 @@ export interface ExchangeTestResponse {
     skipped?: boolean;
     balance_usdt?: string | null;
     dual_position_mode?: boolean;
+    message: string;
+  };
+  hyperliquid?: {
+    ok: boolean;
+    skipped?: boolean;
+    account_value_usd?: string | null;
+    signer_address?: string;
+    agent_authorized?: boolean | null;
     message: string;
   };
 }

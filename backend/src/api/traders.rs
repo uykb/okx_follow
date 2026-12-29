@@ -454,6 +454,8 @@ async fn list_traders(
 
     let runtimes = state.scheduler.get_all_runtimes().await;
     let bn_modes = state.binance_lead.get_ledger_modes().await;
+    let bn_equities = state.binance_lead.get_all_cached_equities().await;
+    let hl_equities = state.hyperliquid.get_all_cached_equities().await;
     let user_strategy = state
         .user_runtimes
         .load_user_copytrade_strategy(&session.user_id)
@@ -494,6 +496,15 @@ async fn list_traders(
                     .iter()
                     .any(|c| c.trim().eq_ignore_ascii_case(t.unique_code.trim()));
             let copy_rule = rules_map.get(&t.id).cloned();
+            let detected_equity_usd = match t.exchange.as_str() {
+                "binance_lead" | "binance" => bn_equities
+                    .get(&t.unique_code)
+                    .map(|d| format!("{:.2}", d)),
+                "hyperliquid" => hl_equities
+                    .get(&t.unique_code.trim().to_ascii_lowercase())
+                    .map(|d| format!("{:.2}", d)),
+                _ => None,
+            };
             TraderListItemDTO {
                 active_position_count: *pos_counts.get(&t.id).unwrap_or(&0),
                 poll_tier: rt.map(|r| r.tier.clone()),
@@ -501,6 +512,7 @@ async fn list_traders(
                 source_mode,
                 is_copy_target,
                 copy_rule,
+                detected_equity_usd,
                 id: t.id,
                 slot_no: t.slot_no,
                 exchange: t.exchange,

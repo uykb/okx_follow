@@ -12,7 +12,8 @@ use crate::{
     api::auth::{extract_client_ip, record_audit_log, AuthSession},
     config_store::{
         mask_secret, upsert_pretty_config, CopyTradeStrategyConfig, ExchangeBinanceConfig,
-        ExchangeOkxConfig, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_OKX,
+        ExchangeHyperliquidConfig, ExchangeOkxConfig, KEY_COPYTRADE_STRATEGY,
+        KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_HYPERLIQUID, KEY_EXCHANGE_OKX,
     },
     crypto::MasterKey,
     error::AppError,
@@ -232,9 +233,46 @@ async fn load_user_okx_plain(state: &AppState, user_id: &str) -> Result<Exchange
     }))
 }
 
+async fn load_user_hyperliquid_plain(
+    state: &AppState,
+    user_id: &str,
+) -> Result<ExchangeHyperliquidConfig, AppError> {
+    let mk = state.config.master_key();
+    if let Some(raw) = load_user_config_json(&state.pool, user_id, KEY_EXCHANGE_HYPERLIQUID).await {
+        if let Ok(mut cfg) = serde_json::from_str::<ExchangeHyperliquidConfig>(&raw) {
+            cfg.private_key = decrypt_field(
+                mk.as_deref(),
+                user_id,
+                KEY_EXCHANGE_HYPERLIQUID,
+                &cfg.private_key,
+            )?;
+            return Ok(cfg);
+        }
+    }
+    if user_id == crate::config_store::OWNER_USER_ID {
+        return Ok(ExchangeHyperliquidConfig::from_settings(
+            &state.config.snapshot(),
+        ));
+    }
+    Ok(ExchangeHyperliquidConfig::from_settings(
+        &crate::config::Settings {
+            hyperliquid_wallet_address: String::new(),
+            hyperliquid_private_key: String::new(),
+            hyperliquid_vault_address: String::new(),
+            ..(*state.config.snapshot()).clone()
+        },
+    ))
+}
+
 async fn build_credentials_view(state: &AppState, user_id: &str) -> Result<Value, AppError> {
     let bn = load_user_binance_plain(state, user_id).await?;
     let okx = load_user_okx_plain(state, user_id).await?;
+    let hl = load_user_hyperliquid_plain(state, user_id).await?;
+    let hl_signer = if !hl.private_key.is_empty() {
+        crate::collectors::hyperliquid::derive_eth_address(&hl.private_key).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let wh_raw = load_user_config_json(&state.pool, user_id, KEY_USER_WEBHOOK).await;
     let webhook = wh_raw
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
@@ -267,6 +305,16 @@ async fn build_credentials_view(state: &AppState, user_id: &str) -> Result<Value
             "has_passphrase": !okx.passphrase.is_empty(),
             "base_url": okx.base_url,
         },
+        "exchange_hyperliquid": {
+            "configured": !hl.private_key.is_empty(),
+            "has_private_key": !hl.private_key.is_empty(),
+            "private_key_masked": mask_secret(&hl.private_key),
+            "wallet_address": hl.wallet_address,
+            "signer_address": hl_signer,
+            "vault_address": hl.vault_address,
+            "exchange_url": hl.exchange_url,
+            "info_url": hl.info_url,
+        },
         "webhook": webhook,
     }))
 }
@@ -284,6 +332,17 @@ async fn get_my_credentials(
 struct CredentialsPatch {
     exchange_binance: Option<BinanceCredsPatch>,
     exchange_okx: Option<OkxCredsPatch>,
+    exchange_hyperliquid: Option<HyperliquidCredsPatch>,
+}
+
+#[derive(Deserialize, Default)]
+struct HyperliquidCredsPatch {
+    wallet_address: Option<String>,
+    private_key: Option<String>,
+    vault_address: Option<String>,
+    exchange_url: Option<String>,
+    info_url: Option<String>,
+    clear_credentials: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -387,6 +446,111 @@ async fn update_my_credentials(
 
         if session.is_owner() {
             upsert_pretty_config(&state.pool, KEY_EXCHANGE_OKX, &enc_okx, true, &session.username).await?;
+            let _ = state.config.reload_from_db(&state.pool).await;
+        }
+        state.user_runtimes.invalidate_user(&session.user_id).await;
+    }
+
+    if let Some(patch) = payload.exchange_hyperliquid {
+        let mut hl = load_user_hyperliquid_plain(&state, &session.user_id).await?;
+        let mut signer_addr = String::new();
+        if patch.clear_credentials.unwrap_or(false) {
+            hl.wallet_address.clear();
+            hl.private_key.clear();
+            hl.vault_address.clear();
+        } else {
+            if let Some(ref w) = patch.wallet_address {
+                let wt = w.trim();
+                if !wt.is_empty() && !crate::collectors::hyperliquid::is_valid_hl_address(wt) {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "Hyperliquid wallet_address 必须是合法的 0x 以太坊地址",
+                    ));
+                }
+                hl.wallet_address = wt.to_ascii_lowercase();
+            }
+            if let Some(ref v) = patch.vault_address {
+                let vt = v.trim();
+                if !vt.is_empty() && !crate::collectors::hyperliquid::is_valid_hl_address(vt) {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "Hyperliquid vault_address 必须是合法的 0x 以太坊地址",
+                    ));
+                }
+                hl.vault_address = vt.to_ascii_lowercase();
+            }
+            hl.private_key = keep_or_replace(&hl.private_key, patch.private_key.as_deref());
+            if !hl.private_key.is_empty() {
+                signer_addr = crate::collectors::hyperliquid::derive_eth_address(&hl.private_key)
+                    .map_err(|e| AppError::bad_request(42200, format!("Hyperliquid 私钥无效: {e}")))?;
+            }
+        }
+        if let Some(url) = patch.exchange_url {
+            let clean = url.trim().trim_end_matches('/');
+            if !clean.is_empty() {
+                if !clean.starts_with("http://") && !clean.starts_with("https://") {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "exchange_url 必须以 http:// 或 https:// 开头",
+                    ));
+                }
+                hl.exchange_url = clean.to_string();
+            }
+        }
+        if let Some(url) = patch.info_url {
+            let clean = url.trim().trim_end_matches('/');
+            if !clean.is_empty() {
+                if !clean.starts_with("http://") && !clean.starts_with("https://") {
+                    return Err(AppError::bad_request(
+                        42200,
+                        "info_url 必须以 http:// 或 https:// 开头",
+                    ));
+                }
+                hl.info_url = clean.to_string();
+            }
+        }
+        let claim_identity = if !hl.wallet_address.is_empty() {
+            hl.wallet_address.as_str()
+        } else {
+            signer_addr.as_str()
+        };
+        claim_exchange_account(
+            &state.pool,
+            mk.as_deref(),
+            &session.user_id,
+            "hyperliquid",
+            claim_identity,
+            None,
+        )
+        .await?;
+
+        let mut enc_hl = hl.clone();
+        enc_hl.private_key = encrypt_field(
+            mk.as_deref(),
+            &session.user_id,
+            KEY_EXCHANGE_HYPERLIQUID,
+            &hl.private_key,
+        )?;
+        let enc_json = serde_json::to_string_pretty(&enc_hl)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        save_user_config_json(
+            &state.pool,
+            &session.user_id,
+            KEY_EXCHANGE_HYPERLIQUID,
+            &enc_json,
+            true,
+        )
+        .await?;
+
+        if session.is_owner() {
+            upsert_pretty_config(
+                &state.pool,
+                KEY_EXCHANGE_HYPERLIQUID,
+                &enc_hl,
+                true,
+                &session.username,
+            )
+            .await?;
             let _ = state.config.reload_from_db(&state.pool).await;
         }
         state.user_runtimes.invalidate_user(&session.user_id).await;
@@ -595,6 +759,11 @@ struct TestMyExchangePayload {
     binance_api_key: Option<String>,
     binance_secret_key: Option<String>,
     binance_futures_base_url: Option<String>,
+    hyperliquid_wallet_address: Option<String>,
+    hyperliquid_private_key: Option<String>,
+    hyperliquid_vault_address: Option<String>,
+    hyperliquid_exchange_url: Option<String>,
+    hyperliquid_info_url: Option<String>,
 }
 
 async fn test_my_exchange_credentials(
@@ -650,7 +819,26 @@ async fn test_my_exchange_credentials(
     {
         let adapter = OKXExchangeAdapter::with_config(temp_cfg.clone());
         match adapter.test_credentials().await {
-            Ok(_) => json!({ "ok": true, "message": "OKX API 鉴权通过" }),
+            Ok(cfg_resp) => {
+                let pos_mode = cfg_resp
+                    .pointer("/data/0/posMode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let bal_usdt = match adapter.get_account_balance().await {
+                    Ok(b) => b
+                        .pointer("/data/0/details/0/eq")
+                        .or_else(|| b.pointer("/data/0/totalEq"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    Err(_) => None,
+                };
+                json!({
+                    "ok": true,
+                    "balance_usdt": bal_usdt,
+                    "pos_mode": pos_mode,
+                    "message": "OKX API 鉴权通过",
+                })
+            }
             Err(e) => json!({ "ok": false, "message": e.to_string() }),
         }
     } else {
@@ -688,9 +876,112 @@ async fn test_my_exchange_credentials(
             json!({ "ok": false, "skipped": true, "message": "未配置完整币安 API" })
         };
 
+    let mut cur_hl = load_user_hyperliquid_plain(&state, &session.user_id).await?;
+    cur_hl.private_key = keep_or_replace(
+        &cur_hl.private_key,
+        payload.hyperliquid_private_key.as_deref(),
+    );
+    if let Some(w) = payload
+        .hyperliquid_wallet_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cur_hl.wallet_address = w.to_ascii_lowercase();
+    }
+    if let Some(v) = payload
+        .hyperliquid_vault_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cur_hl.vault_address = v.to_ascii_lowercase();
+    }
+    if let Some(u) = payload
+        .hyperliquid_info_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cur_hl.info_url = u.trim_end_matches('/').to_string();
+    }
+    if let Some(u) = payload
+        .hyperliquid_exchange_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cur_hl.exchange_url = u.trim_end_matches('/').to_string();
+    }
+
+    let hl_result = if !cur_hl.private_key.is_empty() {
+        match crate::collectors::hyperliquid::derive_eth_address(&cur_hl.private_key) {
+            Ok(signer_addr) => {
+                let query_addr = if !cur_hl.vault_address.is_empty() {
+                    cur_hl.vault_address.clone()
+                } else if !cur_hl.wallet_address.is_empty() {
+                    cur_hl.wallet_address.clone()
+                } else {
+                    signer_addr.clone()
+                };
+                match state
+                    .hyperliquid
+                    .get_account_state_at(&cur_hl.info_url, &query_addr)
+                    .await
+                {
+                    Ok(acct) => {
+                        let acct_val = acct
+                            .pointer("/marginSummary/accountValue")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let mut agent_authorized: Option<bool> = None;
+                        if !cur_hl.wallet_address.is_empty()
+                            && !cur_hl.wallet_address.eq_ignore_ascii_case(&signer_addr)
+                        {
+                            if let Ok(agents) = state
+                                .hyperliquid
+                                .get_extra_agents_at(&cur_hl.info_url, &cur_hl.wallet_address)
+                                .await
+                            {
+                                let found = agents.iter().any(|a| {
+                                    a.get("address")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.eq_ignore_ascii_case(&signer_addr))
+                                        .unwrap_or(false)
+                                });
+                                agent_authorized = Some(found);
+                            }
+                        }
+                        let msg = if agent_authorized == Some(false) {
+                            "Hyperliquid 连接成功，但该 API 私钥尚未在主钱包授权 (extraAgents)"
+                        } else {
+                            "Hyperliquid 连通性正常"
+                        };
+                        json!({
+                            "ok": agent_authorized != Some(false),
+                            "account_value_usd": acct_val,
+                            "signer_address": signer_addr,
+                            "agent_authorized": agent_authorized,
+                            "message": msg,
+                        })
+                    }
+                    Err(e) => json!({
+                        "ok": false,
+                        "signer_address": signer_addr,
+                        "message": e.to_string(),
+                    }),
+                }
+            }
+            Err(e) => json!({ "ok": false, "message": format!("私钥无效: {e}") }),
+        }
+    } else {
+        json!({ "ok": false, "skipped": true, "message": "未配置 Hyperliquid API 私钥" })
+    };
+
     Ok(Json(ResponseEnvelope::ok(json!({
         "okx": okx_result,
         "binance": binance_result,
+        "hyperliquid": hl_result,
     }))))
 }
 

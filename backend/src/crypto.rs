@@ -288,10 +288,11 @@ impl MasterKey {
             Ok(changed)
         };
 
-        // 1. Migrate exchange.binance and exchange.okx
+        // 1. Migrate exchange.binance, exchange.okx, and exchange.hyperliquid
         let secret_configs: &[(&str, &[&str])] = &[
             ("exchange.binance", &["api_key", "secret_key"]),
             ("exchange.okx", &["api_key", "secret_key", "passphrase"]),
+            ("exchange.hyperliquid", &["private_key"]),
         ];
 
         for &(cfg_key, fields) in secret_configs {

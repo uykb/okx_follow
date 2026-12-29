@@ -172,9 +172,10 @@ impl AppState {
         );
         let execution_router = ExecutionRouter::new(
             plugins.clone(),
+            config.clone(),
             binance.clone(),
             okx.clone(),
-            http_client.clone(),
+            hyperliquid.clone(),
         );
         let sentinels = SentinelsService::new(
             pool.clone(),

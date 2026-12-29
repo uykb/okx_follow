@@ -2165,15 +2165,32 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 
-    // Enable OKX swap & Hyperliquid venues (dry_run) and router rules
+    // Enable OKX swap & Hyperliquid live venues (dry_run is rejected!) and router rules
+    let rejected_dry_run = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/venue.okx_swap")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "enabled": true, "config": { "dry_run": true } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rejected_dry_run.status(), StatusCode::BAD_REQUEST);
+
     for (id, body) in [
         (
             "venue.okx_swap",
-            json!({ "enabled": true, "config": { "td_mode": "cross", "position_mode": "net", "dry_run": true } }),
+            json!({ "enabled": true, "config": { "td_mode": "cross", "position_mode": "net" } }),
         ),
         (
             "venue.hyperliquid",
-            json!({ "enabled": true, "config": { "dry_run": true } }),
+            json!({ "enabled": true, "config": { "margin_mode": "cross", "slippage_bps": 50 } }),
         ),
         (
             "venue.router",
@@ -2284,7 +2301,7 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
     assert_eq!(rp_bn_json["data"]["venue_id"], "venue.binance_futures");
     assert_eq!(rp_bn_json["data"]["position_side"], "LONG");
 
-    // Dry-run execution through OKX Swap and Hyperliquid
+    // Without credentials, live execution through OKX Swap and Hyperliquid MUST fail closed (never simulate!)
     let okx_exec = state
         .execution_router
         .execute(
@@ -2296,6 +2313,7 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
                 pos_side: "long".to_string(),
                 quantity: Decimal::from(1),
                 price: None,
+                reference_price: Some(Decimal::from(50_000)),
                 time_in_force: None,
                 reduce_only: false,
                 leverage: Some(5),
@@ -2304,8 +2322,8 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
             },
         )
         .await;
-    assert!(okx_exec.success);
-    assert_eq!(okx_exec.data["dry_run"], true);
+    assert!(!okx_exec.success);
+    assert!(okx_exec.error.unwrap_or_default().contains("OKX API"));
 
     let hl_exec = state
         .execution_router
@@ -2318,6 +2336,7 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
                 pos_side: "short".to_string(),
                 quantity: Decimal::from(10),
                 price: Some(Decimal::from(25)),
+                reference_price: Some(Decimal::from(25)),
                 time_in_force: Some("GTC".to_string()),
                 reduce_only: false,
                 leverage: Some(3),
@@ -2326,8 +2345,8 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
             },
         )
         .await;
-    assert!(hl_exec.success);
-    assert_eq!(hl_exec.data["coin"], "HYPE");
+    assert!(!hl_exec.success);
+    assert!(hl_exec.error.unwrap_or_default().contains("Hyperliquid"));
 
     // Hedge mode opposite-side coexistence allows Martin(long) vs CopyTrade(short)
     sqlx::query("UPDATE martin_state SET state = 'HOLDING', grid_placed = 1 WHERE id = 1")
@@ -2379,9 +2398,87 @@ async fn test_batch3_symbols_and_non_binance_close_route() {
         "1000PEPEUSDT"
     );
 
-    // 2. Non-Binance venue (venue.okx_swap dry_run) handles OPEN + CLOSE without Binance listing
+    // 2. Non-Binance venue (venue.okx_swap live against local HTTP stub) handles CLOSE with real position check & signed order
+    let okx_calls: Arc<tokio::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let okx_calls_cl = okx_calls.clone();
+    let okx_stub = axum::Router::new()
+        .route(
+            "/api/v5/public/instruments",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "code": "0",
+                    "data": [{
+                        "instId": "UNLISTED-USDT-SWAP",
+                        "ctVal": "0.1",
+                        "lotSz": "1",
+                        "minSz": "1",
+                        "tickSz": "0.01",
+                        "lever": "50"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/v5/account/positions",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "code": "0",
+                    "data": [{
+                        "instId": "UNLISTED-USDT-SWAP",
+                        "posSide": "net",
+                        "pos": "100"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/v5/trade/order",
+            axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                let calls = okx_calls_cl.clone();
+                async move {
+                    let sign = headers.get("OK-ACCESS-SIGN").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    calls.lock().await.push((sign, body));
+                    axum::Json(json!({
+                        "code": "0",
+                        "data": [{ "ordId": "okx_ord_1", "clOrdId": "cl1", "sCode": "0", "sMsg": "" }]
+                    }))
+                }
+            }),
+        );
+    let okx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let okx_base = format!("http://{}", okx_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(okx_listener, okx_stub).await;
+    });
+
+    let upd_okx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/system/config")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "exchange_okx": {
+                            "api_key": "okx_test_k",
+                            "secret_key": "okx_test_s",
+                            "passphrase": "okx_test_p",
+                            "base_url": okx_base
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_okx.status(), StatusCode::OK);
+
     for (id, body) in [
-        ("venue.okx_swap", json!({ "enabled": true, "config": { "dry_run": true } })),
+        ("venue.okx_swap", json!({ "enabled": true, "config": { "td_mode": "cross", "position_mode": "net" } })),
         ("venue.router", json!({ "enabled": true, "config": { "default_venue": "venue.okx_swap" } })),
     ] {
         let r = app
@@ -2464,6 +2561,14 @@ async fn test_batch3_symbols_and_non_binance_close_route() {
     .await
     .unwrap();
     assert_eq!(order_status, "FILLED");
+    {
+        let recorded = okx_calls.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert!(!recorded[0].0.is_empty(), "OKX order must carry OK-ACCESS-SIGN");
+        // 10 base coins / ctVal(0.1) = 100 contracts
+        assert_eq!(recorded[0].1["sz"], "100");
+        assert_eq!(recorded[0].1["reduceOnly"], true);
+    }
 
     // 3. Disabling venue.router falls back to venue.binance_futures
     let disable_router = app
@@ -2485,6 +2590,988 @@ async fn test_batch3_symbols_and_non_binance_close_route() {
         .resolve_venue_id("UNLISTEDUSDT", "okx")
         .await;
     assert_eq!(resolved, "venue.binance_futures");
+
+    pool.close().await;
+}
+
+async fn make_copy_service(
+    pool: &sqlx::SqlitePool,
+    settings: Settings,
+    binance: Arc<FakeBinance>,
+    okx: Arc<OKXExchangeAdapter>,
+    okx_ws: Arc<OkxWsClient>,
+) -> CopyTradeService {
+    let notifier = Arc::new(FakeNotifier::default());
+    let symbol_locks = Arc::new(SymbolLockRegistry::new());
+    let risk = Arc::new(RiskEngine::new(pool.clone()));
+    risk.ensure_initialized().await;
+    let outbox = Arc::new(OutboxWorker::new(
+        pool.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+    ));
+    let pending_service = Arc::new(PendingOrderService::new(
+        pool.clone(),
+        settings.clone(),
+        binance.clone(),
+        notifier.clone(),
+        symbol_locks.clone(),
+        outbox.clone(),
+    ));
+    let metrics = Arc::new(MetricsRegistry::new());
+    CopyTradeService::new(
+        pool.clone(),
+        settings,
+        okx,
+        okx_ws,
+        binance,
+        notifier,
+        pending_service,
+        symbol_locks,
+        risk,
+        outbox,
+        Arc::new(CopyRuleEngine::new(pool.clone())),
+        metrics,
+    )
+}
+
+#[tokio::test]
+async fn test_proportional_okx_uses_ct_val_and_fallbacks_cleanly() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let mut settings = test_settings(&db_url);
+    settings.copy_sizing_mode = "proportional".to_string();
+    settings.copy_ratio = 0.02;
+    settings.copy_below_min_action = "SKIP".to_string();
+
+    let mut binance_inner = FakeBinance::new();
+    binance_inner.prices.lock().await.insert("BTCUSDT".into(), Decimal::from(50_000));
+    binance_inner.rules.insert(
+        "BTCUSDT".into(),
+        SymbolRules {
+            min_qty: Decimal::from_str("0.001").unwrap(),
+            step_size: Decimal::from_str("0.001").unwrap(),
+            min_notional: Decimal::from(5),
+            tick_size: Decimal::from_str("0.1").unwrap(),
+        },
+    );
+    let binance = Arc::new(binance_inner);
+
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let mut ct_map = HashMap::new();
+    ct_map.insert("BTC-USDT-SWAP".to_string(), Decimal::from_str("0.01").unwrap());
+    okx.seed_swap_ct_val_cache(ct_map).await;
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    okx_ws.seed_ticker("BTC-USDT-SWAP", Decimal::from(50_000), None).await;
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2_000), None).await;
+
+    let svc = make_copy_service(&pool, settings.clone(), binance.clone(), okx.clone(), okx_ws).await;
+
+    // 1. ctVal=0.01, subPos=100, px=50000 => trader notional = 50000 U, ratio=0.02 => 1000 U => 0.02 BTC
+    let ev_ct = make_event(
+        "OPEN",
+        "BTC-USDT-SWAP",
+        "long",
+        Decimal::from(50_000),
+        "PROP_CT_1",
+        Some(Decimal::from(100)),
+        None,
+    );
+    svc.process_event(&ev_ct, "TRADER_TEST_1", "PropTrader").await;
+    {
+        let orders = binance.orders.lock().await;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].0, "BTCUSDT");
+        assert_eq!(orders[0].2, Decimal::from_str("0.02").unwrap());
+    }
+
+    // 2. Missing ctVal for ETH-USDT-SWAP -> fallback to margin * lever (200 * 10 = 2000 U -> *0.02 = 40 U -> 0.02 ETH)
+    let ev_fallback = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "PROP_FB_1",
+        Some(Decimal::from(5)),
+        Some(json!({ "margin": "200", "lever": "10" })),
+    );
+    svc.process_event(&ev_fallback, "TRADER_TEST_1", "PropTrader").await;
+    {
+        let orders = binance.orders.lock().await;
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].0, "ETHUSDT");
+        assert_eq!(orders[1].2, Decimal::from_str("0.02").unwrap());
+    }
+
+    // 3. Missing ctVal AND missing margin/lever/notionalUsd -> Fail-Closed SKIPPED
+    let ev_missing = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2_000),
+        "PROP_MISS_1",
+        Some(Decimal::from(5)),
+        Some(json!({})),
+    );
+    svc.process_event(&ev_missing, "TRADER_TEST_1", "PropTrader").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_orders WHERE sub_pos_id = 'PROP_MISS_1' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "SKIPPED");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_proportional_binance_lead_open_and_add_delta() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let now_str = Utc::now().to_rfc3339();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'binance_lead', 'BN_LEAD_1', 'BnLead', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut settings = test_settings(&db_url);
+    settings.binance_target_trader_codes = vec!["BN_LEAD_1".to_string()];
+    settings.copy_sizing_mode = "proportional".to_string();
+    settings.copy_ratio = 0.05;
+    settings.copy_below_min_action = "SKIP".to_string();
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    let svc = make_copy_service(&pool, settings, binance.clone(), okx, okx_ws).await;
+
+    // OPEN: 2 ETH @ 2000 = 4000 U * 0.05 = 200 U => 0.1 ETH
+    let mut open_ev = make_event(
+        "OPEN",
+        "ETHUSDT",
+        "long",
+        Decimal::from(2_000),
+        "bn_ETHUSDT_long",
+        Some(Decimal::from(2)),
+        Some(json!({ "source": "binance_lead", "mode": "positions", "lever": "15" })),
+    );
+    open_ev.trader_id = tid;
+    svc.process_event(&open_ev, "BN_LEAD_1", "BnLead").await;
+    assert_eq!(binance.orders.lock().await[0].2, Decimal::from_str("0.1").unwrap());
+
+    // ADD delta: prev=2, cur=3 => delta=1 ETH @ 2000 = 2000 U * 0.05 = 100 U => 0.05 ETH
+    let mut add_ev = make_event(
+        "ADD",
+        "ETHUSDT",
+        "long",
+        Decimal::from(2_000),
+        "bn_ETHUSDT_long",
+        Some(Decimal::from(3)),
+        Some(json!({
+            "source": "binance_lead",
+            "mode": "positions",
+            "prev_size": "2",
+            "cur_size": "3",
+        })),
+    );
+    add_ev.trader_id = tid;
+    svc.process_event(&add_ev, "BN_LEAD_1", "BnLead").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(binance.orders.lock().await[1].2, Decimal::from_str("0.05").unwrap());
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_fixed_notional_and_max_order_cap_and_below_min_action() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let mut settings = test_settings(&db_url);
+    settings.copy_sizing_mode = "fixed_notional".to_string();
+    settings.copy_fixed_notional_usd = 500.0;
+    settings.copy_max_order_notional_usd = Some(100.0);
+    settings.copy_below_min_action = "SKIP".to_string();
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2_000), None).await;
+    let svc = make_copy_service(&pool, settings.clone(), binance.clone(), okx.clone(), okx_ws).await;
+
+    // 1. fixed 500U clamped by max_order_notional_usd=100U => 0.05 ETH @ 2000
+    let ev_cap = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "FIX_CAP_1",
+        Some(Decimal::from(1)),
+        None,
+    );
+    svc.process_event(&ev_cap, "TRADER_TEST_1", "FixedTrader").await;
+    assert_eq!(binance.orders.lock().await[0].2, Decimal::from_str("0.05").unwrap());
+
+    // 2. Override trader rule: fixed_notional=2U < min_notional(5U) with SKIP => skipped
+    let rules = CopyRuleEngine::new(pool.clone());
+    rules
+        .upsert_trader_rule(okx_sentinel_backend::services::rules::TraderCopyRule {
+            trader_id: 1,
+            enabled: true,
+            notional_multiplier: None,
+            direction_filter: None,
+            reverse_copy: false,
+            take_profit_pct: None,
+            stop_loss_pct: None,
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec![],
+            sizing_mode: Some("fixed_notional".to_string()),
+            copy_ratio: None,
+            fixed_notional_usd: Some(2.0),
+            max_order_notional_usd: None,
+            below_min_action: Some("SKIP".to_string()),
+            leverage_mode: None,
+            fixed_leverage: None,
+            invest_amount_usd: None,
+            trader_ref_equity_usd: None,
+            smart_scale: None,
+            trader_stop_loss_usd: None,
+        })
+        .await
+        .unwrap();
+    let ev_skip = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "FIX_SKIP_1",
+        Some(Decimal::from(1)),
+        None,
+    );
+    svc.process_event(&ev_skip, "TRADER_TEST_1", "FixedTrader").await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+
+    // 3. Switch below_min_action to CLAMP_MIN => clamped up to min_notional (5U => 0.003 ETH @ 2000 = 6U)
+    rules
+        .upsert_trader_rule(okx_sentinel_backend::services::rules::TraderCopyRule {
+            trader_id: 1,
+            enabled: true,
+            notional_multiplier: None,
+            direction_filter: None,
+            reverse_copy: false,
+            take_profit_pct: None,
+            stop_loss_pct: None,
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec![],
+            sizing_mode: Some("fixed_notional".to_string()),
+            copy_ratio: None,
+            fixed_notional_usd: Some(2.0),
+            max_order_notional_usd: None,
+            below_min_action: Some("CLAMP_MIN".to_string()),
+            leverage_mode: None,
+            fixed_leverage: None,
+            invest_amount_usd: None,
+            trader_ref_equity_usd: None,
+            smart_scale: None,
+            trader_stop_loss_usd: None,
+        })
+        .await
+        .unwrap();
+    let ev_clamp = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "FIX_CLAMP_1",
+        Some(Decimal::from(1)),
+        None,
+    );
+    svc.process_event(&ev_clamp, "TRADER_TEST_1", "FixedTrader").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert!(binance.orders.lock().await[1].2 * Decimal::from(2_000) >= Decimal::from(5));
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_leverage_modes_follow_trader_shadow_ignored_and_fixed() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+    let mut settings = test_settings(&db_url);
+    settings.copy_leverage_mode = "FOLLOW_TRADER".to_string();
+    settings.binance_symbol_leverage_caps.insert("ETHUSDT".to_string(), 15);
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2_000), None).await;
+    let svc = make_copy_service(&pool, settings.clone(), binance.clone(), okx, okx_ws).await;
+
+    // 1. FOLLOW_TRADER with trader_leverage=7 (< cap 15) => 7x
+    let ev_follow = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "LEV_FOL_1",
+        Some(Decimal::from(1)),
+        Some(json!({ "trader_leverage": "7" })),
+    );
+    svc.process_event(&ev_follow, "TRADER_TEST_1", "LevTrader").await;
+    assert_eq!(binance.leverage_calls.lock().await[0].1, 7);
+
+    // Close tracked open position so next open triggers fresh leverage call
+    sqlx::query("UPDATE copy_trade_positions SET status = 'closed'").execute(&pool).await.unwrap();
+
+    // 2. FOLLOW_TRADER with shadow_ledger mode ignores default 1x -> falls back to cap (15x)
+    let ev_shadow = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "LEV_SHD_1",
+        Some(Decimal::from(1)),
+        Some(json!({ "mode": "shadow_ledger", "trader_leverage": "1", "leverage": "1" })),
+    );
+    svc.process_event(&ev_shadow, "TRADER_TEST_1", "LevTrader").await;
+    assert_eq!(binance.leverage_calls.lock().await[1].1, 15);
+
+    sqlx::query("UPDATE copy_trade_positions SET status = 'closed'").execute(&pool).await.unwrap();
+
+    // 3. FIXED override (5x)
+    CopyRuleEngine::new(pool.clone())
+        .upsert_trader_rule(okx_sentinel_backend::services::rules::TraderCopyRule {
+            trader_id: 1,
+            enabled: true,
+            notional_multiplier: None,
+            direction_filter: None,
+            reverse_copy: false,
+            take_profit_pct: None,
+            stop_loss_pct: None,
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec![],
+            sizing_mode: None,
+            copy_ratio: None,
+            fixed_notional_usd: None,
+            max_order_notional_usd: None,
+            below_min_action: None,
+            leverage_mode: Some("FIXED".to_string()),
+            fixed_leverage: Some(5),
+            invest_amount_usd: None,
+            trader_ref_equity_usd: None,
+            smart_scale: None,
+            trader_stop_loss_usd: None,
+        })
+        .await
+        .unwrap();
+    let ev_fixed = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "LEV_FIX_1",
+        Some(Decimal::from(1)),
+        Some(json!({ "trader_leverage": "12" })),
+    );
+    svc.process_event(&ev_fixed, "TRADER_TEST_1", "LevTrader").await;
+    assert_eq!(binance.leverage_calls.lock().await[2].1, 5);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_non_binance_venue_reduce_uses_exact_ratio_and_fail_closes() {
+    let okx_order_sz: Arc<tokio::sync::Mutex<Vec<String>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let okx_order_sz_cl = okx_order_sz.clone();
+    let okx_stub = axum::Router::new()
+        .route(
+            "/api/v5/public/instruments",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "code": "0",
+                    "data": [{
+                        "instId": "UNLISTED-USDT-SWAP",
+                        "ctVal": "0.1",
+                        "lotSz": "1",
+                        "minSz": "1",
+                        "tickSz": "0.01",
+                        "lever": "50"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/v5/account/positions",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "code": "0",
+                    "data": [{
+                        "instId": "UNLISTED-USDT-SWAP",
+                        "posSide": "net",
+                        "pos": "100"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/api/v5/trade/order",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let captured = okx_order_sz_cl.clone();
+                async move {
+                    captured.lock().await.push(body["sz"].as_str().unwrap_or("").to_string());
+                    axum::Json(json!({
+                        "code": "0",
+                        "data": [{ "ordId": "okx_red_1", "clOrdId": "cl2", "sCode": "0", "sMsg": "" }]
+                    }))
+                }
+            }),
+        );
+    let okx_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let okx_base = format!("http://{}", okx_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(okx_listener, okx_stub).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("nb_reduce.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.okx_api_key = "okx_k".to_string();
+    settings.okx_secret_key = "okx_s".to_string();
+    settings.okx_passphrase = "okx_p".to_string();
+    settings.okx_base_url = okx_base;
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
+
+    for (id, body) in [
+        ("venue.okx_swap", json!({ "enabled": true, "config": { "td_mode": "cross", "position_mode": "net" } })),
+        ("venue.router", json!({ "enabled": true, "config": { "default_venue": "venue.okx_swap" } })),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/api/v1/plugins/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let now_str = chrono::Utc::now().to_rfc3339();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'okx', 'TRADER_TEST_1', 'RouterTrader', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side,
+            binance_qty, open_price, leverage, notional_usd, status,
+            created_at, updated_at, is_deleted
+        ) VALUES ('default', ?1, 'sub_nb_red_1', 'UNLISTED-USDT-SWAP', 'UNLISTEDUSDT', 'long', '10', '2.5', 5, '25', 'open', ?2, ?2, 0)
+        "#,
+    )
+    .bind(tid)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Missing prev_size/cur_size -> SKIPPED (not hardcoded 50%!)
+    let bad_reduce = okx_sentinel_backend::models::PositionEvent {
+        id: 1,
+        dedup_id: "nb_reduce_missing".to_string(),
+        trader_id: tid,
+        sub_pos_id: "sub_nb_red_1".to_string(),
+        event_type: "REDUCE".to_string(),
+        inst_id: "UNLISTED-USDT-SWAP".to_string(),
+        pos_side: "long".to_string(),
+        trigger_price: Decimal::from_str("2.8").unwrap(),
+        current_price: Some(Decimal::from_str("2.8").unwrap()),
+        pos_size: None,
+        raw_data: Some(json!({})),
+        notify_status: "SENT".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: chrono::Utc::now(),
+    };
+    state.copytrade.process_event(&bad_reduce, "TRADER_TEST_1", "RouterTrader").await;
+    let qty_after_skip: String = sqlx::query_scalar(
+        "SELECT CAST(binance_qty AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'sub_nb_red_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(Decimal::from_str(&qty_after_skip).unwrap(), Decimal::from(10));
+
+    // 2. prev_size=10, cur_size=7 => reduce 30% => close 3, remain 7
+    let exact_reduce = okx_sentinel_backend::models::PositionEvent {
+        id: 2,
+        dedup_id: "nb_reduce_exact".to_string(),
+        trader_id: tid,
+        sub_pos_id: "sub_nb_red_1".to_string(),
+        event_type: "REDUCE".to_string(),
+        inst_id: "UNLISTED-USDT-SWAP".to_string(),
+        pos_side: "long".to_string(),
+        trigger_price: Decimal::from_str("2.8").unwrap(),
+        current_price: Some(Decimal::from_str("2.8").unwrap()),
+        pos_size: Some(Decimal::from(7)),
+        raw_data: Some(json!({ "prev_size": "10", "cur_size": "7" })),
+        notify_status: "SENT".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: chrono::Utc::now(),
+    };
+    state.copytrade.process_event(&exact_reduce, "TRADER_TEST_1", "RouterTrader").await;
+    let qty_after_exact: String = sqlx::query_scalar(
+        "SELECT CAST(binance_qty AS TEXT) FROM copy_trade_positions WHERE sub_pos_id = 'sub_nb_red_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(Decimal::from_str(&qty_after_exact).unwrap(), Decimal::from(7));
+    assert_eq!(*okx_order_sz.lock().await, vec!["30".to_string()]);
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_hyperliquid_live_venue_signs_leverage_and_order_wire_format() {
+    use okx_sentinel_backend::services::execution_router::{ExecutionRequest, VENUE_HYPERLIQUID};
+
+    const TEST_PK: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let ex_calls: Arc<tokio::sync::Mutex<Vec<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let ex_calls_cl = ex_calls.clone();
+
+    let hl_stub = axum::Router::new()
+        .route(
+            "/info",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                match body["type"].as_str().unwrap_or("") {
+                    "meta" => axum::Json(json!({
+                        "universe": [{ "name": "HYPE", "szDecimals": 2, "maxLeverage": 10 }]
+                    })),
+                    "allMids" => axum::Json(json!({ "HYPE": "25.0" })),
+                    _ => axum::Json(json!({})),
+                }
+            }),
+        )
+        .route(
+            "/exchange",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let calls = ex_calls_cl.clone();
+                async move {
+                    let is_lev = body["action"]["type"] == "updateLeverage";
+                    calls.lock().await.push(body);
+                    if is_lev {
+                        axum::Json(json!({ "status": "ok", "response": { "type": "default" } }))
+                    } else {
+                        axum::Json(json!({
+                            "status": "ok",
+                            "response": {
+                                "type": "order",
+                                "data": {
+                                    "statuses": [{
+                                        "filled": { "totalSz": "1.23", "avgPx": "25.1", "oid": 99001 }
+                                    }]
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+    let hl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hl_base = format!("http://{}", hl_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(hl_listener, hl_stub).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("hl_live.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let mut settings = test_settings(&db_url);
+    settings.hyperliquid_private_key = TEST_PK.to_string();
+    settings.hyperliquid_info_url = format!("{hl_base}/info");
+    settings.hyperliquid_exchange_url = format!("{hl_base}/exchange");
+    let state = AppState::build(pool.clone(), settings);
+
+    let res = state
+        .execution_router
+        .execute(
+            VENUE_HYPERLIQUID,
+            &ExecutionRequest {
+                symbol: "HYPEUSDT".to_string(),
+                inst_id: "HYPE-USDT-SWAP".to_string(),
+                order_side: "BUY".to_string(),
+                pos_side: "long".to_string(),
+                quantity: Decimal::from_str("1.239").unwrap(),
+                price: None,
+                reference_price: Some(Decimal::from(25)),
+                time_in_force: None,
+                reduce_only: false,
+                leverage: Some(15), // clamped to maxLeverage=10
+                client_order_id: Some("hl_live_seed_1".to_string()),
+                source_exchange: "hyperliquid".to_string(),
+            },
+        )
+        .await;
+    assert!(res.success, "expected success, got {:?}", res.error);
+    assert_eq!(res.data["orderId"], "99001");
+    assert_eq!(res.data["avgPrice"], "25.1");
+    assert_eq!(res.data["executedQty"], "1.23");
+
+    let calls = ex_calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["action"]["type"], "updateLeverage");
+    assert_eq!(calls[0]["action"]["leverage"], 10);
+    assert!(calls[0]["signature"]["r"].as_str().unwrap_or("").starts_with("0x"));
+    assert_eq!(calls[1]["action"]["type"], "order");
+    assert_eq!(calls[1]["action"]["orders"][0]["a"], 0);
+    assert_eq!(calls[1]["action"]["orders"][0]["b"], true);
+    assert_eq!(calls[1]["action"]["orders"][0]["s"], "1.23");
+    assert_eq!(calls[1]["action"]["orders"][0]["t"]["limit"]["tif"], "Ioc");
+    assert!(calls[1]["vaultAddress"].is_null());
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_smart_ratio_binance_lead_open_and_add_with_live_equity() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let now_str = Utc::now().to_rfc3339();
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'binance_lead', '4000000000000001234', 'SmartBn', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut settings = test_settings(&db_url);
+    settings.binance_target_trader_codes = vec!["4000000000000001234".to_string()];
+    settings.copy_sizing_mode = "smart_ratio".to_string();
+    settings.copy_invest_amount_usd = 1000.0;
+    settings.copy_smart_scale = 1.0;
+    settings.copy_below_min_action = "SKIP".to_string();
+    settings.copy_leverage_mode = "FOLLOW_TRADER".to_string();
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    let plugins = okx_sentinel_backend::plugins::PluginRegistry::new(pool.clone());
+    let bn_lead = Arc::new(okx_sentinel_backend::collectors::binance_lead::BinanceLeadAdapter::new(
+        pool.clone(),
+        plugins.clone(),
+    ));
+    let hl = Arc::new(okx_sentinel_backend::collectors::hyperliquid::HyperliquidAdapter::new(
+        plugins,
+    ));
+    // Trader marginBalance = 20,000 U (ignore AUM)
+    bn_lead
+        .seed_equity_cache("4000000000000001234", Decimal::from(20_000))
+        .await;
+
+    let svc = make_copy_service(&pool, settings, binance.clone(), okx, okx_ws)
+        .await
+        .with_signal_sources(hl, bn_lead);
+
+    // OPEN: 2 ETH @ 2000 = 4000 U / 20000 U = 20% => 1000 * 0.2 = 200 U => 0.1 ETH @ 2000, lev=8
+    let mut open_ev = make_event(
+        "OPEN",
+        "ETHUSDT",
+        "long",
+        Decimal::from(2_000),
+        "bn_ETHUSDT_long",
+        Some(Decimal::from(2)),
+        Some(json!({ "source": "binance_lead", "mode": "positions", "trader_leverage": "8" })),
+    );
+    open_ev.trader_id = tid;
+    svc.process_event(&open_ev, "4000000000000001234", "SmartBn").await;
+    assert_eq!(binance.orders.lock().await[0].2, Decimal::from_str("0.1").unwrap());
+    assert_eq!(binance.leverage_calls.lock().await[0].1, 8);
+
+    // ADD delta: prev=2, cur=3 => delta 1 ETH @ 2000 = 2000 U / 20000 U = 10% => 100 U => 0.05 ETH
+    let mut add_ev = make_event(
+        "ADD",
+        "ETHUSDT",
+        "long",
+        Decimal::from(2_000),
+        "bn_ETHUSDT_long",
+        Some(Decimal::from(3)),
+        Some(json!({
+            "source": "binance_lead",
+            "mode": "positions",
+            "prev_size": "2",
+            "cur_size": "3"
+        })),
+    );
+    add_ev.trader_id = tid;
+    svc.process_event(&add_ev, "4000000000000001234", "SmartBn").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(binance.orders.lock().await[1].2, Decimal::from_str("0.05").unwrap());
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_smart_ratio_hyperliquid_scale_and_okx_fail_closed_without_ref_equity() {
+    const HL_ADDR: &str = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let now_str = Utc::now().to_rfc3339();
+    let hl_tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 1, 'hyperliquid', ?1, 'SmartHl', 1, 5, ?2, ?2, 0) RETURNING id",
+    )
+    .bind(HL_ADDR)
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let okx_tid: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('default', 2, 'okx', 'OKX_SMART_1', 'SmartOkx', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut settings = test_settings(&db_url);
+    settings.binance_target_trader_codes = vec![HL_ADDR.to_string(), "OKX_SMART_1".to_string()];
+    settings.copy_sizing_mode = "smart_ratio".to_string();
+    settings.copy_invest_amount_usd = 500.0;
+    settings.copy_smart_scale = 2.0;
+    settings.copy_below_min_action = "SKIP".to_string();
+
+    let binance = Arc::new(FakeBinance::new());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let mut ct_map = HashMap::new();
+    ct_map.insert("ETH-USDT-SWAP".to_string(), Decimal::from_str("0.1").unwrap());
+    okx.seed_swap_ct_val_cache(ct_map).await;
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(2_000), None).await;
+
+    let plugins = okx_sentinel_backend::plugins::PluginRegistry::new(pool.clone());
+    let bn_lead = Arc::new(okx_sentinel_backend::collectors::binance_lead::BinanceLeadAdapter::new(
+        pool.clone(),
+        plugins.clone(),
+    ));
+    let hl = Arc::new(okx_sentinel_backend::collectors::hyperliquid::HyperliquidAdapter::new(
+        plugins,
+    ));
+    hl.seed_equity_cache(HL_ADDR, Decimal::from(10_000)).await;
+
+    let svc = make_copy_service(&pool, settings, binance.clone(), okx, okx_ws)
+        .await
+        .with_signal_sources(hl, bn_lead);
+
+    // 1. HL trader opens 1 ETH @ 2000 = 2000 U / 10000 U = 20% => 500 * 0.2 * scale(2) = 200 U => 0.1 ETH
+    let mut hl_ev = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "long",
+        Decimal::from(2_000),
+        "hl_ETH_long",
+        Some(Decimal::from(1)),
+        Some(json!({ "trader_leverage": "6" })),
+    );
+    hl_ev.trader_id = hl_tid;
+    svc.process_event(&hl_ev, HL_ADDR, "SmartHl").await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    assert_eq!(binance.orders.lock().await[0].2, Decimal::from_str("0.1").unwrap());
+
+    // 2. OKX trader with smart_ratio and NO trader_ref_equity_usd -> Fail-Closed SKIPPED
+    let mut okx_ev_skip = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2_000),
+        "okx_smart_skip",
+        Some(Decimal::from(10)), // 10 * ctVal(0.1) * 2000 = 2000 U
+        None,
+    );
+    okx_ev_skip.trader_id = okx_tid;
+    svc.process_event(&okx_ev_skip, "OKX_SMART_1", "SmartOkx").await;
+    assert_eq!(binance.orders.lock().await.len(), 1);
+    let skip_status: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_orders WHERE sub_pos_id = 'okx_smart_skip' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(skip_status, "SKIPPED");
+
+    // 3. Set manual trader_ref_equity_usd = 20000 => 2000/20000 = 10% => 500 * 0.1 * scale(2) = 100 U => 0.05 ETH
+    CopyRuleEngine::new(pool.clone())
+        .upsert_trader_rule(okx_sentinel_backend::services::rules::TraderCopyRule {
+            trader_id: okx_tid,
+            enabled: true,
+            notional_multiplier: None,
+            direction_filter: None,
+            reverse_copy: false,
+            take_profit_pct: None,
+            stop_loss_pct: None,
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec![],
+            sizing_mode: Some("smart_ratio".to_string()),
+            copy_ratio: None,
+            fixed_notional_usd: None,
+            max_order_notional_usd: None,
+            below_min_action: Some("SKIP".to_string()),
+            leverage_mode: None,
+            fixed_leverage: None,
+            invest_amount_usd: Some(500.0),
+            trader_ref_equity_usd: Some(20_000.0),
+            smart_scale: Some(2.0),
+            trader_stop_loss_usd: None,
+        })
+        .await
+        .unwrap();
+    let mut okx_ev_ok = make_event(
+        "OPEN",
+        "ETH-USDT-SWAP",
+        "short",
+        Decimal::from(2_000),
+        "okx_smart_ok",
+        Some(Decimal::from(10)),
+        None,
+    );
+    okx_ev_ok.trader_id = okx_tid;
+    svc.process_event(&okx_ev_ok, "OKX_SMART_1", "SmartOkx").await;
+    assert_eq!(binance.orders.lock().await.len(), 2);
+    assert_eq!(binance.orders.lock().await[1].2, Decimal::from_str("0.05").unwrap());
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_trader_smart_stop_loss_closes_positions_and_disables_copy() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    setup_trader_in_db(&pool).await;
+
+    let mut settings = test_settings(&db_url);
+    settings.binance_target_trader_codes = vec!["TRADER_TEST_1".to_string()];
+
+    let binance = Arc::new(FakeBinance::new());
+    binance
+        .live_positions
+        .lock()
+        .await
+        .insert("ETHUSDT".into(), Decimal::from_str("0.5").unwrap());
+    let okx = Arc::new(OKXExchangeAdapter::new(&settings));
+    let okx_ws = OkxWsClient::new("ws://127.0.0.1:0", false);
+    // Opened long 0.5 ETH @ 2000; live price dropped to 1800 => unrealized loss = 100 U >= SL 80 U
+    okx_ws.seed_ticker("ETH-USDT-SWAP", Decimal::from(1_800), None).await;
+    let svc = make_copy_service(&pool, settings, binance.clone(), okx, okx_ws).await;
+
+    CopyRuleEngine::new(pool.clone())
+        .upsert_trader_rule(okx_sentinel_backend::services::rules::TraderCopyRule {
+            trader_id: 1,
+            enabled: true,
+            notional_multiplier: None,
+            direction_filter: None,
+            reverse_copy: false,
+            take_profit_pct: None,
+            stop_loss_pct: None,
+            symbol_whitelist: vec![],
+            symbol_blacklist: vec![],
+            sizing_mode: Some("smart_ratio".to_string()),
+            copy_ratio: None,
+            fixed_notional_usd: None,
+            max_order_notional_usd: None,
+            below_min_action: None,
+            leverage_mode: None,
+            fixed_leverage: None,
+            invest_amount_usd: Some(500.0),
+            trader_ref_equity_usd: None,
+            smart_scale: None,
+            trader_stop_loss_usd: Some(80.0),
+        })
+        .await
+        .unwrap();
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol,
+            side, binance_qty, open_price, leverage, notional_usd,
+            status, is_reversed, created_at, updated_at, is_deleted
+        ) VALUES (
+            'owner', 1, 'SUB_SMART_SL_1', 'ETH-USDT-SWAP', 'ETHUSDT',
+            'long', '0.5', '2000', 10, '1000',
+            'open', 0, ?1, ?1, 0
+        )
+        "#,
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO trader_subscriptions (user_id, trader_id, slot_no, copy_enabled, is_active, created_at, updated_at) VALUES ('owner', 1, 1, 1, 1, ?1, ?1)",
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let triggered = svc.check_trader_smart_stop_losses().await;
+    assert_eq!(triggered, 1);
+
+    let pos_status: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_positions WHERE sub_pos_id = 'SUB_SMART_SL_1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pos_status, "closed");
+
+    let ord_action: String = sqlx::query_scalar(
+        "SELECT action FROM copy_trade_orders WHERE sub_pos_id = 'SUB_SMART_SL_1' LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ord_action, "SMART_SL");
+
+    let copy_enabled: i64 = sqlx::query_scalar(
+        "SELECT copy_enabled FROM trader_subscriptions WHERE user_id = 'owner' AND trader_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(copy_enabled, 0);
 
     pool.close().await;
 }

@@ -28,6 +28,11 @@ pub struct Settings {
     pub binance_api_key: String,
     pub binance_secret_key: String,
     pub binance_futures_base_url: String,
+    pub hyperliquid_wallet_address: String,
+    pub hyperliquid_private_key: String,
+    pub hyperliquid_vault_address: String,
+    pub hyperliquid_exchange_url: String,
+    pub hyperliquid_info_url: String,
     pub binance_copy_trade_enabled: bool,
     pub binance_target_trader_codes: Vec<String>,
     pub binance_notional_multiplier: f64,
@@ -43,6 +48,15 @@ pub struct Settings {
     pub copy_limit_move_price_ticks: i64,
     pub copy_limit_expire_fallback_market: bool,
     pub copy_limit_poll_interval_sec: u64,
+    pub copy_sizing_mode: String,
+    pub copy_fixed_notional_usd: f64,
+    pub copy_ratio: f64,
+    pub copy_max_order_notional_usd: Option<f64>,
+    pub copy_below_min_action: String,
+    pub copy_leverage_mode: String,
+    pub copy_fixed_leverage: i64,
+    pub copy_invest_amount_usd: f64,
+    pub copy_smart_scale: f64,
 
     pub server_host: String,
     pub server_port: u16,
@@ -329,6 +343,25 @@ impl Settings {
             )
             .trim_end_matches('/')
             .to_string(),
+            hyperliquid_wallet_address: env_str("HYPERLIQUID_WALLET_ADDRESS", "")
+                .trim()
+                .to_ascii_lowercase(),
+            hyperliquid_private_key: env_str("HYPERLIQUID_PRIVATE_KEY", "").trim().to_string(),
+            hyperliquid_vault_address: env_str("HYPERLIQUID_VAULT_ADDRESS", "")
+                .trim()
+                .to_ascii_lowercase(),
+            hyperliquid_exchange_url: env_str(
+                "HYPERLIQUID_EXCHANGE_URL",
+                "https://api.hyperliquid.xyz/exchange",
+            )
+            .trim_end_matches('/')
+            .to_string(),
+            hyperliquid_info_url: env_str(
+                "HYPERLIQUID_INFO_URL",
+                "https://api.hyperliquid.xyz/info",
+            )
+            .trim_end_matches('/')
+            .to_string(),
             binance_copy_trade_enabled: env_bool("BINANCE_COPY_TRADE_ENABLED", false),
             binance_target_trader_codes: target_codes,
             binance_notional_multiplier: env_f64("BINANCE_NOTIONAL_MULTIPLIER", 10.0),
@@ -346,6 +379,43 @@ impl Settings {
             copy_limit_expire_fallback_market: env_bool("COPY_LIMIT_EXPIRE_FALLBACK_MARKET", false),
             copy_limit_poll_interval_sec: env_i64("COPY_LIMIT_POLL_INTERVAL_SEC", 5).clamp(2, 60)
                 as u64,
+            copy_sizing_mode: {
+                let m = env_str("COPY_SIZING_MODE", "min_notional_mult").to_lowercase();
+                if matches!(
+                    m.as_str(),
+                    "min_notional_mult" | "fixed_notional" | "proportional" | "smart_ratio"
+                ) {
+                    m
+                } else {
+                    "min_notional_mult".to_string()
+                }
+            },
+            copy_fixed_notional_usd: env_f64("COPY_FIXED_NOTIONAL_USD", 50.0).clamp(1.0, 1_000_000.0),
+            copy_ratio: env_f64("COPY_RATIO", 0.1).clamp(0.0001, 100.0),
+            copy_max_order_notional_usd: env_opt_str("COPY_MAX_ORDER_NOTIONAL_USD")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(1.0, 10_000_000.0)),
+            copy_below_min_action: {
+                let a = env_str("COPY_BELOW_MIN_ACTION", "CLAMP_MIN").to_uppercase();
+                if matches!(a.as_str(), "SKIP" | "CLAMP_MIN") {
+                    a
+                } else {
+                    "CLAMP_MIN".to_string()
+                }
+            },
+            copy_leverage_mode: {
+                let lm = env_str("COPY_LEVERAGE_MODE", "MAX_CAP").to_uppercase();
+                if matches!(lm.as_str(), "MAX_CAP" | "FOLLOW_TRADER" | "FIXED") {
+                    lm
+                } else {
+                    "MAX_CAP".to_string()
+                }
+            },
+            copy_fixed_leverage: env_i64("COPY_FIXED_LEVERAGE", 10).clamp(1, 125),
+            copy_invest_amount_usd: env_f64("COPY_INVEST_AMOUNT_USD", 500.0)
+                .clamp(1.0, 10_000_000.0),
+            copy_smart_scale: env_f64("COPY_SMART_SCALE", 1.0).clamp(0.1, 10.0),
             server_host: env_str("SERVER_HOST", "0.0.0.0"),
             server_port: env::var("SERVER_PORT")
                 .ok()

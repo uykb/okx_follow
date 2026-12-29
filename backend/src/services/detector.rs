@@ -115,6 +115,12 @@ impl ChangeDetector {
                     event_raw.insert("prev_size".to_string(), json!(prev_size.to_string()));
                     event_raw.insert("cur_size".to_string(), json!(cur_size.to_string()));
                     event_raw.insert("open_time_ms".to_string(), json!(cur_pos.open_time));
+                    if cur_pos.leverage > Decimal::ZERO {
+                        event_raw.insert(
+                            "trader_leverage".to_string(),
+                            json!(cur_pos.leverage.normalize().to_string()),
+                        );
+                    }
 
                     let u_time_ms = cur_pos
                         .raw_data
@@ -181,6 +187,12 @@ impl ChangeDetector {
                 event_raw.insert("is_subpos_add".to_string(), json!(is_subpos_add));
                 event_raw.insert("prev_total_size".to_string(), json!(prev_total_size.to_string()));
                 event_raw.insert("open_time_ms".to_string(), json!(cur_pos.open_time));
+                if cur_pos.leverage > Decimal::ZERO {
+                    event_raw.insert(
+                        "trader_leverage".to_string(),
+                        json!(cur_pos.leverage.normalize().to_string()),
+                    );
+                }
                 let signal_ms = if cur_pos.open_time > 0 {
                     cur_pos.open_time
                 } else {

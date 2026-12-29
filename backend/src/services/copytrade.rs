@@ -28,7 +28,10 @@ use crate::{
     models::{CopyTradePosition, PositionEvent},
     services::{
         detector::ChangeDetector,
-        execution_router::{ExecutionRequest, ExecutionRouter, VENUE_BINANCE_FUTURES},
+        execution_router::{
+            ExecutionRequest, ExecutionRouter, VENUE_BINANCE_FUTURES, VENUE_HYPERLIQUID,
+            VENUE_OKX_SWAP,
+        },
         locks::SymbolLockRegistry,
         metrics::MetricsRegistry,
         notifier::{NotifierBackend, StateDeltaEvent},
@@ -259,9 +262,233 @@ impl CopyTradeService {
     async fn determine_leverage(&self, binance_symbol: &str) -> i64 {
         let max_lev = self.binance.get_symbol_max_leverage(binance_symbol).await;
         if let Some(&cap) = self.config.snapshot().binance_symbol_leverage_caps.get(binance_symbol) {
-            max_lev.min(cap)
+            max_lev.min(cap).max(1)
         } else {
-            max_lev
+            max_lev.max(1)
+        }
+    }
+
+    fn dec_from_f64_clean(val: f64) -> Option<Decimal> {
+        if !val.is_finite() {
+            return None;
+        }
+        Decimal::from_str(&format!("{val}"))
+            .ok()
+            .or_else(|| Decimal::from_f64_retain(val))
+            .map(|d| d.normalize())
+    }
+
+    pub fn extract_trader_leverage(event: &PositionEvent) -> Option<i64> {
+        let raw = event.raw_data.as_ref()?.as_object()?;
+        if raw
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(|m| m.eq_ignore_ascii_case("shadow_ledger"))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let candidate = raw
+            .get("trader_leverage")
+            .or_else(|| raw.get("lever"))
+            .or_else(|| raw.get("leverage"))
+            .or_else(|| {
+                raw.get("position")
+                    .and_then(|p| p.get("leverage"))
+                    .and_then(|l| l.get("value"))
+            });
+        let dec = Self::safe_decimal_val(candidate);
+        if dec < Decimal::ONE {
+            return None;
+        }
+        let rounded = dec.round();
+        rounded.to_string().parse::<i64>().ok().filter(|&v| v >= 1)
+    }
+
+    async fn determine_leverage_for(
+        &self,
+        binance_symbol: &str,
+        leverage_mode: &str,
+        fixed_leverage: i64,
+        trader_leverage: Option<i64>,
+    ) -> i64 {
+        let cap_lev = self.determine_leverage(binance_symbol).await;
+        match leverage_mode.trim().to_ascii_uppercase().as_str() {
+            "FOLLOW_TRADER" => trader_leverage
+                .map(|l| l.min(cap_lev).max(1))
+                .unwrap_or(cap_lev),
+            "FIXED" => fixed_leverage.clamp(1, 125).min(cap_lev).max(1),
+            _ => cap_lev,
+        }
+    }
+
+    async fn resolve_trader_equity_usd(
+        &self,
+        trader_id: i64,
+        source_exchange: &str,
+        ref_override: Option<f64>,
+    ) -> Option<(Decimal, &'static str)> {
+        if let Some(ov) = ref_override.filter(|v| v.is_finite() && *v > 0.0) {
+            if let Some(dec) = Self::dec_from_f64_clean(ov).filter(|&d| d > Decimal::ZERO) {
+                return Some((dec, "manual_ref"));
+            }
+        }
+        let unique_code: String = sqlx::query_scalar(
+            "SELECT unique_code FROM monitored_traders WHERE id = ?1 LIMIT 1",
+        )
+        .bind(trader_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()?;
+
+        match source_exchange.trim().to_ascii_lowercase().as_str() {
+            "binance" | "binance_lead" => self
+                .binance_lead
+                .as_ref()?
+                .get_or_fetch_equity(&unique_code)
+                .await
+                .map(|eq| (eq, "binance_live")),
+            "hyperliquid" => self
+                .hyperliquid
+                .as_ref()?
+                .get_or_fetch_equity(&unique_code)
+                .await
+                .map(|eq| (eq, "hl_live")),
+            _ => None,
+        }
+    }
+
+    async fn estimate_trader_trade_notional(
+        &self,
+        event: &PositionEvent,
+        source_exchange: &str,
+        fallback_price: Decimal,
+    ) -> Option<Decimal> {
+        let raw_opt = event.raw_data.as_ref().and_then(|v| v.as_object());
+        let is_subpos_add = raw_opt
+            .and_then(|m| m.get("is_subpos_add"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let is_same_subpos_add = event.event_type == "ADD" && !is_subpos_add;
+        let (trade_qty, cur_size_opt, prev_size_opt) = if is_same_subpos_add {
+            let prev_size = Self::safe_decimal_val(raw_opt.and_then(|m| m.get("prev_size")));
+            let cur_size = Self::safe_decimal_val(raw_opt.and_then(|m| m.get("cur_size")))
+                .max(event.pos_size.unwrap_or(Decimal::ZERO));
+            if prev_size > Decimal::ZERO && cur_size > prev_size {
+                (cur_size - prev_size, Some(cur_size), Some(prev_size))
+            } else {
+                (Decimal::ZERO, Some(cur_size), Some(prev_size))
+            }
+        } else {
+            let qty = event
+                .pos_size
+                .filter(|&d| d > Decimal::ZERO)
+                .unwrap_or_else(|| {
+                    event
+                        .raw_data
+                        .as_ref()
+                        .map(|r| ChangeDetector::extract_pos_size(r, None))
+                        .unwrap_or(Decimal::ZERO)
+                });
+            (qty, Some(qty), None)
+        };
+
+        let px = if event.trigger_price > Decimal::ZERO {
+            event.trigger_price
+        } else {
+            fallback_price
+        };
+
+        let src = source_exchange.trim().to_ascii_lowercase();
+        let notional = match src.as_str() {
+            "okx" => {
+                if trade_qty > Decimal::ZERO && px > Decimal::ZERO {
+                    if let Some(ct_val) = self.okx.get_swap_ct_val(&event.inst_id).await {
+                        if ct_val > Decimal::ZERO {
+                            let val = trade_qty * ct_val * px;
+                            if val > Decimal::ZERO {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+                let raw_notional = {
+                    let n = Self::safe_decimal_val(raw_opt.and_then(|m| m.get("notionalUsd")));
+                    if n > Decimal::ZERO {
+                        n
+                    } else {
+                        let margin = Self::safe_decimal_val(
+                            raw_opt.and_then(|m| m.get("margin").or_else(|| m.get("imr"))),
+                        );
+                        let lever = Self::safe_decimal_val(
+                            raw_opt
+                                .and_then(|m| m.get("lever").or_else(|| m.get("trader_leverage"))),
+                        );
+                        if margin > Decimal::ZERO && lever > Decimal::ZERO {
+                            margin * lever
+                        } else {
+                            Decimal::ZERO
+                        }
+                    }
+                };
+                if raw_notional > Decimal::ZERO {
+                    if is_same_subpos_add {
+                        if let (Some(cur), Some(prev)) = (cur_size_opt, prev_size_opt) {
+                            if cur > prev && prev > Decimal::ZERO {
+                                raw_notional * (cur - prev) / cur
+                            } else {
+                                Decimal::ZERO
+                            }
+                        } else {
+                            Decimal::ZERO
+                        }
+                    } else {
+                        raw_notional
+                    }
+                } else {
+                    Decimal::ZERO
+                }
+            }
+            "binance" | "binance_lead" => {
+                if trade_qty > Decimal::ZERO && px > Decimal::ZERO {
+                    trade_qty * px
+                } else {
+                    Decimal::ZERO
+                }
+            }
+            "hyperliquid" => {
+                if trade_qty > Decimal::ZERO && px > Decimal::ZERO {
+                    trade_qty * px
+                } else if !is_same_subpos_add {
+                    Self::safe_decimal_val(
+                        raw_opt
+                            .and_then(|m| m.get("position"))
+                            .and_then(|p| p.get("positionValue")),
+                    )
+                } else {
+                    Decimal::ZERO
+                }
+            }
+            _ => {
+                let explicit = Self::safe_decimal_val(
+                    raw_opt.and_then(|m| m.get("notional_usd").or_else(|| m.get("notionalUsd"))),
+                );
+                if explicit > Decimal::ZERO {
+                    explicit
+                } else if trade_qty > Decimal::ZERO && px > Decimal::ZERO {
+                    trade_qty * px
+                } else {
+                    Decimal::ZERO
+                }
+            }
+        };
+
+        if notional > Decimal::ZERO {
+            Some(notional)
+        } else {
+            None
         }
     }
 
@@ -659,13 +886,52 @@ impl CopyTradeService {
             VENUE_BINANCE_FUTURES.to_string()
         };
         let rules = match self.binance.get_symbol_rules(binance_symbol).await {
+            Some(r) if target_venue == VENUE_BINANCE_FUTURES => r,
+            _ if target_venue == VENUE_OKX_SWAP => {
+                let okx_inst = crate::services::execution_router::OkxSwapVenue::symbol_to_swap_inst(
+                    binance_symbol,
+                    &event.inst_id,
+                );
+                match self.okx.get_swap_instrument_rules(&okx_inst).await {
+                    Some(ir) => {
+                        let min_qty = (ir.min_sz * ir.ct_val).normalize();
+                        let step_size = (ir.lot_sz * ir.ct_val).normalize();
+                        crate::collectors::binance::SymbolRules {
+                            min_qty: if min_qty > Decimal::ZERO { min_qty } else { Decimal::from_str("0.001").unwrap() },
+                            step_size: if step_size > Decimal::ZERO { step_size } else { Decimal::from_str("0.001").unwrap() },
+                            min_notional: Decimal::from(5),
+                            tick_size: ir.tick_sz,
+                        }
+                    }
+                    None => crate::collectors::binance::SymbolRules {
+                        min_qty: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
+                        step_size: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
+                        min_notional: Decimal::from(5),
+                        tick_size: Decimal::from_str("0.01").unwrap_or(Decimal::ONE),
+                    },
+                }
+            }
+            _ if target_venue == VENUE_HYPERLIQUID => {
+                let coin = crate::services::execution_router::HyperliquidVenue::symbol_to_coin(
+                    binance_symbol,
+                );
+                let step = if let Some(ref hl) = self.hyperliquid {
+                    let info_url = self.config.snapshot().hyperliquid_info_url.clone();
+                    hl.get_asset_meta_at(&info_url, &coin)
+                        .await
+                        .map(|m| Decimal::new(1, m.sz_decimals))
+                        .unwrap_or_else(|| Decimal::from_str("0.001").unwrap())
+                } else {
+                    Decimal::from_str("0.001").unwrap()
+                };
+                crate::collectors::binance::SymbolRules {
+                    min_qty: step,
+                    step_size: step,
+                    min_notional: Decimal::from(10),
+                    tick_size: Decimal::from_str("0.01").unwrap_or(Decimal::ONE),
+                }
+            }
             Some(r) => r,
-            None if target_venue != VENUE_BINANCE_FUTURES => crate::collectors::binance::SymbolRules {
-                min_qty: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
-                step_size: Decimal::from_str("0.001").unwrap_or(Decimal::ONE),
-                min_notional: Decimal::from(5),
-                tick_size: Decimal::from_str("0.01").unwrap_or(Decimal::ONE),
-            },
             None => {
                 tracing::error!(symbol = %binance_symbol, "Cannot get symbol rules");
                 return;
@@ -711,11 +977,48 @@ impl CopyTradeService {
             .await;
             return;
         }
-        let mult_f64 = eff_rule
+        let eff_sizing_mode = eff_rule
+            .sizing_mode
+            .as_deref()
+            .unwrap_or(cfg.copy_sizing_mode.as_str())
+            .trim()
+            .to_ascii_lowercase();
+        let eff_mult_f64 = eff_rule
             .notional_multiplier
             .unwrap_or(cfg.binance_notional_multiplier);
-        let mult = Decimal::from_f64_retain(mult_f64).unwrap_or(Decimal::from(10));
-        let base_notional = rules.min_notional * mult;
+        let eff_fixed_notional_f64 = eff_rule
+            .fixed_notional_usd
+            .unwrap_or(cfg.copy_fixed_notional_usd);
+        let eff_copy_ratio_f64 = eff_rule.copy_ratio.unwrap_or(cfg.copy_ratio);
+        let eff_max_notional_f64 = eff_rule
+            .max_order_notional_usd
+            .or(cfg.copy_max_order_notional_usd);
+        let eff_below_min_action = eff_rule
+            .below_min_action
+            .as_deref()
+            .unwrap_or(cfg.copy_below_min_action.as_str())
+            .trim()
+            .to_ascii_uppercase();
+        let eff_leverage_mode = eff_rule
+            .leverage_mode
+            .as_deref()
+            .unwrap_or(cfg.copy_leverage_mode.as_str())
+            .trim()
+            .to_ascii_uppercase();
+        let eff_fixed_leverage = eff_rule.fixed_leverage.unwrap_or(cfg.copy_fixed_leverage);
+        let eff_invest_amount_f64 = eff_rule
+            .invest_amount_usd
+            .unwrap_or(cfg.copy_invest_amount_usd);
+        let eff_smart_scale_f64 = eff_rule.smart_scale.unwrap_or(cfg.copy_smart_scale);
+        let eff_trader_ref_equity_f64 = eff_rule.trader_ref_equity_usd;
+
+        let mult = Self::dec_from_f64_clean(eff_mult_f64).unwrap_or(Decimal::from(10));
+        let base_notional = match eff_sizing_mode.as_str() {
+            "fixed_notional" => {
+                Self::dec_from_f64_clean(eff_fixed_notional_f64).unwrap_or(Decimal::from(50))
+            }
+            _ => rules.min_notional * mult,
+        };
 
         let is_okx_source = source_exchange.eq_ignore_ascii_case("okx");
         if is_okx_source {
@@ -801,7 +1104,148 @@ impl CopyTradeService {
             .find(|p| p.sub_pos_id == event.sub_pos_id);
 
         // 3. Compute dynamic order size & favorable/unfavorable split
-        let (target_notional, add_ratio) = if event.event_type == "ADD" {
+        let mut sizing_note: Option<String> = None;
+        let (mut target_notional, add_ratio) = if eff_sizing_mode == "smart_ratio" {
+            let Some(trader_notional) = self
+                .estimate_trader_trade_notional(event, &source_exchange, sizing_price)
+                .await
+            else {
+                let err_msg = "智能跟单无法计算交易员仓位名义价值，已安全跳过";
+                self.metrics.inc_order_skipped();
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    order_side,
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some(err_msg),
+                    &json!({ "sizing_mode": "smart_ratio", "reason": "missing_trader_notional" }),
+                )
+                .await;
+                let msg = format!(
+                    "⚠️ <b>【跟单跳过 - 无法计算智能仓位】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                     📝 原因: {err_msg}\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    event.event_type
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            };
+            let Some((trader_equity, eq_source)) = self
+                .resolve_trader_equity_usd(
+                    event.trader_id,
+                    &source_exchange,
+                    eff_trader_ref_equity_f64,
+                )
+                .await
+            else {
+                let err_msg = "智能跟单缺少交易员账户权益（BN/HL 未采集到且未设置参考权益），已安全跳过";
+                self.metrics.inc_order_skipped();
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    order_side,
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some(err_msg),
+                    &json!({ "sizing_mode": "smart_ratio", "reason": "missing_trader_equity" }),
+                )
+                .await;
+                let msg = format!(
+                    "⚠️ <b>【跟单跳过 - 缺少交易员权益】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                     📝 原因: {err_msg}\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    event.event_type
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            };
+            let invest_dec =
+                Self::dec_from_f64_clean(eff_invest_amount_f64).unwrap_or(Decimal::from(500));
+            let scale_dec = Self::dec_from_f64_clean(eff_smart_scale_f64).unwrap_or(Decimal::ONE);
+            let weight = trader_notional / trader_equity;
+            let scaled = invest_dec * weight * scale_dec;
+            let scale_suffix = if scale_dec != Decimal::ONE {
+                format!(" × {scale_dec}x")
+            } else {
+                String::new()
+            };
+            sizing_note = Some(format!(
+                "智能跟单 投资 {:.0} U × 占比 {:.2}% (权益 {:.0} U · {eq_source}){scale_suffix}",
+                invest_dec,
+                weight * Decimal::from(100),
+                trader_equity
+            ));
+            (scaled, None)
+        } else if eff_sizing_mode == "proportional" {
+            let Some(trader_notional) = self
+                .estimate_trader_trade_notional(event, &source_exchange, sizing_price)
+                .await
+            else {
+                let err_msg = "等比跟单无法计算交易员仓位名义价值，已安全跳过";
+                tracing::warn!(
+                    symbol = %binance_symbol,
+                    inst_id = %event.inst_id,
+                    source = %source_exchange,
+                    "Proportional sizing failed closed: missing trader notional"
+                );
+                self.metrics.inc_order_skipped();
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    order_side,
+                    Decimal::ZERO,
+                    None,
+                    None,
+                    "SKIPPED",
+                    Some(err_msg),
+                    &json!({ "sizing_mode": "proportional", "reason": "missing_trader_notional" }),
+                )
+                .await;
+                let msg = format!(
+                    "⚠️ <b>【跟单跳过 - 无法计算等比仓位】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                     📝 原因: {err_msg}\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    event.event_type
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            };
+            let ratio_dec =
+                Self::dec_from_f64_clean(eff_copy_ratio_f64).unwrap_or_else(|| Decimal::from_str("0.1").unwrap());
+            let scaled = trader_notional * ratio_dec;
+            sizing_note = Some(format!(
+                "等比 {:.2}% (交易员约 {:.1} U)",
+                ratio_dec * Decimal::from(100),
+                trader_notional
+            ));
+            (scaled, None)
+        } else if event.event_type == "ADD" {
             self.calculate_add_target_notional(
                 event,
                 base_notional,
@@ -810,8 +1254,83 @@ impl CopyTradeService {
                 &symbol_open_positions,
             )
         } else {
+            if eff_sizing_mode == "fixed_notional" {
+                sizing_note = Some(format!("定额 {:.1} U", base_notional));
+            }
             (base_notional, None)
         };
+
+        if let Some(cap_f64) = eff_max_notional_f64 {
+            if let Some(cap_dec) = Self::dec_from_f64_clean(cap_f64).filter(|&d| d > Decimal::ZERO) {
+                if target_notional > cap_dec {
+                    tracing::warn!(
+                        symbol = %binance_symbol,
+                        target = %target_notional,
+                        cap = %cap_dec,
+                        "Order notional clamped to max_order_notional_usd"
+                    );
+                    target_notional = cap_dec;
+                    sizing_note = Some(match sizing_note {
+                        Some(n) => format!("{n} · 上限封顶 {:.1} U", cap_dec),
+                        None => format!("上限封顶 {:.1} U", cap_dec),
+                    });
+                }
+            }
+        }
+
+        if eff_below_min_action == "SKIP" {
+            let raw_qty = format_quantity(target_notional / sizing_price, rules.step_size);
+            if target_notional < rules.min_notional
+                || raw_qty < rules.min_qty
+                || raw_qty * sizing_price < rules.min_notional
+            {
+                let err_msg = format!(
+                    "目标名义 {:.2} U 低于最小下单门槛 {:.2} U，已按策略跳过",
+                    target_notional, rules.min_notional
+                );
+                tracing::info!(
+                    symbol = %binance_symbol,
+                    target = %target_notional,
+                    min_notional = %rules.min_notional,
+                    raw_qty = %raw_qty,
+                    min_qty = %rules.min_qty,
+                    "Skipped copy order below min notional/qty"
+                );
+                self.metrics.inc_order_skipped();
+                self.insert_order_log(
+                    event.trader_id,
+                    &event.sub_pos_id,
+                    &event.event_type,
+                    binance_symbol,
+                    None,
+                    None,
+                    order_side,
+                    Decimal::ZERO,
+                    None,
+                    Some(target_notional),
+                    "SKIPPED",
+                    Some(&err_msg),
+                    &json!({
+                        "sizing_mode": eff_sizing_mode,
+                        "below_min_action": "SKIP",
+                        "target_notional": target_notional.to_string(),
+                        "min_notional": rules.min_notional.to_string(),
+                    }),
+                )
+                .await;
+                let msg = format!(
+                    "ℹ️ <b>【跟单跳过 - 低于最小下单额】</b>\n\
+                     ━━━━━━━━━━━━━━━━━━━━\n\
+                     👤 交易员: <b>{trader_name}</b>\n\
+                     🪙 标的: <code>{binance_symbol}</code> ({})\n\
+                     📝 说明: {err_msg}\n\
+                     ━━━━━━━━━━━━━━━━━━━━",
+                    event.event_type
+                );
+                self.notifier.send_html_message(&msg).await;
+                return;
+            }
+        }
 
         let total_qty = calculate_order_quantity(
             target_notional,
@@ -835,7 +1354,9 @@ impl CopyTradeService {
         let limit_price = format_price(raw_limit_px, rules.tick_size);
 
         let (formatted_qty, pending_limit_qty, split_fallback_reason) =
-            if !favorable && limit_price > Decimal::ZERO {
+            if target_venue != VENUE_BINANCE_FUTURES {
+                (total_qty, None, None)
+            } else if !favorable && limit_price > Decimal::ZERO {
                 let half_ratio =
                     Decimal::from_f64_retain(cfg.copy_unfavorable_half_ratio)
                         .unwrap_or_else(|| Decimal::from_str("0.5").unwrap());
@@ -936,11 +1457,33 @@ impl CopyTradeService {
 
         // 4. Only set margin type & leverage after risk guards pass (never churn or touch reserved symbols)
         let actual_leverage = if symbol_open_positions.is_empty() {
-            self.binance
-                .set_margin_type(binance_symbol, &cfg.binance_margin_type)
-                .await;
-            let target_lev = self.determine_leverage(binance_symbol).await;
-            self.binance.set_leverage(binance_symbol, target_lev).await
+            let trader_lev = Self::extract_trader_leverage(event);
+            if target_venue == VENUE_BINANCE_FUTURES {
+                self.binance
+                    .set_margin_type(binance_symbol, &cfg.binance_margin_type)
+                    .await;
+                let target_lev = self
+                    .determine_leverage_for(
+                        binance_symbol,
+                        &eff_leverage_mode,
+                        eff_fixed_leverage,
+                        trader_lev,
+                    )
+                    .await;
+                self.binance.set_leverage(binance_symbol, target_lev).await
+            } else {
+                let cap_lev = cfg
+                    .binance_symbol_leverage_caps
+                    .get(binance_symbol)
+                    .copied()
+                    .unwrap_or(20)
+                    .max(1);
+                match eff_leverage_mode.as_str() {
+                    "FOLLOW_TRADER" => trader_lev.map(|l| l.min(cap_lev).max(1)).unwrap_or(cap_lev),
+                    "FIXED" => eff_fixed_leverage.clamp(1, 125).min(cap_lev).max(1),
+                    _ => cap_lev,
+                }
+            }
         } else {
             symbol_open_positions[0].leverage
         };
@@ -949,12 +1492,8 @@ impl CopyTradeService {
             if event.event_type == "ADD" { "a" } else { "o" },
             &event.dedup_id,
         );
-        let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
         let open_pos_side_label = if order_side == "SELL" { "short" } else { "long" };
         let order_res = if let Some(ref router) = self.execution_router {
-            let target_venue = router
-                .resolve_venue_id(binance_symbol, &source_exchange)
-                .await;
             if target_venue == VENUE_BINANCE_FUTURES {
                 let pos_side_param = router
                     .resolve_binance_position_side(open_pos_side_label)
@@ -977,6 +1516,7 @@ impl CopyTradeService {
                     pos_side: open_pos_side_label.to_string(),
                     quantity: formatted_qty,
                     price: None,
+                    reference_price: Some(sizing_price),
                     time_in_force: None,
                     reduce_only: false,
                     leverage: Some(actual_leverage),
@@ -1163,6 +1703,7 @@ impl CopyTradeService {
                             pos_side: open_pos_side_label.to_string(),
                             quantity: rem_qty,
                             price: Some(limit_price),
+                            reference_price: Some(sizing_price),
                             time_in_force: Some(tif.to_string()),
                             reduce_only: false,
                             leverage: Some(actual_leverage),
@@ -1344,6 +1885,9 @@ impl CopyTradeService {
             let ratio_line = add_ratio
                 .map(|r| format!("\n📐 动态权重: <b>{:.2}x</b> (按交易员增量等比放大)", r))
                 .unwrap_or_default();
+            let sizing_line = sizing_note
+                .map(|n| format!("\n⚖️ 仓位策略: <b>{n}</b>"))
+                .unwrap_or_default();
             let direction_text = if order_side == "SELL" {
                 "做空 🔴 (SELL)"
             } else {
@@ -1360,7 +1904,7 @@ impl CopyTradeService {
                  👤 交易员: <b>{trader_name}</b>\n\
                  🪙 标的代码: <code>{binance_symbol}</code>\n\
                  🧭 持仓方向: <b>{direction_text}</b>{okx_judge_line}\n\
-                 📊 立即成交: <code>{formatted_qty}</code> (名义价值约 {real_notional:.1} USDT){ratio_line}{limit_summary_line}\n\
+                 📊 立即成交: <code>{formatted_qty}</code> (名义价值约 {real_notional:.1} USDT){sizing_line}{ratio_line}{limit_summary_line}\n\
                  💲 成交均价: <code>{avg_px}</code> (持仓均价: <code>{tracked_open_price:.4}</code>)\n\
                  ⚡ 杠杆模式: <b>{actual_leverage}x</b> ({} 全仓){drift_warning_line}\n\
                  ⏱ 发生时间: {} (GMT+8)\n\
@@ -1631,7 +2175,7 @@ impl CopyTradeService {
             .map(|r| row_to_copy_position(&r)),
         };
 
-        // Non-Binance venues route closes directly through ExecutionRouter without querying Binance risk
+        // Non-Binance venues query live venue position before routing reduce/close
         if let Some(ref router) = self.execution_router {
             let source_exchange = self.resolve_trader_source_exchange(event.trader_id).await;
             let target_venue = router
@@ -1641,18 +2185,235 @@ impl CopyTradeService {
                 let Some(pos) = open_pos else {
                     return;
                 };
+                let now_check = Utc::now().to_rfc3339();
+                let live_venue_qty_opt: Option<Decimal> = match target_venue.as_str() {
+                    VENUE_OKX_SWAP => {
+                        let okx_inst =
+                            crate::services::execution_router::OkxSwapVenue::symbol_to_swap_inst(
+                                binance_symbol,
+                                &event.inst_id,
+                            );
+                        let ct_val = self
+                            .okx
+                            .get_swap_ct_val(&okx_inst)
+                            .await
+                            .unwrap_or(Decimal::ONE);
+                        match self.okx.get_account_positions(Some(&okx_inst)).await {
+                            Ok(list) => {
+                                let mut matched = Decimal::ZERO;
+                                for item in list {
+                                    let pos_val = Self::safe_decimal_val(item.get("pos"));
+                                    if pos_val == Decimal::ZERO {
+                                        continue;
+                                    }
+                                    let ps = item
+                                        .get("posSide")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("net")
+                                        .to_ascii_lowercase();
+                                    let side_matches = match ps.as_str() {
+                                        "long" => pos.side.eq_ignore_ascii_case("long"),
+                                        "short" => pos.side.eq_ignore_ascii_case("short"),
+                                        _ => {
+                                            (pos.side.eq_ignore_ascii_case("long")
+                                                && pos_val > Decimal::ZERO)
+                                                || (pos.side.eq_ignore_ascii_case("short")
+                                                    && pos_val < Decimal::ZERO)
+                                        }
+                                    };
+                                    if side_matches {
+                                        matched += pos_val.abs() * ct_val;
+                                    }
+                                }
+                                Some(matched.normalize())
+                            }
+                            Err(err_msg) => {
+                                let full_err =
+                                    format!("平仓前查询 OKX 实时持仓失败，已保留本地仓位: {err_msg}");
+                                self.insert_order_log(
+                                    event.trader_id,
+                                    &event.sub_pos_id,
+                                    &event.event_type,
+                                    binance_symbol,
+                                    None,
+                                    None,
+                                    "NONE",
+                                    Decimal::ZERO,
+                                    None,
+                                    None,
+                                    "FAILED",
+                                    Some(&full_err),
+                                    &json!({ "venue": VENUE_OKX_SWAP }),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    VENUE_HYPERLIQUID => {
+                        let snap = self.config.snapshot();
+                        let query_addr = if !snap.hyperliquid_vault_address.trim().is_empty() {
+                            snap.hyperliquid_vault_address.trim().to_ascii_lowercase()
+                        } else if !snap.hyperliquid_wallet_address.trim().is_empty() {
+                            snap.hyperliquid_wallet_address.trim().to_ascii_lowercase()
+                        } else {
+                            crate::collectors::hyperliquid::derive_eth_address(
+                                &snap.hyperliquid_private_key,
+                            )
+                            .unwrap_or_default()
+                        };
+                        if let (Some(ref hl), false) = (&self.hyperliquid, query_addr.is_empty()) {
+                            let coin =
+                                crate::services::execution_router::HyperliquidVenue::symbol_to_coin(
+                                    binance_symbol,
+                                );
+                            match hl
+                                .get_account_state_at(&snap.hyperliquid_info_url, &query_addr)
+                                .await
+                            {
+                                Ok(acct) => {
+                                    let mut matched = Decimal::ZERO;
+                                    if let Some(items) =
+                                        acct.get("assetPositions").and_then(|v| v.as_array())
+                                    {
+                                        for entry in items {
+                                            let Some(p) = entry.get("position") else {
+                                                continue;
+                                            };
+                                            let c = p
+                                                .get("coin")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_uppercase();
+                                            if c != coin {
+                                                continue;
+                                            }
+                                            let szi = Self::safe_decimal_val(p.get("szi"));
+                                            let side_matches = (pos
+                                                .side
+                                                .eq_ignore_ascii_case("long")
+                                                && szi > Decimal::ZERO)
+                                                || (pos.side.eq_ignore_ascii_case("short")
+                                                    && szi < Decimal::ZERO);
+                                            if side_matches {
+                                                matched += szi.abs();
+                                            }
+                                        }
+                                    }
+                                    Some(matched.normalize())
+                                }
+                                Err(err_msg) => {
+                                    let full_err = format!(
+                                        "平仓前查询 Hyperliquid 实时持仓失败，已保留本地仓位: {err_msg}"
+                                    );
+                                    self.insert_order_log(
+                                        event.trader_id,
+                                        &event.sub_pos_id,
+                                        &event.event_type,
+                                        binance_symbol,
+                                        None,
+                                        None,
+                                        "NONE",
+                                        Decimal::ZERO,
+                                        None,
+                                        None,
+                                        "FAILED",
+                                        Some(&full_err),
+                                        &json!({ "venue": VENUE_HYPERLIQUID }),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some(live_qty) = live_venue_qty_opt {
+                    if live_qty <= Decimal::ZERO {
+                        let _ = sqlx::query(
+                            "UPDATE copy_trade_positions SET status = 'closed', closed_at = COALESCE(closed_at, ?1), updated_at = ?1 WHERE id = ?2",
+                        )
+                        .bind(&now_check)
+                        .bind(pos.id)
+                        .execute(&self.pool)
+                        .await;
+                        self.emit_delta("copytrade", "close", Some(binance_symbol));
+                        return;
+                    }
+                }
+                let avail_qty = live_venue_qty_opt
+                    .map(|l| l.min(pos.binance_qty))
+                    .unwrap_or(pos.binance_qty);
+
                 let close_side = if pos.side.eq_ignore_ascii_case("long") {
                     "SELL"
                 } else {
                     "BUY"
                 };
-                let is_partial = event.event_type == "REDUCE" && pos.binance_qty > Decimal::ZERO;
+                let is_partial = event.event_type == "REDUCE" && avail_qty > Decimal::ZERO;
                 let close_qty = if is_partial {
-                    (pos.binance_qty / Decimal::from(2)).normalize()
+                    let raw = event.raw_data.as_ref().and_then(|v| v.as_object());
+                    let prev_size = Self::safe_decimal_val(raw.and_then(|m| m.get("prev_size")));
+                    let cur_size = Self::safe_decimal_val(raw.and_then(|m| m.get("cur_size")))
+                        .max(event.pos_size.unwrap_or(Decimal::ZERO));
+                    if prev_size <= Decimal::ZERO
+                        || cur_size <= Decimal::ZERO
+                        || cur_size >= prev_size
+                    {
+                        self.insert_order_log(
+                            event.trader_id,
+                            &event.sub_pos_id,
+                            &event.event_type,
+                            binance_symbol,
+                            None,
+                            None,
+                            close_side,
+                            Decimal::ZERO,
+                            None,
+                            None,
+                            "SKIPPED",
+                            Some("REDUCE 事件缺少有效的仓位缩减比例，已跳过以免误减仓"),
+                            &json!({ "prev_size": prev_size.to_string(), "cur_size": cur_size.to_string() }),
+                        )
+                        .await;
+                        return;
+                    }
+                    let q = ((avail_qty * (prev_size - cur_size)) / prev_size)
+                        .round_dp(8)
+                        .normalize();
+                    if q <= Decimal::ZERO {
+                        self.insert_order_log(
+                            event.trader_id,
+                            &event.sub_pos_id,
+                            &event.event_type,
+                            binance_symbol,
+                            None,
+                            None,
+                            close_side,
+                            Decimal::ZERO,
+                            None,
+                            None,
+                            "SKIPPED",
+                            Some("计算出的等比减仓数量为 0，已跳过"),
+                            &json!({ "prev_size": prev_size.to_string(), "cur_size": cur_size.to_string() }),
+                        )
+                        .await;
+                        return;
+                    }
+                    q
                 } else {
-                    pos.binance_qty
+                    avail_qty
                 };
                 let close_cid = make_client_order_id("c", &event.dedup_id);
+                let ref_px = event
+                    .current_price
+                    .filter(|&p| p > Decimal::ZERO)
+                    .or_else(|| (event.trigger_price > Decimal::ZERO).then_some(event.trigger_price));
                 let req = ExecutionRequest {
                     symbol: binance_symbol.to_string(),
                     inst_id: event.inst_id.clone(),
@@ -1660,6 +2421,7 @@ impl CopyTradeService {
                     pos_side: pos.side.clone(),
                     quantity: close_qty,
                     price: None,
+                    reference_price: ref_px,
                     time_in_force: None,
                     reduce_only: true,
                     leverage: Some(pos.leverage),
@@ -1670,12 +2432,22 @@ impl CopyTradeService {
                 let now_str = Utc::now().to_rfc3339();
                 if order_res.success {
                     self.risk.record_order_success().await;
-                    let close_px = event
-                        .current_price
+                    let close_px = order_res
+                        .data
+                        .get("avgPrice")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Decimal::from_str(s).ok())
                         .filter(|&p| p > Decimal::ZERO)
+                        .or_else(|| event.current_price.filter(|&p| p > Decimal::ZERO))
                         .unwrap_or(event.trigger_price);
+                    let filled_close = Self::safe_decimal_val(order_res.data.get("executedQty"));
+                    let real_close_qty = if filled_close > Decimal::ZERO {
+                        filled_close
+                    } else {
+                        close_qty
+                    };
                     if is_partial {
-                        let rem = (pos.binance_qty - close_qty).max(Decimal::ZERO);
+                        let rem = (pos.binance_qty - real_close_qty).max(Decimal::ZERO);
                         let _ = sqlx::query(
                             "UPDATE copy_trade_positions SET binance_qty = ?1, updated_at = ?2 WHERE id = ?3",
                         )
@@ -1702,7 +2474,7 @@ impl CopyTradeService {
                         order_res.data.get("orderId").and_then(|v| v.as_str()),
                         Some(&close_cid),
                         close_side,
-                        close_qty,
+                        real_close_qty,
                         Some(close_px),
                         None,
                         "FILLED",
@@ -2850,160 +3622,459 @@ impl CopyTradeService {
 
     /// Monitor open copy-trade positions with local TP/SL prices and close immediately on trigger.
     pub async fn check_local_tp_sl_triggers(&self) -> usize {
-        if !self.risk.is_plugin_enabled("risk.local_tpsl_monitor") {
-            return 0;
+        let mut triggered = 0usize;
+        if self.risk.is_plugin_enabled("risk.local_tpsl_monitor") {
+            let rows = sqlx::query(
+                r#"
+                SELECT * FROM copy_trade_positions
+                WHERE status = 'open' AND is_deleted = 0
+                  AND (tp_price IS NOT NULL OR sl_price IS NOT NULL)
+                ORDER BY id ASC
+                "#,
+            )
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+
+            for row in &rows {
+                let pos = row_to_copy_position(row);
+                let live_px = match self.okx_ws.get_price(&pos.inst_id).await {
+                    Some(p) if p > Decimal::ZERO => p,
+                    _ => match self.binance.get_symbol_price(&pos.binance_symbol).await {
+                        Some(p) if p > Decimal::ZERO => p,
+                        _ => continue,
+                    },
+                };
+
+                let is_short = pos.side.eq_ignore_ascii_case("short");
+                let hit_tp = pos.tp_price.map(|tp| {
+                    if is_short { live_px <= tp } else { live_px >= tp }
+                }).unwrap_or(false);
+                let hit_sl = pos.sl_price.map(|sl| {
+                    if is_short { live_px >= sl } else { live_px <= sl }
+                }).unwrap_or(false);
+
+                if !hit_tp && !hit_sl {
+                    continue;
+                }
+                let action = if hit_tp { "LOCAL_TP" } else { "LOCAL_SL" };
+                let lock = self.get_symbol_lock(&pos.binance_symbol).await;
+                let _guard = lock.lock().await;
+
+                // Cancel pending legs first
+                let _ = self
+                    .pending_service
+                    .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+                    .await;
+
+                let step_size = self
+                    .binance
+                    .get_symbol_rules(&pos.binance_symbol)
+                    .await
+                    .map(|r| r.step_size)
+                    .unwrap_or(Decimal::ZERO);
+
+                let close_qty_raw = match self.fetch_live_position_with_retry(&pos.binance_symbol).await {
+                    Ok(Some((amt, _))) => amt.abs().min(pos.binance_qty),
+                    Ok(None) => pos.binance_qty,
+                    Err(_) => continue,
+                };
+                let close_qty = if step_size > Decimal::ZERO {
+                    format_quantity(close_qty_raw, step_size).max(close_qty_raw)
+                } else {
+                    close_qty_raw
+                };
+                if close_qty <= Decimal::ZERO {
+                    continue;
+                }
+                let close_side = if is_short { "BUY" } else { "SELL" };
+                let cid = make_client_order_id(
+                    if hit_tp { "ltp" } else { "lsl" },
+                    &format!("{}_{}", pos.id, Utc::now().timestamp()),
+                );
+
+                let res = self
+                    .place_reduce_only_market_with_retry(
+                        &pos.binance_symbol,
+                        close_side,
+                        close_qty,
+                        Some(&cid),
+                    )
+                    .await;
+                if !res.success {
+                    tracing::error!(
+                        symbol = %pos.binance_symbol,
+                        action,
+                        error = ?res.error,
+                        "Local TP/SL market close failed"
+                    );
+                    continue;
+                }
+
+                let fill_px = res
+                    .data
+                    .get("avgPrice")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|&p| p > Decimal::ZERO)
+                    .unwrap_or(live_px);
+                let pnl = if is_short {
+                    (pos.open_price - fill_px) * close_qty
+                } else {
+                    (fill_px - pos.open_price) * close_qty
+                };
+                let now_str = Utc::now().to_rfc3339();
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET status = 'closed', close_price = ?1, realized_pnl = ?2,
+                        closed_at = ?3, updated_at = ?3
+                    WHERE id = ?4
+                    "#,
+                )
+                .bind(fill_px.to_string())
+                .bind(pnl.to_string())
+                .bind(&now_str)
+                .bind(pos.id)
+                .execute(&self.pool)
+                .await;
+
+                self.insert_order_log(
+                    pos.trader_id,
+                    &pos.sub_pos_id,
+                    action,
+                    &pos.binance_symbol,
+                    res.data.get("orderId").and_then(|v| v.as_str()),
+                    Some(&cid),
+                    close_side,
+                    close_qty,
+                    Some(fill_px),
+                    Some(close_qty * fill_px),
+                    "FILLED",
+                    None,
+                    &res.data,
+                )
+                .await;
+
+                let title = if hit_tp { "本地止盈成交" } else { "本地止损成交" };
+                let body = format!(
+                    "{} {} @ {:.4} | PnL {:.2}U",
+                    pos.binance_symbol, close_side, fill_px, pnl
+                );
+                self.notifier
+                    .send_structured_alert(
+                        "copytrade",
+                        if hit_tp { "info" } else { "warning" },
+                        title,
+                        &body,
+                    )
+                    .await;
+                triggered += 1;
+            }
         }
-        let rows = sqlx::query(
+
+        triggered + self.check_trader_smart_stop_losses().await
+    }
+
+    /// Close all open positions and disable copying for traders whose net loss hits `trader_stop_loss_usd`.
+    pub async fn check_trader_smart_stop_losses(&self) -> usize {
+        let rule_rows = sqlx::query(
             r#"
-            SELECT * FROM copy_trade_positions
-            WHERE status = 'open' AND is_deleted = 0
-              AND (tp_price IS NOT NULL OR sl_price IS NOT NULL)
-            ORDER BY id ASC
+            SELECT r.trader_id, CAST(r.trader_stop_loss_usd AS TEXT) AS sl_usd,
+                   r.updated_at, t.unique_code, t.nick_name, t.exchange
+            FROM trader_copy_rules r
+            JOIN monitored_traders t ON t.id = r.trader_id
+            WHERE r.enabled = 1
+              AND r.trader_stop_loss_usd IS NOT NULL
+              AND t.is_deleted = 0
             "#,
         )
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
 
-        if rows.is_empty() {
+        if rule_rows.is_empty() {
             return 0;
         }
 
         let mut triggered = 0usize;
-        for row in &rows {
-            let pos = row_to_copy_position(row);
-            let live_px = match self.okx_ws.get_price(&pos.inst_id).await {
-                Some(p) if p > Decimal::ZERO => p,
-                _ => match self.binance.get_symbol_price(&pos.binance_symbol).await {
-                    Some(p) if p > Decimal::ZERO => p,
-                    _ => continue,
-                },
+        for rr in rule_rows {
+            let trader_id: i64 = rr.try_get("trader_id").unwrap_or(0);
+            let sl_raw: Option<String> = rr.try_get("sl_usd").ok().flatten();
+            let Some(stop_loss_dec) = sl_raw
+                .as_deref()
+                .and_then(|s| Decimal::from_str(s.trim()).ok())
+                .filter(|&d| d > Decimal::ZERO)
+            else {
+                continue;
             };
+            let rule_updated_at: String = rr.try_get("updated_at").unwrap_or_default();
+            let unique_code: String = rr.try_get("unique_code").unwrap_or_default();
+            let nick_name: String = rr.try_get("nick_name").unwrap_or_default();
+            let source_exchange: String = rr.try_get("exchange").unwrap_or_else(|_| "okx".to_string());
 
-            let is_short = pos.side.eq_ignore_ascii_case("short");
-            let hit_tp = pos.tp_price.map(|tp| {
-                if is_short { live_px <= tp } else { live_px >= tp }
-            }).unwrap_or(false);
-            let hit_sl = pos.sl_price.map(|sl| {
-                if is_short { live_px >= sl } else { live_px <= sl }
-            }).unwrap_or(false);
-
-            if !hit_tp && !hit_sl {
+            let open_rows = sqlx::query(
+                "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+            )
+            .bind(trader_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            if open_rows.is_empty() {
                 continue;
             }
-            let action = if hit_tp { "LOCAL_TP" } else { "LOCAL_SL" };
-            let lock = self.get_symbol_lock(&pos.binance_symbol).await;
-            let _guard = lock.lock().await;
+            let open_positions: Vec<CopyTradePosition> =
+                open_rows.iter().map(row_to_copy_position).collect();
 
-            // Cancel pending legs first
-            let _ = self
-                .pending_service
-                .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+            let mut unrealized = Decimal::ZERO;
+            let mut price_map: HashMap<i64, Decimal> = HashMap::new();
+            for pos in &open_positions {
+                let live_px_opt = match self.okx_ws.get_price(&pos.inst_id).await {
+                    Some(p) if p > Decimal::ZERO => Some(p),
+                    _ => match self.binance.get_symbol_price(&pos.binance_symbol).await {
+                        Some(p) if p > Decimal::ZERO => Some(p),
+                        _ => {
+                            if let Some(ref hl) = self.hyperliquid {
+                                let coin =
+                                    crate::services::execution_router::HyperliquidVenue::symbol_to_coin(
+                                        &pos.binance_symbol,
+                                    );
+                                let info_url = self.config.snapshot().hyperliquid_info_url.clone();
+                                hl.get_mid_price_at(&info_url, &coin).await
+                            } else {
+                                None
+                            }
+                        }
+                    },
+                };
+                if let Some(px) = live_px_opt {
+                    price_map.insert(pos.id, px);
+                    let is_short = pos.side.eq_ignore_ascii_case("short");
+                    unrealized += if is_short {
+                        (pos.open_price - px) * pos.binance_qty
+                    } else {
+                        (px - pos.open_price) * pos.binance_qty
+                    };
+                }
+            }
+
+            let closed_pnl_rows = sqlx::query(
+                "SELECT CAST(realized_pnl AS TEXT) AS pnl FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL AND closed_at >= ?2",
+            )
+            .bind(trader_id)
+            .bind(&rule_updated_at)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            let mut realized = Decimal::ZERO;
+            for cr in closed_pnl_rows {
+                if let Ok(Some(s)) = cr.try_get::<Option<String>, _>("pnl") {
+                    if let Ok(d) = Decimal::from_str(s.trim()) {
+                        realized += d;
+                    }
+                }
+            }
+
+            let net_loss = -(realized + unrealized);
+            if net_loss < stop_loss_dec {
+                continue;
+            }
+
+            let now_str = Utc::now().to_rfc3339();
+            let mut closed_cnt = 0usize;
+            for pos in open_positions {
+                let lock = self.get_symbol_lock(&pos.binance_symbol).await;
+                let _guard = lock.lock().await;
+                let _ = self
+                    .pending_service
+                    .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+                    .await;
+                let is_short = pos.side.eq_ignore_ascii_case("short");
+                let close_side = if is_short { "BUY" } else { "SELL" };
+                let cid = make_client_order_id(
+                    "ssl",
+                    &format!("{}_{}", pos.id, Utc::now().timestamp()),
+                );
+                let ref_px = price_map
+                    .get(&pos.id)
+                    .copied()
+                    .filter(|&p| p > Decimal::ZERO)
+                    .unwrap_or(pos.open_price);
+
+                let target_venue = if let Some(ref router) = self.execution_router {
+                    router
+                        .resolve_venue_id(&pos.binance_symbol, &source_exchange)
+                        .await
+                } else {
+                    VENUE_BINANCE_FUTURES.to_string()
+                };
+
+                let res = if let (Some(ref router), true) =
+                    (&self.execution_router, target_venue != VENUE_BINANCE_FUTURES)
+                {
+                    let req = ExecutionRequest {
+                        symbol: pos.binance_symbol.clone(),
+                        inst_id: pos.inst_id.clone(),
+                        order_side: close_side.to_string(),
+                        pos_side: pos.side.clone(),
+                        quantity: pos.binance_qty,
+                        price: None,
+                        reference_price: Some(ref_px),
+                        time_in_force: None,
+                        reduce_only: true,
+                        leverage: Some(pos.leverage),
+                        client_order_id: Some(cid.clone()),
+                        source_exchange: source_exchange.clone(),
+                    };
+                    router.execute(&target_venue, &req).await
+                } else {
+                    let close_qty_raw = match self.fetch_live_position_with_retry(&pos.binance_symbol).await {
+                        Ok(Some((amt, _))) => amt.abs().min(pos.binance_qty),
+                        Ok(None) => pos.binance_qty,
+                        Err(_) => continue,
+                    };
+                    let step_size = self
+                        .binance
+                        .get_symbol_rules(&pos.binance_symbol)
+                        .await
+                        .map(|r| r.step_size)
+                        .unwrap_or(Decimal::ZERO);
+                    let close_qty = if step_size > Decimal::ZERO {
+                        format_quantity(close_qty_raw, step_size).max(close_qty_raw)
+                    } else {
+                        close_qty_raw
+                    };
+                    if close_qty <= Decimal::ZERO {
+                        continue;
+                    }
+                    self.place_reduce_only_market_with_retry(
+                        &pos.binance_symbol,
+                        close_side,
+                        close_qty,
+                        Some(&cid),
+                    )
+                    .await
+                };
+
+                if !res.success {
+                    tracing::error!(
+                        trader_id,
+                        symbol = %pos.binance_symbol,
+                        error = ?res.error,
+                        "SMART_SL close failed"
+                    );
+                    continue;
+                }
+
+                let fill_px = res
+                    .data
+                    .get("avgPrice")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())
+                    .filter(|&p| p > Decimal::ZERO)
+                    .unwrap_or(ref_px);
+                let exec_qty = Self::safe_decimal_val(res.data.get("executedQty"));
+                let closed_qty = if exec_qty > Decimal::ZERO {
+                    exec_qty
+                } else {
+                    pos.binance_qty
+                };
+                let pos_pnl = if is_short {
+                    (pos.open_price - fill_px) * closed_qty
+                } else {
+                    (fill_px - pos.open_price) * closed_qty
+                };
+
+                let _ = sqlx::query(
+                    r#"
+                    UPDATE copy_trade_positions
+                    SET status = 'closed', close_price = ?1, realized_pnl = ?2,
+                        closed_at = ?3, updated_at = ?3
+                    WHERE id = ?4
+                    "#,
+                )
+                .bind(fill_px.to_string())
+                .bind(pos_pnl.to_string())
+                .bind(&now_str)
+                .bind(pos.id)
+                .execute(&self.pool)
                 .await;
 
-            let step_size = self
-                .binance
-                .get_symbol_rules(&pos.binance_symbol)
-                .await
-                .map(|r| r.step_size)
-                .unwrap_or(Decimal::ZERO);
-
-            let close_qty_raw = match self.fetch_live_position_with_retry(&pos.binance_symbol).await {
-                Ok(Some((amt, _))) => amt.abs().min(pos.binance_qty),
-                Ok(None) => pos.binance_qty,
-                Err(_) => continue,
-            };
-            let close_qty = if step_size > Decimal::ZERO {
-                format_quantity(close_qty_raw, step_size).max(close_qty_raw)
-            } else {
-                close_qty_raw
-            };
-            if close_qty <= Decimal::ZERO {
-                continue;
-            }
-            let close_side = if is_short { "BUY" } else { "SELL" };
-            let cid = make_client_order_id(
-                if hit_tp { "ltp" } else { "lsl" },
-                &format!("{}_{}", pos.id, Utc::now().timestamp()),
-            );
-
-            let res = self
-                .place_reduce_only_market_with_retry(
+                self.insert_order_log(
+                    pos.trader_id,
+                    &pos.sub_pos_id,
+                    "SMART_SL",
                     &pos.binance_symbol,
-                    close_side,
-                    close_qty,
+                    res.data.get("orderId").and_then(|v| v.as_str()),
                     Some(&cid),
+                    close_side,
+                    closed_qty,
+                    Some(fill_px),
+                    Some(closed_qty * fill_px),
+                    "FILLED",
+                    None,
+                    &res.data,
                 )
                 .await;
-            if !res.success {
-                tracing::error!(
-                    symbol = %pos.binance_symbol,
-                    action,
-                    error = ?res.error,
-                    "Local TP/SL market close failed"
-                );
-                continue;
+                closed_cnt += 1;
             }
 
-            let fill_px = res
-                .data
-                .get("avgPrice")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Decimal::from_str(s).ok())
-                .filter(|&p| p > Decimal::ZERO)
-                .unwrap_or(live_px);
-            let pnl = if is_short {
-                (pos.open_price - fill_px) * close_qty
-            } else {
-                (fill_px - pos.open_price) * close_qty
-            };
-            let now_str = Utc::now().to_rfc3339();
+            // Disable copying for this trader so subsequent signals cannot re-open
             let _ = sqlx::query(
-                r#"
-                UPDATE copy_trade_positions
-                SET status = 'closed', close_price = ?1, realized_pnl = ?2,
-                    closed_at = ?3, updated_at = ?3
-                WHERE id = ?4
-                "#,
+                "UPDATE trader_subscriptions SET copy_enabled = 0, updated_at = ?1 WHERE trader_id = ?2",
             )
-            .bind(fill_px.to_string())
-            .bind(pnl.to_string())
             .bind(&now_str)
-            .bind(pos.id)
+            .bind(trader_id)
             .execute(&self.pool)
             .await;
 
-            self.insert_order_log(
-                pos.trader_id,
-                &pos.sub_pos_id,
-                action,
-                &pos.binance_symbol,
-                res.data.get("orderId").and_then(|v| v.as_str()),
-                Some(&cid),
-                close_side,
-                close_qty,
-                Some(fill_px),
-                Some(close_qty * fill_px),
-                "FILLED",
-                None,
-                &res.data,
-            )
-            .await;
-
-            let title = if hit_tp { "本地止盈成交" } else { "本地止损成交" };
-            let body = format!(
-                "{} {} @ {:.4} | PnL {:.2}U",
-                pos.binance_symbol, close_side, fill_px, pnl
+            let mut strat = crate::config_store::CopyTradeStrategyConfig::from_settings(
+                &self.config.snapshot(),
             );
-            self.notifier
-                .send_structured_alert(
-                    "copytrade",
-                    if hit_tp { "info" } else { "warning" },
-                    title,
-                    &body,
+            let before_len = strat.target_trader_codes.len();
+            strat
+                .target_trader_codes
+                .retain(|c| !c.trim().eq_ignore_ascii_case(unique_code.trim()));
+            if strat.target_trader_codes.len() != before_len {
+                let norm = strat.normalized();
+                let _ = crate::config_store::upsert_pretty_config(
+                    &self.pool,
+                    crate::config_store::KEY_COPYTRADE_STRATEGY,
+                    &norm,
+                    false,
+                    "smart_sl",
                 )
                 .await;
-            triggered += 1;
+                if let Ok(raw) = serde_json::to_string_pretty(&norm) {
+                    let _ = sqlx::query(
+                        r#"
+                        INSERT INTO user_configs (user_id, key, value_json, is_encrypted, version, updated_at)
+                        VALUES ('owner', ?1, ?2, 0, 1, ?3)
+                        ON CONFLICT(user_id, key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            version = user_configs.version + 1,
+                            updated_at = excluded.updated_at
+                        "#,
+                    )
+                    .bind(crate::config_store::KEY_COPYTRADE_STRATEGY)
+                    .bind(&raw)
+                    .bind(&now_str)
+                    .execute(&self.pool)
+                    .await;
+                }
+                let _ = self.config.reload_from_db(&self.pool).await;
+            }
+
+            let title = format!("智能跟单总止损触发 · {nick_name}");
+            let body = format!(
+                "累计亏损 {:.2} U 已触及止损线 {:.2} U，已平仓 {closed_cnt} 笔并停跟",
+                net_loss, stop_loss_dec
+            );
+            self.notifier
+                .send_structured_alert("risk", "critical", &title, &body)
+                .await;
+            self.emit_delta("copytrade", "smart_sl", None);
+            triggered += closed_cnt.max(1);
         }
         triggered
     }

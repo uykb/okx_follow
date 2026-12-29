@@ -12,9 +12,13 @@ use tokio::sync::RwLock;
 
 use crate::{
     collectors::{
-        binance::{BinanceApi, OrderExecutionResult},
+        binance::{format_price, format_quantity, BinanceApi, OrderExecutionResult},
+        hyperliquid::{
+            format_hl_price, format_hl_size, make_hl_cloid, HyperliquidAdapter,
+        },
         okx::OKXExchangeAdapter,
     },
+    config_store::ConfigStore,
     plugins::PluginRegistry,
 };
 
@@ -31,6 +35,8 @@ pub struct ExecutionRequest {
     pub pos_side: String,
     pub quantity: Decimal,
     pub price: Option<Decimal>,
+    #[serde(default)]
+    pub reference_price: Option<Decimal>,
     pub time_in_force: Option<String>,
     pub reduce_only: bool,
     pub leverage: Option<i64>,
@@ -182,6 +188,15 @@ impl ExecutionVenuePlugin for OkxSwapVenue {
         cfg: &'a Value,
     ) -> BoxFuture<'a, OrderExecutionResult> {
         Box::pin(async move {
+            if !self.okx.has_credentials() {
+                return OrderExecutionResult {
+                    success: false,
+                    data: json!({}),
+                    error: Some("Missing OKX API credentials for live execution".to_string()),
+                    raw: json!({}),
+                };
+            }
+
             let td_mode = cfg
                 .get("td_mode")
                 .and_then(|v| v.as_str())
@@ -190,10 +205,6 @@ impl ExecutionVenuePlugin for OkxSwapVenue {
                 .get("position_mode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("net");
-            let dry_run = cfg
-                .get("dry_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
             let inst_id = Self::symbol_to_swap_inst(&req.symbol, &req.inst_id);
             let pos_side = if position_mode == "long_short" {
                 if req.pos_side.eq_ignore_ascii_case("short") {
@@ -205,49 +216,112 @@ impl ExecutionVenuePlugin for OkxSwapVenue {
                 "net"
             };
 
-            if dry_run {
+            let Some(inst_rules) = self.okx.get_swap_instrument_rules(&inst_id).await else {
                 return OrderExecutionResult {
-                    success: true,
-                    data: json!({
-                        "venue": VENUE_OKX_SWAP,
-                        "dry_run": true,
-                        "instId": inst_id,
-                        "tdMode": td_mode,
-                        "side": req.order_side.to_ascii_lowercase(),
-                        "posSide": pos_side,
-                        "sz": req.quantity.normalize().to_string(),
-                        "px": req.price.map(|p| p.normalize().to_string()),
-                        "reduceOnly": req.reduce_only,
-                        "clOrdId": req.client_order_id,
-                    }),
-                    error: None,
+                    success: false,
+                    data: json!({}),
+                    error: Some(format!(
+                        "Cannot load OKX SWAP instrument specs (ctVal/lotSz/minSz) for {inst_id}"
+                    )),
                     raw: json!({}),
                 };
+            };
+
+            let contracts_raw = req.quantity / inst_rules.ct_val;
+            let mut contracts = format_quantity(contracts_raw, inst_rules.lot_sz);
+            if contracts < inst_rules.min_sz {
+                if req.reduce_only && contracts_raw > Decimal::ZERO && inst_rules.min_sz <= contracts_raw * Decimal::from(2) {
+                    contracts = inst_rules.min_sz;
+                } else {
+                    return OrderExecutionResult {
+                        success: false,
+                        data: json!({}),
+                        error: Some(format!(
+                            "Order size ({contracts_raw} contracts) below OKX minSz ({}) for {inst_id}",
+                            inst_rules.min_sz
+                        )),
+                        raw: json!({}),
+                    };
+                }
             }
 
-            self.okx
+            if !req.reduce_only {
+                if let Some(lev) = req.leverage {
+                    let target_lev = lev.clamp(1, inst_rules.max_lever.max(1));
+                    let ps_opt = if td_mode.eq_ignore_ascii_case("isolated")
+                        && matches!(pos_side, "long" | "short")
+                    {
+                        Some(pos_side)
+                    } else {
+                        None
+                    };
+                    if let Err(err) = self
+                        .okx
+                        .set_swap_leverage(&inst_id, target_lev, td_mode, ps_opt)
+                        .await
+                    {
+                        tracing::warn!(inst_id = %inst_id, target_lev, error = %err, "OKX set_swap_leverage failed before live order");
+                        if err.contains("401") || err.contains("50111") || err.contains("50113") {
+                            return OrderExecutionResult {
+                                success: false,
+                                data: json!({}),
+                                error: Some(err),
+                                raw: json!({}),
+                            };
+                        }
+                    }
+                }
+            }
+
+            let formatted_px = req
+                .price
+                .filter(|p| *p > Decimal::ZERO)
+                .map(|p| format_price(p, inst_rules.tick_sz));
+
+            let mut res = self
+                .okx
                 .place_swap_order(
                     &inst_id,
                     &req.order_side,
                     pos_side,
                     td_mode,
-                    req.quantity,
-                    req.price,
+                    contracts,
+                    formatted_px,
                     req.reduce_only,
                     req.client_order_id.as_deref(),
                 )
-                .await
+                .await;
+
+            if res.success {
+                let exec_base_qty = (contracts * inst_rules.ct_val).normalize();
+                if let Some(obj) = res.data.as_object_mut() {
+                    if let Some(oid) = obj.get("ordId").cloned() {
+                        obj.insert("orderId".to_string(), oid);
+                    }
+                    if let Some(cid) = obj.get("clOrdId").cloned() {
+                        obj.insert("clientOrderId".to_string(), cid);
+                    }
+                    obj.insert("contracts".to_string(), Value::String(contracts.normalize().to_string()));
+                    obj.insert("ctVal".to_string(), Value::String(inst_rules.ct_val.normalize().to_string()));
+                    obj.insert("executedQty".to_string(), Value::String(exec_base_qty.to_string()));
+                }
+            }
+            res
         })
     }
 }
 
 pub struct HyperliquidVenue {
-    client: reqwest::Client,
+    config: Arc<ConfigStore>,
+    hyperliquid: Arc<HyperliquidAdapter>,
 }
 
 impl HyperliquidVenue {
-    pub fn new(client: reqwest::Client) -> Self {
-        Self { client }
+    pub fn new(config: Arc<ConfigStore>, hyperliquid: Arc<HyperliquidAdapter>) -> Self {
+        Self {
+            config,
+            hyperliquid,
+        }
     }
 
     pub fn symbol_to_coin(symbol: &str) -> String {
@@ -261,7 +335,7 @@ impl ExecutionVenuePlugin for HyperliquidVenue {
     }
 
     fn display_name(&self) -> &'static str {
-        "Hyperliquid 执行"
+        "Hyperliquid 合约"
     }
 
     fn execute_order<'a>(
@@ -270,114 +344,135 @@ impl ExecutionVenuePlugin for HyperliquidVenue {
         cfg: &'a Value,
     ) -> BoxFuture<'a, OrderExecutionResult> {
         Box::pin(async move {
+            let snap = self.config.snapshot();
+            let private_key = snap.hyperliquid_private_key.trim().to_string();
+            if private_key.is_empty() {
+                return OrderExecutionResult {
+                    success: false,
+                    data: json!({}),
+                    error: Some("Missing Hyperliquid API private key for live execution".to_string()),
+                    raw: json!({}),
+                };
+            }
+
             let exchange_url = cfg
                 .get("exchange_url")
                 .and_then(|v| v.as_str())
-                .unwrap_or("https://api.hyperliquid.xyz/exchange")
-                .trim()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| snap.hyperliquid_exchange_url.trim())
+                .trim_end_matches('/')
                 .to_string();
-            let wallet = cfg
-                .get("wallet_address")
+            let info_url = snap.hyperliquid_info_url.trim().trim_end_matches('/').to_string();
+            let vault_opt = {
+                let v = snap.hyperliquid_vault_address.trim();
+                if v.is_empty() { None } else { Some(v.to_string()) }
+            };
+            let margin_mode = cfg
+                .get("margin_mode")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
+                .unwrap_or("cross");
+            let is_cross = !margin_mode.eq_ignore_ascii_case("isolated");
             let slippage_bps = cfg
                 .get("slippage_bps")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(50);
-            let dry_run = cfg
-                .get("dry_run")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(50)
+                .clamp(1, 1000);
 
             let coin = Self::symbol_to_coin(&req.symbol);
-            let is_buy = req.order_side.eq_ignore_ascii_case("BUY");
-            let payload = json!({
-                "action": {
-                    "type": "order",
-                    "orders": [{
-                        "coin": coin,
-                        "is_buy": is_buy,
-                        "sz": req.quantity.normalize().to_string(),
-                        "limit_px": req.price.map(|p| p.normalize().to_string()),
-                        "reduce_only": req.reduce_only,
-                        "slippage_bps": slippage_bps,
-                        "cloid": req.client_order_id,
-                    }],
-                    "grouping": "na",
-                },
-                "vaultAddress": if wallet.is_empty() { Value::Null } else { Value::String(wallet.clone()) },
-            });
-
-            if dry_run {
-                return OrderExecutionResult {
-                    success: true,
-                    data: json!({
-                        "venue": VENUE_HYPERLIQUID,
-                        "dry_run": true,
-                        "coin": coin,
-                        "action": payload["action"],
-                    }),
-                    error: None,
-                    raw: json!({}),
-                };
-            }
-
-            if wallet.is_empty() {
+            let Some(meta) = self.hyperliquid.get_asset_meta_at(&info_url, &coin).await else {
                 return OrderExecutionResult {
                     success: false,
                     data: json!({}),
-                    error: Some("Missing Hyperliquid wallet_address for live execution".to_string()),
+                    error: Some(format!("Hyperliquid asset metadata not found for {coin}")),
+                    raw: json!({}),
+                };
+            };
+
+            let is_buy = req.order_side.eq_ignore_ascii_case("BUY");
+            let (raw_px, tif) = if let Some(px) = req.price.filter(|p| *p > Decimal::ZERO) {
+                let mapped_tif = req.time_in_force.as_deref().unwrap_or("Gtc");
+                (px, mapped_tif)
+            } else {
+                let mid_opt = self
+                    .hyperliquid
+                    .get_mid_price_at(&info_url, &coin)
+                    .await
+                    .or_else(|| req.reference_price.filter(|p| *p > Decimal::ZERO));
+                let Some(mid) = mid_opt else {
+                    return OrderExecutionResult {
+                        success: false,
+                        data: json!({}),
+                        error: Some(format!(
+                            "Cannot determine Hyperliquid mid/reference price for {coin}"
+                        )),
+                        raw: json!({}),
+                    };
+                };
+                let slip = Decimal::from(slippage_bps) / Decimal::from(10_000);
+                let slipped = if is_buy {
+                    mid * (Decimal::ONE + slip)
+                } else {
+                    mid * (Decimal::ONE - slip)
+                };
+                (slipped, "Ioc")
+            };
+
+            let size_dec = format_hl_size(req.quantity, meta.sz_decimals);
+            if size_dec <= Decimal::ZERO {
+                return OrderExecutionResult {
+                    success: false,
+                    data: json!({}),
+                    error: Some(format!(
+                        "Order size rounds to 0 on Hyperliquid for {coin} (szDecimals={})",
+                        meta.sz_decimals
+                    )),
                     raw: json!({}),
                 };
             }
+            let price_str = format_hl_price(raw_px, meta.sz_decimals);
 
-            match self
-                .client
-                .post(&exchange_url)
-                .timeout(Duration::from_secs(10))
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                    let ok = status.is_success()
-                        && val
-                            .get("status")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.eq_ignore_ascii_case("ok"))
-                            .unwrap_or(false);
-                    if ok {
-                        OrderExecutionResult {
-                            success: true,
-                            data: val,
-                            error: None,
-                            raw: json!({}),
-                        }
-                    } else {
-                        let msg = val
-                            .get("response")
-                            .or_else(|| val.get("error"))
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| format!("Hyperliquid HTTP {status}"));
-                        OrderExecutionResult {
-                            success: false,
-                            data: json!({}),
-                            error: Some(msg),
-                            raw: val,
-                        }
+            if !req.reduce_only {
+                if let Some(lev) = req.leverage {
+                    let target_lev = (lev.max(1) as u32).min(meta.max_leverage.max(1));
+                    if let Err(err) = self
+                        .hyperliquid
+                        .update_leverage_live(
+                            &exchange_url,
+                            &private_key,
+                            vault_opt.as_deref(),
+                            meta.asset_index,
+                            is_cross,
+                            target_lev,
+                        )
+                        .await
+                    {
+                        tracing::warn!(coin = %coin, target_lev, error = %err, "Hyperliquid updateLeverage failed before live order");
                     }
                 }
-                Err(e) => OrderExecutionResult {
-                    success: false,
-                    data: json!({}),
-                    error: Some(e.to_string()),
-                    raw: json!({}),
-                },
             }
+
+            let cloid = req
+                .client_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(make_hl_cloid);
+
+            self.hyperliquid
+                .place_order_live(
+                    &exchange_url,
+                    &private_key,
+                    vault_opt.as_deref(),
+                    meta.asset_index,
+                    is_buy,
+                    price_str,
+                    size_dec,
+                    req.reduce_only,
+                    tif,
+                    cloid,
+                )
+                .await
         })
     }
 }
@@ -391,13 +486,15 @@ pub struct ExecutionRouter {
 impl ExecutionRouter {
     pub fn new(
         plugins: Arc<PluginRegistry>,
+        config: Arc<ConfigStore>,
         binance: Arc<dyn BinanceApi>,
         okx: Arc<OKXExchangeAdapter>,
-        http_client: reqwest::Client,
+        hyperliquid: Arc<HyperliquidAdapter>,
     ) -> Arc<Self> {
         let binance_venue = Arc::new(BinanceFuturesVenue::new(binance));
         let okx_venue: Arc<dyn ExecutionVenuePlugin> = Arc::new(OkxSwapVenue::new(okx));
-        let hl_venue: Arc<dyn ExecutionVenuePlugin> = Arc::new(HyperliquidVenue::new(http_client));
+        let hl_venue: Arc<dyn ExecutionVenuePlugin> =
+            Arc::new(HyperliquidVenue::new(config, hyperliquid));
 
         let mut map: HashMap<String, Arc<dyn ExecutionVenuePlugin>> = HashMap::new();
         map.insert(VENUE_BINANCE_FUTURES.to_string(), binance_venue.clone());

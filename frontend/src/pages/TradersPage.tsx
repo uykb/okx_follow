@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { AuthMeResponse, Trader, TraderCreatePayload } from "@/types";
 import { formatGMT8DateTime } from "@/lib/date";
+import { formatTraderRuleSizingBadge } from "@/lib/copySizing";
 import { BottomSheet } from "@/components/BottomSheet";
 import { ConfirmSheet } from "@/components/ConfirmSheet";
 import { TraderRuleSheet } from "@/components/copytrade/TraderRuleSheet";
@@ -326,6 +327,11 @@ export function TradersPage() {
                         自适应 {t.effective_poll_interval ?? t.poll_interval}s
                       </span>
                     )}
+                    {t.detected_equity_usd && (
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-surface-subtle text-gray-600 dark:text-gray-300 border border-surface-border">
+                        权益 {Number(t.detected_equity_usd).toLocaleString("en-US", { maximumFractionDigits: 0 })} U
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div>
@@ -346,9 +352,10 @@ export function TradersPage() {
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#eafaf3] text-[#008a52] border border-[#a3e9cb] dark:bg-[#00c076]/15 dark:text-[#00c076] dark:border-[#00c076]/30 text-[11px] font-semibold transition-colors hover:opacity-90"
                     >
                       <span>跟单中</span>
-                      {t.copy_rule?.enabled && t.copy_rule.notional_multiplier != null && (
-                        <span className="font-mono">{t.copy_rule.notional_multiplier}x</span>
-                      )}
+                      {(() => {
+                        const badge = formatTraderRuleSizingBadge(t.copy_rule);
+                        return badge ? <span className="font-mono">{badge}</span> : null;
+                      })()}
                       {t.copy_rule?.enabled && t.copy_rule.reverse_copy && <span>反向</span>}
                       {t.copy_rule?.enabled && t.copy_rule.take_profit_pct != null && (
                         <span className="font-mono">TP{t.copy_rule.take_profit_pct}%</span>

@@ -40,6 +40,28 @@ pub struct TraderCopyRule {
     pub symbol_whitelist: Vec<String>,
     #[serde(default)]
     pub symbol_blacklist: Vec<String>,
+    #[serde(default)]
+    pub sizing_mode: Option<String>,
+    #[serde(default)]
+    pub copy_ratio: Option<f64>,
+    #[serde(default)]
+    pub fixed_notional_usd: Option<f64>,
+    #[serde(default)]
+    pub max_order_notional_usd: Option<f64>,
+    #[serde(default)]
+    pub below_min_action: Option<String>,
+    #[serde(default)]
+    pub leverage_mode: Option<String>,
+    #[serde(default)]
+    pub fixed_leverage: Option<i64>,
+    #[serde(default)]
+    pub invest_amount_usd: Option<f64>,
+    #[serde(default)]
+    pub trader_ref_equity_usd: Option<f64>,
+    #[serde(default)]
+    pub smart_scale: Option<f64>,
+    #[serde(default)]
+    pub trader_stop_loss_usd: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -55,6 +77,17 @@ pub struct EffectiveTraderRule {
     pub stop_loss_pct: Option<f64>,
     pub symbol_whitelist: Vec<String>,
     pub symbol_blacklist: Vec<String>,
+    pub sizing_mode: Option<String>,
+    pub copy_ratio: Option<f64>,
+    pub fixed_notional_usd: Option<f64>,
+    pub max_order_notional_usd: Option<f64>,
+    pub below_min_action: Option<String>,
+    pub leverage_mode: Option<String>,
+    pub fixed_leverage: Option<i64>,
+    pub invest_amount_usd: Option<f64>,
+    pub trader_ref_equity_usd: Option<f64>,
+    pub smart_scale: Option<f64>,
+    pub trader_stop_loss_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,6 +224,17 @@ impl CopyRuleEngine {
             stop_loss_pct: dec_to_opt("stop_loss_pct"),
             symbol_whitelist: Self::parse_symbol_list(&whitelist_raw),
             symbol_blacklist: Self::parse_symbol_list(&blacklist_raw),
+            sizing_mode: r.try_get("sizing_mode").ok().flatten(),
+            copy_ratio: dec_to_opt("copy_ratio"),
+            fixed_notional_usd: dec_to_opt("fixed_notional_usd"),
+            max_order_notional_usd: dec_to_opt("max_order_notional_usd"),
+            below_min_action: r.try_get("below_min_action").ok().flatten(),
+            leverage_mode: r.try_get("leverage_mode").ok().flatten(),
+            fixed_leverage: r.try_get("fixed_leverage").ok().flatten(),
+            invest_amount_usd: dec_to_opt("invest_amount_usd"),
+            trader_ref_equity_usd: dec_to_opt("trader_ref_equity_usd"),
+            smart_scale: dec_to_opt("smart_scale"),
+            trader_stop_loss_usd: dec_to_opt("trader_stop_loss_usd"),
         }
     }
 
@@ -263,6 +307,82 @@ impl CopyRuleEngine {
                 }
             }
         }
+        if let Some(ref mode) = rule.sizing_mode {
+            let norm = mode.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                rule.sizing_mode = None;
+            } else if matches!(
+                norm.as_str(),
+                "min_notional_mult" | "fixed_notional" | "proportional" | "smart_ratio"
+            ) {
+                rule.sizing_mode = Some(norm);
+            } else {
+                return Err(
+                    "sizing_mode must be min_notional_mult, fixed_notional, proportional, or smart_ratio"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(r) = rule.copy_ratio {
+            if !r.is_finite() || !(0.0001..=100.0).contains(&r) {
+                return Err("copy_ratio must be in 0.0001..=100.0".to_string());
+            }
+        }
+        if let Some(v) = rule.fixed_notional_usd {
+            if !v.is_finite() || !(1.0..=1_000_000.0).contains(&v) {
+                return Err("fixed_notional_usd must be in 1.0..=1000000.0".to_string());
+            }
+        }
+        if let Some(v) = rule.max_order_notional_usd {
+            if !v.is_finite() || !(1.0..=10_000_000.0).contains(&v) {
+                return Err("max_order_notional_usd must be in 1.0..=10000000.0".to_string());
+            }
+        }
+        if let Some(ref act) = rule.below_min_action {
+            let norm = act.trim().to_ascii_uppercase();
+            if norm.is_empty() {
+                rule.below_min_action = None;
+            } else if matches!(norm.as_str(), "SKIP" | "CLAMP_MIN") {
+                rule.below_min_action = Some(norm);
+            } else {
+                return Err("below_min_action must be SKIP or CLAMP_MIN".to_string());
+            }
+        }
+        if let Some(ref lm) = rule.leverage_mode {
+            let norm = lm.trim().to_ascii_uppercase();
+            if norm.is_empty() {
+                rule.leverage_mode = None;
+            } else if matches!(norm.as_str(), "MAX_CAP" | "FOLLOW_TRADER" | "FIXED") {
+                rule.leverage_mode = Some(norm);
+            } else {
+                return Err("leverage_mode must be MAX_CAP, FOLLOW_TRADER, or FIXED".to_string());
+            }
+        }
+        if let Some(lev) = rule.fixed_leverage {
+            if !(1..=125).contains(&lev) {
+                return Err("fixed_leverage must be in 1..=125".to_string());
+            }
+        }
+        if let Some(v) = rule.invest_amount_usd {
+            if !v.is_finite() || !(1.0..=10_000_000.0).contains(&v) {
+                return Err("invest_amount_usd must be in 1.0..=10000000.0".to_string());
+            }
+        }
+        if let Some(v) = rule.trader_ref_equity_usd {
+            if !v.is_finite() || !(1.0..=1_000_000_000.0).contains(&v) {
+                return Err("trader_ref_equity_usd must be in 1.0..=1000000000.0".to_string());
+            }
+        }
+        if let Some(v) = rule.smart_scale {
+            if !v.is_finite() || !(0.1..=10.0).contains(&v) {
+                return Err("smart_scale must be in 0.1..=10.0".to_string());
+            }
+        }
+        if let Some(v) = rule.trader_stop_loss_usd {
+            if !v.is_finite() || !(1.0..=10_000_000.0).contains(&v) {
+                return Err("trader_stop_loss_usd must be in 1.0..=10000000.0".to_string());
+            }
+        }
 
         rule.symbol_whitelist = Self::normalize_symbols(rule.symbol_whitelist);
         rule.symbol_blacklist = Self::normalize_symbols(rule.symbol_blacklist);
@@ -277,8 +397,12 @@ impl CopyRuleEngine {
             INSERT INTO trader_copy_rules (
                 user_id, trader_id, enabled, notional_multiplier, direction_filter,
                 reverse_copy, take_profit_pct, stop_loss_pct,
-                symbol_whitelist, symbol_blacklist, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                symbol_whitelist, symbol_blacklist,
+                sizing_mode, copy_ratio, fixed_notional_usd, max_order_notional_usd,
+                below_min_action, leverage_mode, fixed_leverage,
+                invest_amount_usd, trader_ref_equity_usd, smart_scale, trader_stop_loss_usd,
+                updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(user_id, trader_id) DO UPDATE SET
                 enabled = excluded.enabled,
                 notional_multiplier = excluded.notional_multiplier,
@@ -288,6 +412,17 @@ impl CopyRuleEngine {
                 stop_loss_pct = excluded.stop_loss_pct,
                 symbol_whitelist = excluded.symbol_whitelist,
                 symbol_blacklist = excluded.symbol_blacklist,
+                sizing_mode = excluded.sizing_mode,
+                copy_ratio = excluded.copy_ratio,
+                fixed_notional_usd = excluded.fixed_notional_usd,
+                max_order_notional_usd = excluded.max_order_notional_usd,
+                below_min_action = excluded.below_min_action,
+                leverage_mode = excluded.leverage_mode,
+                fixed_leverage = excluded.fixed_leverage,
+                invest_amount_usd = excluded.invest_amount_usd,
+                trader_ref_equity_usd = excluded.trader_ref_equity_usd,
+                smart_scale = excluded.smart_scale,
+                trader_stop_loss_usd = excluded.trader_stop_loss_usd,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -301,6 +436,17 @@ impl CopyRuleEngine {
         .bind(rule.stop_loss_pct.map(|v| format!("{v:.4}")))
         .bind(&wl_json)
         .bind(&bl_json)
+        .bind(rule.sizing_mode.as_deref())
+        .bind(rule.copy_ratio.map(|v| format!("{v:.6}")))
+        .bind(rule.fixed_notional_usd.map(|v| format!("{v:.8}")))
+        .bind(rule.max_order_notional_usd.map(|v| format!("{v:.8}")))
+        .bind(rule.below_min_action.as_deref())
+        .bind(rule.leverage_mode.as_deref())
+        .bind(rule.fixed_leverage)
+        .bind(rule.invest_amount_usd.map(|v| format!("{v:.8}")))
+        .bind(rule.trader_ref_equity_usd.map(|v| format!("{v:.8}")))
+        .bind(rule.smart_scale.map(|v| format!("{v:.4}")))
+        .bind(rule.trader_stop_loss_usd.map(|v| format!("{v:.8}")))
         .bind(&now_str)
         .execute(&self.pool)
         .await
@@ -355,6 +501,17 @@ impl CopyRuleEngine {
                 stop_loss_pct: None,
                 symbol_whitelist: global.symbol_whitelist,
                 symbol_blacklist: global.symbol_blacklist,
+                sizing_mode: None,
+                copy_ratio: None,
+                fixed_notional_usd: None,
+                max_order_notional_usd: None,
+                below_min_action: None,
+                leverage_mode: None,
+                fixed_leverage: None,
+                invest_amount_usd: None,
+                trader_ref_equity_usd: None,
+                smart_scale: None,
+                trader_stop_loss_usd: None,
             };
         };
 
@@ -377,6 +534,17 @@ impl CopyRuleEngine {
             stop_loss_pct: ov.stop_loss_pct,
             symbol_whitelist: wl,
             symbol_blacklist: merged_bl,
+            sizing_mode: ov.sizing_mode,
+            copy_ratio: ov.copy_ratio,
+            fixed_notional_usd: ov.fixed_notional_usd,
+            max_order_notional_usd: ov.max_order_notional_usd,
+            below_min_action: ov.below_min_action,
+            leverage_mode: ov.leverage_mode,
+            fixed_leverage: ov.fixed_leverage,
+            invest_amount_usd: ov.invest_amount_usd,
+            trader_ref_equity_usd: ov.trader_ref_equity_usd,
+            smart_scale: ov.smart_scale,
+            trader_stop_loss_usd: ov.trader_stop_loss_usd,
         }
     }
 

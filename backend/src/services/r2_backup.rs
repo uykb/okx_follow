@@ -651,7 +651,10 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     let tcr = sqlx::query(
         r#"
         SELECT user_id, trader_id, enabled, notional_multiplier, direction_filter, reverse_copy,
-               take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist
+               take_profit_pct, stop_loss_pct, symbol_whitelist, symbol_blacklist,
+               sizing_mode, copy_ratio, fixed_notional_usd, max_order_notional_usd,
+               below_min_action, leverage_mode, fixed_leverage,
+               invest_amount_usd, trader_ref_equity_usd, smart_scale, trader_stop_loss_usd
         FROM trader_copy_rules
         ORDER BY user_id ASC, trader_id ASC
         "#,
@@ -663,7 +666,7 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         hasher.update(b"TCR:");
         for r in tcr {
             let line = format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 r.try_get::<String, _>("user_id").unwrap_or_default(),
                 r.try_get::<i64, _>("trader_id").unwrap_or(0),
                 r.try_get::<bool, _>("enabled").unwrap_or(true),
@@ -674,6 +677,17 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
                 r.try_get::<Option<String>, _>("stop_loss_pct").ok().flatten().unwrap_or_default(),
                 r.try_get::<String, _>("symbol_whitelist").unwrap_or_default(),
                 r.try_get::<String, _>("symbol_blacklist").unwrap_or_default(),
+                r.try_get::<Option<String>, _>("sizing_mode").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("copy_ratio").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("fixed_notional_usd").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("max_order_notional_usd").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("below_min_action").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("leverage_mode").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<i64>, _>("fixed_leverage").ok().flatten().map(|v| v.to_string()).unwrap_or_default(),
+                r.try_get::<Option<String>, _>("invest_amount_usd").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("trader_ref_equity_usd").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("smart_scale").ok().flatten().unwrap_or_default(),
+                r.try_get::<Option<String>, _>("trader_stop_loss_usd").ok().flatten().unwrap_or_default(),
             );
             hasher.update(line.as_bytes());
         }

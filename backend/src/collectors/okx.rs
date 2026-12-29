@@ -24,10 +24,20 @@ pub const OKX_PUBLIC_CURRENT_SUBPOSITIONS: &str = "/api/v5/copytrading/public-cu
 pub const OKX_PUBLIC_WEEKLY_PNL: &str = "/api/v5/copytrading/public-weekly-pnl";
 pub const OKX_PUBLIC_LEAD_TRADERS: &str = "/api/v5/copytrading/public-lead-traders";
 pub const OKX_PUBLIC_CONFIG: &str = "/api/v5/copytrading/public-config";
+pub const OKX_PUBLIC_INSTRUMENTS: &str = "/api/v5/public/instruments";
 
 pub const OKX_ORBIT_POSITION_CURRENT: &str = "/api/v5/orbit/public/position-current";
 pub const OKX_ORBIT_LEADERBOARD: &str = "/api/v5/orbit/public/leaderboard";
 pub const OKX_ORBIT_TOP_TRADER_SEARCH: &str = "/api/v5/orbit/top-trader-search";
+
+#[derive(Clone, Debug)]
+pub struct OkxSwapInstrumentRules {
+    pub ct_val: Decimal,
+    pub lot_sz: Decimal,
+    pub min_sz: Decimal,
+    pub tick_sz: Decimal,
+    pub max_lever: i64,
+}
 
 #[derive(Clone, Debug)]
 struct LeadTraderInfo {
@@ -279,6 +289,7 @@ pub struct OKXExchangeAdapter {
     rate_limiter_state: std::sync::RwLock<(usize, u64, Arc<AsyncRateLimiter>)>,
     orbit_alias_cache: RwLock<HashMap<String, String>>,
     lead_traders_cache: RwLock<(i64, HashMap<String, LeadTraderInfo>)>,
+    instrument_cache: RwLock<(i64, HashMap<String, OkxSwapInstrumentRules>)>,
 }
 
 impl OKXExchangeAdapter {
@@ -309,6 +320,7 @@ impl OKXExchangeAdapter {
             rate_limiter_state: std::sync::RwLock::new((calls, period_ms, rl)),
             orbit_alias_cache: RwLock::new(initial_aliases),
             lead_traders_cache: RwLock::new((0, HashMap::new())),
+            instrument_cache: RwLock::new((0, HashMap::new())),
         }
     }
 
@@ -328,6 +340,204 @@ impl OKXExchangeAdapter {
             rl
         } else {
             Arc::clone(&guard.2)
+        }
+    }
+
+    pub fn has_credentials(&self) -> bool {
+        let cfg = self.config.snapshot();
+        !cfg.okx_api_key.is_empty()
+            && !cfg.okx_secret_key.is_empty()
+            && !cfg.okx_passphrase.is_empty()
+    }
+
+    pub async fn seed_swap_ct_val_cache(&self, entries: HashMap<String, Decimal>) {
+        let mut norm = HashMap::with_capacity(entries.len());
+        for (k, v) in entries {
+            let key = k.trim().to_uppercase();
+            if !key.is_empty() && v > Decimal::ZERO {
+                norm.insert(
+                    key,
+                    OkxSwapInstrumentRules {
+                        ct_val: v,
+                        lot_sz: Decimal::from_str("1").unwrap_or(Decimal::ONE),
+                        min_sz: Decimal::from_str("1").unwrap_or(Decimal::ONE),
+                        tick_sz: Decimal::from_str("0.01").unwrap_or(Decimal::ONE),
+                        max_lever: 100,
+                    },
+                );
+            }
+        }
+        let mut guard = self.instrument_cache.write().await;
+        *guard = (Utc::now().timestamp(), norm);
+    }
+
+    pub async fn seed_swap_instrument_rules(&self, entries: HashMap<String, OkxSwapInstrumentRules>) {
+        let mut norm = HashMap::with_capacity(entries.len());
+        for (k, v) in entries {
+            let key = k.trim().to_uppercase();
+            if !key.is_empty() && v.ct_val > Decimal::ZERO {
+                norm.insert(key, v);
+            }
+        }
+        let mut guard = self.instrument_cache.write().await;
+        *guard = (Utc::now().timestamp(), norm);
+    }
+
+    pub async fn get_swap_instrument_rules(&self, inst_id: &str) -> Option<OkxSwapInstrumentRules> {
+        let key = inst_id.trim().to_uppercase();
+        if key.is_empty() {
+            return None;
+        }
+        let now = Utc::now().timestamp();
+        {
+            let guard = self.instrument_cache.read().await;
+            if !guard.1.is_empty() && (now - guard.0 < 21_600) {
+                return guard.1.get(&key).cloned();
+            }
+        }
+
+        match self
+            .request_json(OKX_PUBLIC_INSTRUMENTS, &[("instType", "SWAP")], false)
+            .await
+        {
+            Ok(payload) => {
+                let mut new_map = HashMap::new();
+                if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
+                    for item in items {
+                        let id = item
+                            .get("instId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_uppercase())
+                            .unwrap_or_default();
+                        let ct_val = OKXResponseParser::safe_decimal(item.get("ctVal"), Decimal::ZERO);
+                        if !id.is_empty() && ct_val > Decimal::ZERO {
+                            let lot_sz = OKXResponseParser::safe_decimal(item.get("lotSz"), Decimal::ONE);
+                            let min_sz = OKXResponseParser::safe_decimal(item.get("minSz"), Decimal::ONE);
+                            let tick_sz = OKXResponseParser::safe_decimal(item.get("tickSz"), Decimal::from_str("0.01").unwrap_or(Decimal::ONE));
+                            let max_lever = OKXResponseParser::safe_i64(item.get("lever"), 50).max(1);
+                            new_map.insert(
+                                id,
+                                OkxSwapInstrumentRules {
+                                    ct_val,
+                                    lot_sz: if lot_sz > Decimal::ZERO { lot_sz } else { Decimal::ONE },
+                                    min_sz: if min_sz > Decimal::ZERO { min_sz } else { Decimal::ONE },
+                                    tick_sz: if tick_sz > Decimal::ZERO { tick_sz } else { Decimal::from_str("0.01").unwrap_or(Decimal::ONE) },
+                                    max_lever,
+                                },
+                            );
+                        }
+                    }
+                }
+                if !new_map.is_empty() {
+                    let result = new_map.get(&key).cloned();
+                    let mut guard = self.instrument_cache.write().await;
+                    *guard = (now, new_map);
+                    return result;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(inst_id = %key, error = %err, "Failed to refresh OKX SWAP instrument cache");
+            }
+        }
+
+        self.instrument_cache.read().await.1.get(&key).cloned()
+    }
+
+    pub async fn get_swap_ct_val(&self, inst_id: &str) -> Option<Decimal> {
+        self.get_swap_instrument_rules(inst_id)
+            .await
+            .map(|r| r.ct_val)
+    }
+
+    pub async fn get_account_balance(&self) -> Result<Value, String> {
+        if !self.has_credentials() {
+            return Err("Missing OKX API credentials".to_string());
+        }
+        self.request_json("/api/v5/account/balance", &[("ccy", "USDT")], true)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_account_positions(&self, inst_id: Option<&str>) -> Result<Vec<Value>, String> {
+        if !self.has_credentials() {
+            return Err("Missing OKX API credentials".to_string());
+        }
+        let mut params: Vec<(&str, &str)> = vec![("instType", "SWAP")];
+        if let Some(id) = inst_id.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("instId", id));
+        }
+        let payload = self
+            .request_json("/api/v5/account/positions", &params, true)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(payload
+            .get("data")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn set_swap_leverage(
+        &self,
+        inst_id: &str,
+        leverage: i64,
+        mgn_mode: &str,
+        pos_side: Option<&str>,
+    ) -> Result<Value, String> {
+        let cfg = self.config.snapshot();
+        if cfg.okx_api_key.is_empty()
+            || cfg.okx_secret_key.is_empty()
+            || cfg.okx_passphrase.is_empty()
+        {
+            return Err("Missing OKX API credentials".to_string());
+        }
+        let norm_mgn = if mgn_mode.eq_ignore_ascii_case("isolated") {
+            "isolated"
+        } else {
+            "cross"
+        };
+        let mut body_map = serde_json::Map::new();
+        body_map.insert("instId".to_string(), Value::String(inst_id.trim().to_uppercase()));
+        body_map.insert("lever".to_string(), Value::String(leverage.max(1).to_string()));
+        body_map.insert("mgnMode".to_string(), Value::String(norm_mgn.to_string()));
+        if norm_mgn == "isolated" {
+            if let Some(ps) = pos_side.map(|s| s.trim().to_ascii_lowercase()) {
+                if matches!(ps.as_str(), "long" | "short") {
+                    body_map.insert("posSide".to_string(), Value::String(ps));
+                }
+            }
+        }
+        let body_str =
+            serde_json::to_string(&Value::Object(body_map)).unwrap_or_else(|_| "{}".to_string());
+        let path = "/api/v5/account/set-leverage";
+        let url = format!("{}{}", cfg.okx_base_url, path);
+        let rl = self.current_rate_limiter(&cfg);
+        rl.acquire().await;
+
+        let timeout_dur = Duration::from_secs_f64(cfg.okx_request_timeout.max(2.0));
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(timeout_dur)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .body(body_str.clone());
+        for (k, v) in Self::generate_auth_headers_with_body(&cfg, "POST", path, &body_str) {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let payload: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        let code = payload.get("code").and_then(|c| c.as_str()).unwrap_or("");
+        if status.is_success() && code == "0" {
+            Ok(payload)
+        } else {
+            let msg = payload
+                .get("msg")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("OKX set-leverage failed");
+            Err(format!("OKX set-leverage error ({code}): {msg}"))
         }
     }
 

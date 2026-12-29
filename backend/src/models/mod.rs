@@ -68,6 +68,8 @@ pub struct TraderListItemDTO {
     pub is_copy_target: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copy_rule: Option<crate::services::rules::TraderCopyRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_equity_usd: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

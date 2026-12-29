@@ -640,6 +640,11 @@ export const api = {
     binance_api_key?: string;
     binance_secret_key?: string;
     binance_futures_base_url?: string;
+    hyperliquid_wallet_address?: string;
+    hyperliquid_private_key?: string;
+    hyperliquid_vault_address?: string;
+    hyperliquid_exchange_url?: string;
+    hyperliquid_info_url?: string;
   }) =>
     request<ExchangeTestResponse>("/api/v1/me/credentials/test-exchange", {
       method: "POST",
