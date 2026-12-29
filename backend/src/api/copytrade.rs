@@ -454,6 +454,7 @@ async fn backfill_recent_closed_missing_pnl(state: &AppState) {
     }
 
     let now_str = now.to_rfc3339();
+    let mut updated_any = false;
     for (sym, list) in by_symbol {
         let trades = state.binance.get_user_trades(&sym, 50).await.unwrap_or_default();
         if trades.is_empty() {
@@ -464,7 +465,7 @@ async fn backfill_recent_closed_missing_pnl(state: &AppState) {
                 CopyTradeService::infer_closed_pnl_from_binance_trades(&pos, &trades)
             {
                 let closed_at_val = trade_closed_at.as_deref().unwrap_or(&now_str);
-                let _ = sqlx::query(
+                if let Ok(res) = sqlx::query(
                     r#"
                     UPDATE copy_trade_positions
                     SET close_price = ?1, realized_pnl = ?2,
@@ -478,9 +479,17 @@ async fn backfill_recent_closed_missing_pnl(state: &AppState) {
                 .bind(&now_str)
                 .bind(pos.id)
                 .execute(&state.pool)
-                .await;
+                .await
+                {
+                    if res.rows_affected() > 0 {
+                        updated_any = true;
+                    }
+                }
             }
         }
+    }
+    if updated_any {
+        state.r2_backup.trigger_sync();
     }
 }
 

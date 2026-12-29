@@ -358,6 +358,9 @@ async fn mark_alerts_read(
         .notifier
         .mark_user_app_alerts_read(&session.user_id, payload.up_to_id)
         .await?;
+    if updated > 0 {
+        state.r2_backup.trigger_sync();
+    }
     Ok(Json(ResponseEnvelope::ok(json!({
         "updated": updated,
     }))))
@@ -372,6 +375,7 @@ async fn ack_alert(
     if !acked {
         return Err(AppError::not_found("提醒不存在"));
     }
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({
         "acked": true,
         "id": id,
@@ -390,6 +394,7 @@ async fn delete_alert(
     if !deleted {
         return Err(AppError::not_found("提醒不存在"));
     }
+    state.r2_backup.trigger_sync();
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted": true,
         "id": id,
@@ -411,6 +416,9 @@ async fn clear_alerts(
         .notifier
         .clear_user_app_alerts(&session.user_id, q.read_only)
         .await?;
+    if deleted_count > 0 {
+        state.r2_backup.trigger_sync();
+    }
     Ok(Json(ResponseEnvelope::ok(json!({
         "deleted_count": deleted_count,
     }))))

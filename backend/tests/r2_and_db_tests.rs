@@ -2381,3 +2381,76 @@ async fn test_r2_delayed_first_sync_recovers_rolling_overlap_and_blocks_late_spl
     pool_2.close().await;
     pool_3.close().await;
 }
+
+#[tokio::test]
+async fn test_tier1_fingerprint_tracks_alert_mutations_and_backfilled_pnl() {
+    use okx_sentinel_backend::services::r2_backup::compute_tier1_fingerprint;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", tmp.path().to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let now_str = chrono::Utc::now().to_rfc3339();
+
+    let fp0 = compute_tier1_fingerprint(&pool).await.unwrap();
+
+    // 1. Alert insert -> read -> ack -> delete must each alter Tier-1 fingerprint
+    sqlx::query(
+        "INSERT INTO app_notifications (user_id, category, severity, title, body, created_at) VALUES ('owner', 'system', 'critical', 'Test', 'Body', ?1)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fp1 = compute_tier1_fingerprint(&pool).await.unwrap();
+    assert_ne!(fp0, fp1, "inserting alert must change fingerprint");
+
+    sqlx::query("UPDATE app_notifications SET read_at = ?1")
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fp2 = compute_tier1_fingerprint(&pool).await.unwrap();
+    assert_ne!(fp1, fp2, "marking alert read must change fingerprint");
+
+    sqlx::query("UPDATE app_notifications SET acked_at = ?1")
+        .bind(&now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fp3 = compute_tier1_fingerprint(&pool).await.unwrap();
+    assert_ne!(fp2, fp3, "acking alert must change fingerprint");
+
+    sqlx::query("DELETE FROM app_notifications")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fp4 = compute_tier1_fingerprint(&pool).await.unwrap();
+    assert_ne!(fp3, fp4, "clearing alerts must change fingerprint");
+
+    // 2. Backfilling close_price / realized_pnl on a closed position must alter fingerprint
+    sqlx::query(
+        "INSERT INTO monitored_traders (id, user_id, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES (1, 'owner', 'okx', 'FP_T1', 'FpTrader', 1, 5, ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copy_trade_positions (user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side, binance_qty, open_price, leverage, notional_usd, status, created_at, updated_at, is_deleted) VALUES ('owner', 1, 'FP_SUB', 'MSTR-USDT-SWAP', 'MSTRUSDT', 'short', '0.76', '65.585', 50, '49.8446', 'closed', ?1, ?1, 0)",
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fp5 = compute_tier1_fingerprint(&pool).await.unwrap();
+
+    sqlx::query(
+        "UPDATE copy_trade_positions SET close_price = '63.23', realized_pnl = '1.7898' WHERE sub_pos_id = 'FP_SUB'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fp6 = compute_tier1_fingerprint(&pool).await.unwrap();
+    assert_ne!(fp5, fp6, "backfilling close_price/realized_pnl must change fingerprint");
+
+    pool.close().await;
+}

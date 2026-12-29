@@ -450,7 +450,10 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
 
     let c_pos = sqlx::query(
         r#"
-        SELECT id, trader_id, binance_symbol, side, status, binance_qty, open_price, pending_qty, pending_order_id, pending_status
+        SELECT id, trader_id, binance_symbol, side, status, binance_qty, open_price,
+               CAST(close_price AS TEXT) AS close_price,
+               CAST(realized_pnl AS TEXT) AS realized_pnl,
+               pending_qty, pending_order_id, pending_status
         FROM copy_trade_positions
         WHERE is_deleted = 0
         ORDER BY id ASC
@@ -461,7 +464,7 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     hasher.update(b"CP:");
     for r in c_pos {
         let line = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
             r.try_get::<i64, _>("id").unwrap_or(0),
             r.try_get::<i64, _>("trader_id").unwrap_or(0),
             r.try_get::<String, _>("binance_symbol").unwrap_or_default(),
@@ -469,6 +472,8 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
             r.try_get::<String, _>("status").unwrap_or_default(),
             r.try_get::<String, _>("binance_qty").unwrap_or_default(),
             r.try_get::<String, _>("open_price").unwrap_or_default(),
+            r.try_get::<Option<String>, _>("close_price").ok().flatten().unwrap_or_default(),
+            r.try_get::<Option<String>, _>("realized_pnl").ok().flatten().unwrap_or_default(),
             r.try_get::<Option<String>, _>("pending_qty").ok().flatten().unwrap_or_default(),
             r.try_get::<Option<String>, _>("pending_order_id").ok().flatten().unwrap_or_default(),
             r.try_get::<Option<String>, _>("pending_status").ok().flatten().unwrap_or_default(),
@@ -599,6 +604,28 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
         ev_row.try_get::<i64, _>("max_id").unwrap_or(0),
     );
     hasher.update(ev_line.as_bytes());
+
+    if let Ok(an_row) = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS cnt,
+               COALESCE(MAX(id), 0) AS max_id,
+               COALESCE(SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS read_cnt,
+               COALESCE(SUM(CASE WHEN acked_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS ack_cnt
+        FROM app_notifications
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    {
+        let an_line = format!(
+            "AN:{}|{}|{}|{}\n",
+            an_row.try_get::<i64, _>("cnt").unwrap_or(0),
+            an_row.try_get::<i64, _>("max_id").unwrap_or(0),
+            an_row.try_get::<i64, _>("read_cnt").unwrap_or(0),
+            an_row.try_get::<i64, _>("ack_cnt").unwrap_or(0),
+        );
+        hasher.update(an_line.as_bytes());
+    }
 
     let rc_rows = sqlx::query(
         "SELECT key, version, updated_at FROM runtime_configs ORDER BY key ASC",
