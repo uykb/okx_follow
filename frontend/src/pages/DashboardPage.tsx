@@ -253,7 +253,7 @@ export function DashboardPage() {
             <span className="glass-pill inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-subtle border border-surface-border text-gray-500 dark:text-gray-400">
               <span>成功率</span>
               <strong className="text-gray-800 dark:text-gray-100">
-                {metricsSnap.order_success_rate_pct !== null
+                {typeof metricsSnap.order_success_rate_pct === "number"
                   ? `${metricsSnap.order_success_rate_pct.toFixed(1)}%`
                   : "--"}
               </strong>

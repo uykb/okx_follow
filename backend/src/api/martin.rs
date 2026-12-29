@@ -98,6 +98,24 @@ async fn get_martin_state(
             .fetch_optional(&state.pool)
             .await?
         };
+        let now_ts = chrono::Utc::now().timestamp();
+        let empty_pos = json!({
+            "has_position": false,
+            "side": "",
+            "size": 0.0,
+            "entry_price": 0.0,
+            "initial_entry_price": 0.0,
+            "mark_price": 0.0,
+            "leverage": 0,
+            "unrealized_pnl": 0.0,
+            "unrealized_pct": 0.0,
+        });
+        let empty_grid = json!({
+            "placed": false,
+            "max_levels": 0,
+            "filled_levels": 0,
+            "placed_levels": 0,
+        });
         let Some(r) = row else {
             return Ok(Json(ResponseEnvelope::ok(json!({
                 "slot_id": "",
@@ -107,10 +125,17 @@ async fn get_martin_state(
                 "state": "IDLE",
                 "state_label": "未创建槽位",
                 "cycle_id": 0,
+                "balance": 0.0,
+                "equity": 0.0,
                 "global_pause": state.config.global_pause(),
-                "position": { "has_position": false, "unrealized_pnl": 0.0 },
-                "grid": { "filled_levels": 0, "max_levels": 0 },
-                "config": null,
+                "position": empty_pos,
+                "open_orders": [],
+                "tp_order": Value::Null,
+                "grid": empty_grid,
+                "fills": [],
+                "alerts": [],
+                "config": Value::Null,
+                "updated_at": now_ts,
             }))));
         };
         use sqlx::Row;
@@ -129,10 +154,17 @@ async fn get_martin_state(
             "state": st,
             "state_label": st,
             "cycle_id": cycle_id,
+            "balance": 0.0,
+            "equity": 0.0,
             "global_pause": state.config.global_pause(),
-            "position": { "has_position": false, "unrealized_pnl": 0.0 },
-            "grid": { "filled_levels": 0, "max_levels": 0 },
+            "position": empty_pos,
+            "open_orders": [],
+            "tp_order": Value::Null,
+            "grid": empty_grid,
+            "fills": [],
+            "alerts": [],
             "config": cfg,
+            "updated_at": now_ts,
         }))));
     }
     let svc = resolve_slot(&state, q.key())

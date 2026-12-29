@@ -679,6 +679,33 @@ async fn test_per_user_isolation_webhooks_quotas_and_retention_pruning() {
         serde_json::from_slice(&snap_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(snap_json["data"]["is_owner"], false);
     assert!(snap_json["data"].get("r2_backup").is_none());
+    assert!(snap_json["data"]["metrics"].get("order_success_rate_pct").is_some());
+    assert!(snap_json["data"]["metrics"]["order_success_rate_pct"].is_null());
+    assert!(snap_json["data"]["metrics"]["ws_connected"].is_boolean());
+    assert_eq!(snap_json["data"]["metrics"]["okx_poll_errors"], 0);
+
+    let ms_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/martin/state")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ms_resp.status(), StatusCode::OK);
+    let ms_json: Value =
+        serde_json::from_slice(&ms_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(ms_json["data"]["balance"].is_number());
+    assert!(ms_json["data"]["equity"].is_number());
+    assert!(ms_json["data"]["open_orders"].is_array());
+    assert!(ms_json["data"]["fills"].is_array());
+    assert!(ms_json["data"]["alerts"].is_array());
+    assert!(ms_json["data"]["position"]["unrealized_pct"].is_number());
+    assert!(ms_json["data"]["grid"]["placed"].is_boolean());
+    assert!(ms_json["data"]["updated_at"].is_number());
 
     // 5. Per-user retention pruning: Owner 105 -> 100, Alice 5 -> 5
     let now_str = chrono::Utc::now().to_rfc3339();

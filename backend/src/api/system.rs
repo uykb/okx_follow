@@ -408,11 +408,15 @@ async fn get_app_snapshot(
             );
         }
     } else if let Some(obj) = resp.as_object_mut() {
+        let ws_status = state.okx_ws.status().await;
         obj.insert(
             "metrics".to_string(),
             json!({
+                "order_success_rate_pct": Value::Null,
+                "ws_connected": ws_status.connected,
                 "pending_outbox_count": pending_outbox_count,
                 "dead_outbox_count": dead_outbox_count,
+                "okx_poll_errors": 0,
             }),
         );
     }
