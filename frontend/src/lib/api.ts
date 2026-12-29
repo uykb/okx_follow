@@ -393,6 +393,11 @@ export const api = {
   }> => {
     const cleaned = baseUrl.trim().replace(/\/+$/, "");
     const url = cleaned ? `${cleaned}/health` : "/health";
+    const headers: Record<string, string> = { ...buildDeviceHeaders() };
+    const token = getStoredAuthToken();
+    if (token && cleaned === getStoredApiBase()) {
+      headers.Authorization = `Bearer ${token}`;
+    }
     const started = performance.now();
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 10_000);
@@ -400,7 +405,7 @@ export const api = {
       const res = await fetch(url, {
         method: "GET",
         signal: controller.signal,
-        headers: buildDeviceHeaders(),
+        headers,
       });
       const latencyMs = Math.round(performance.now() - started);
       if (!res.ok) {
@@ -415,7 +420,7 @@ export const api = {
           const ipRes = await fetch(`${url}?refresh_ip=true`, {
             method: "GET",
             signal: ipController.signal,
-            headers: buildDeviceHeaders(),
+            headers,
           });
           if (ipRes.ok) {
             const ipData = (await ipRes.json()) as HealthResponse;

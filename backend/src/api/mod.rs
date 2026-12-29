@@ -128,12 +128,41 @@ async fn health_check(
     let release = system::effective_app_release_from_settings(&cfg);
     let server_version = env!("CARGO_PKG_VERSION");
 
-    let is_owner = auth::lookup_valid_session(&state.pool, &headers)
-        .await
-        .map(|s| s.is_owner())
-        .unwrap_or(false);
+    let session = auth::lookup_valid_session(&state.pool, &headers).await;
+    let is_owner = session.as_ref().map(|s| s.is_owner()).unwrap_or(false);
 
     if !is_owner {
+        if session.is_some() {
+            let public_ip = if q.refresh_ip {
+                resolve_server_public_ip(&state, true).await
+            } else {
+                state.public_ip_cache.read().await.1.clone()
+            };
+            return Json(json!({
+                "code": 0,
+                "msg": "success",
+                "status": "ok",
+                "boot_mode": boot_mode,
+                "pairing_open": pairing_open,
+                "pairing_expires_at": pairing_expires_at,
+                "server_version": server_version,
+                "public_ip": public_ip,
+                "min_app_version": release.min_app_version,
+                "latest_app_version": release.latest_app_version,
+                "release_url": release.release_url,
+                "data": {
+                    "status": "ok",
+                    "boot_mode": boot_mode,
+                    "pairing_open": pairing_open,
+                    "pairing_expires_at": pairing_expires_at,
+                    "server_version": server_version,
+                    "public_ip": public_ip,
+                    "min_app_version": release.min_app_version,
+                    "latest_app_version": release.latest_app_version,
+                    "release_url": release.release_url,
+                },
+            }));
+        }
         return Json(json!({
             "code": 0,
             "msg": "success",
