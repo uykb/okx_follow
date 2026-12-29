@@ -76,7 +76,7 @@ public class AlertActionReceiver extends BroadcastReceiver {
     private int postEmptyWithRenew(Context appCtx, String apiBase, String path, String token) throws Exception {
         int code = postEmpty(apiBase + path, token);
         if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-            DeviceKeyStore.RenewResult renewed = DeviceKeyStore.renewTokenSilently(appCtx);
+            DeviceKeyStore.RenewResult renewed = DeviceKeyStore.silentRenewToken(appCtx, token);
             if (renewed.status == DeviceKeyStore.RenewStatus.SUCCESS && renewed.token != null && !renewed.token.isEmpty()) {
                 NativeLogBuffer.log(appCtx, TAG, "Retrying action after silent token renewal: " + path);
                 code = postEmpty(apiBase + path, renewed.token);
