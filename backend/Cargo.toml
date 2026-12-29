@@ -1,6 +1,6 @@
 [package]
 name = "okx-sentinel-backend"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "High-performance OKX CopyTrading Monitor, In-App Alert Hub, and Binance Copy-Trading Engine in Rust/Axum"
 

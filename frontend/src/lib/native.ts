@@ -121,7 +121,7 @@ const AUTO_CHECK_UPDATE_KEY = "okx_auto_check_update";
 const DEVICE_ID_KEY = "okx_device_id";
 
 export const WEB_APP_VERSION =
-  (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.8.1";
+  (import.meta.env.VITE_APP_VERSION as string | undefined) || "0.9.0";
 
 let cachedApiBase: string = normalizeApiBase(import.meta.env.VITE_API_BASE || "");
 let cachedAuthToken: string | null = null;
