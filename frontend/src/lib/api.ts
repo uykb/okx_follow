@@ -63,6 +63,7 @@ import {
   getStoredApiBase,
   getStoredAuthToken,
   isNativeApp,
+  normalizeApiBase,
   setStoredAuthToken,
   startNativeAlertService,
   stopNativeAlertService,
@@ -391,11 +392,17 @@ export const api = {
     data?: HealthResponse;
     error?: string;
   }> => {
-    const cleaned = baseUrl.trim().replace(/\/+$/, "");
+    const cleaned = normalizeApiBase(baseUrl);
+    const stored = normalizeApiBase(getStoredApiBase());
+    const isSameServer =
+      cleaned === stored ||
+      (!stored &&
+        typeof window !== "undefined" &&
+        cleaned === normalizeApiBase(window.location.origin));
     const url = cleaned ? `${cleaned}/health` : "/health";
     const headers: Record<string, string> = { ...buildDeviceHeaders() };
     const token = getStoredAuthToken();
-    if (token && cleaned === getStoredApiBase()) {
+    if (isSameServer && token) {
       headers.Authorization = `Bearer ${token}`;
     }
     const started = performance.now();
@@ -414,22 +421,37 @@ export const api = {
       const data = (await res.json()) as HealthResponse;
       let publicIp = data.public_ip || data.data?.public_ip || null;
       if (!publicIp) {
-        const ipController = new AbortController();
-        const ipTimer = window.setTimeout(() => ipController.abort(), 4_000);
-        try {
-          const ipRes = await fetch(`${url}?refresh_ip=true`, {
-            method: "GET",
-            signal: ipController.signal,
-            headers,
-          });
-          if (ipRes.ok) {
-            const ipData = (await ipRes.json()) as HealthResponse;
-            publicIp = ipData.public_ip || ipData.data?.public_ip || null;
+        const fetchRefreshIp = async (hdrs: Record<string, string>): Promise<string | null> => {
+          const ipController = new AbortController();
+          const ipTimer = window.setTimeout(() => ipController.abort(), 8_000);
+          try {
+            const ipRes = await fetch(`${url}?refresh_ip=true`, {
+              method: "GET",
+              signal: ipController.signal,
+              headers: hdrs,
+            });
+            if (ipRes.ok) {
+              const ipData = (await ipRes.json()) as HealthResponse;
+              return ipData.public_ip || ipData.data?.public_ip || null;
+            }
+            return null;
+          } catch {
+            // ignore secondary IP lookup errors so latency result stays clean
+            return null;
+          } finally {
+            window.clearTimeout(ipTimer);
           }
-        } catch {
-          // ignore secondary IP lookup errors so latency result stays clean
-        } finally {
-          window.clearTimeout(ipTimer);
+        };
+        publicIp = await fetchRefreshIp(headers);
+        if (isSameServer && !publicIp) {
+          const renewed = await attemptSilentDeviceLogin();
+          const freshToken = getStoredAuthToken();
+          if (renewed && freshToken) {
+            publicIp = await fetchRefreshIp({
+              ...buildDeviceHeaders(),
+              Authorization: `Bearer ${freshToken}`,
+            });
+          }
         }
       }
       return { ok: true, latencyMs, publicIp, data };

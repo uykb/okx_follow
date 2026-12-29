@@ -80,7 +80,11 @@ pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> 
     }
 
     let mut resolved: Option<String> = None;
-    for endpoint in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
+    for endpoint in [
+        "https://api.ipify.org",
+        "https://ifconfig.me/ip",
+        "https://icanhazip.com",
+    ] {
         if let Ok(resp) = state
             .http_client
             .get(endpoint)
