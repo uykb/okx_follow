@@ -1,8 +1,7 @@
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
-import { clearQueryCache } from "@/lib/queryCache";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
@@ -13,7 +12,6 @@ import {
   Bot,
   Grid3x3,
   LayoutDashboard,
-  LogOut,
   Moon,
   RefreshCw,
   Sun,
@@ -22,7 +20,6 @@ import { useEffect, useState } from "react";
 
 export function NavBar() {
   const location = useLocation();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -185,18 +182,6 @@ export function NavBar() {
     emitIsland({ message: nextLabel, tone: "info", durationMs: 1500 });
   };
 
-  const handleLogout = async () => {
-    try {
-      await api.logout();
-    } catch {
-      // ignore logout error
-    } finally {
-      await clearQueryCache();
-      queryClient.clear();
-      navigate("/login");
-    }
-  };
-
   return (
     <>
       <header className="border-b border-surface-border bg-surface/85 backdrop-blur-xl sticky top-0 z-50 shadow-sm transition-colors">
@@ -331,15 +316,6 @@ export function NavBar() {
                   isRefreshing ? "animate-spin text-black dark:text-white" : ""
                 }`}
               />
-            </button>
-
-            <button
-              onClick={handleLogout}
-              className="hidden md:flex p-1.5 text-gray-500 dark:text-gray-400 hover:text-red-600 dark:hover:text-[#f6465d] hover:bg-red-50 dark:hover:bg-[#f6465d]/10 rounded-lg transition-colors border border-surface-border hover:border-red-200 dark:hover:border-[#f6465d]/30 items-center justify-center"
-              title="退出认证会话"
-              aria-label="退出认证会话"
-            >
-              <LogOut className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>

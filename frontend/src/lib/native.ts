@@ -61,6 +61,11 @@ interface AlertBridgePlugin {
   saveSecureToken(options: { token: string }): Promise<{ ok: boolean }>;
   getSecureToken(): Promise<{ token: string | null }>;
   clearSecureToken(): Promise<{ ok: boolean }>;
+  getDevicePublicKey(): Promise<{ publicKey: string }>;
+  signDeviceChallenge(options: {
+    challenge: string;
+  }): Promise<{ publicKey: string; signature: string }>;
+  deleteDeviceKey(): Promise<{ ok: boolean }>;
   startAlertService(options: {
     apiBase: string;
     token: string;
@@ -729,4 +734,26 @@ export async function readClipboardText(): Promise<string> {
     return (await navigator.clipboard.readText()) ?? "";
   }
   throw new Error("UNSUPPORTED");
+}
+
+export async function getNativeDevicePublicKey(): Promise<string> {
+  const res = await AlertBridge.getDevicePublicKey();
+  if (!res?.publicKey) {
+    throw new Error("未能获取设备公钥");
+  }
+  return res.publicKey;
+}
+
+export async function signNativeDeviceChallenge(
+  challenge: string
+): Promise<{ publicKey: string; signature: string }> {
+  const res = await AlertBridge.signDeviceChallenge({ challenge });
+  if (!res?.publicKey || !res?.signature) {
+    throw new Error("设备签名失败");
+  }
+  return res;
+}
+
+export async function deleteNativeDeviceKey(): Promise<void> {
+  await AlertBridge.deleteDeviceKey();
 }

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -11,7 +10,6 @@ import {
   Fingerprint,
   Info,
   KeyRound,
-  LogOut,
   Package,
   Puzzle,
   RefreshCw,
@@ -33,7 +31,7 @@ import {
 import { CredentialsSheet } from "@/components/settings/CredentialsSheet";
 import { AlertsConfigSheet } from "@/components/settings/AlertsConfigSheet";
 import { DiagnosticsSheet } from "@/components/settings/DiagnosticsSheet";
-import { SessionsSheet } from "@/components/settings/SessionsSheet";
+import { TrustedDeviceSheet } from "@/components/settings/TrustedDeviceSheet";
 import { PluginsSheet } from "@/components/settings/PluginsSheet";
 import { useAppActive } from "@/lib/appVisibility";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
@@ -70,7 +68,7 @@ import {
   stopNativeAlertService,
   WEB_APP_VERSION,
 } from "@/lib/native";
-import { clearQueryCache, getLastSyncedAt } from "@/lib/queryCache";
+import { getLastSyncedAt } from "@/lib/queryCache";
 import { compareSemver } from "@/lib/semver";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { MachinedToggle } from "@/components/motion/MachinedToggle";
@@ -80,12 +78,11 @@ type SettingsSheetKey =
   | "credentials"
   | "alerts"
   | "diagnostics"
-  | "sessions"
+  | "device"
   | "plugins"
   | null;
 
 export function SettingsPage() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const native = isNativeApp();
   const appActive = useAppActive();
@@ -418,18 +415,6 @@ export function SettingsPage() {
     void openExternalUrl(releaseUrl || targetUrl);
   };
 
-  const handleLogout = async () => {
-    try {
-      await api.logout();
-    } catch {
-      // ignore logout error
-    } finally {
-      await clearQueryCache();
-      queryClient.clear();
-      navigate("/login", { replace: true });
-    }
-  };
-
   const capabilities = health?.data?.capabilities;
   const lastSynced = getLastSyncedAt();
   const deviceId = getOrCreateDeviceId();
@@ -531,7 +516,7 @@ export function SettingsPage() {
         />
         <SettingsRow
           icon={<KeyRound className="w-4 h-4" />}
-          title="交易所凭证与密码"
+          title="交易所凭证"
           onClick={() => setActiveSheet("credentials")}
         />
       </SettingsGroup>
@@ -566,8 +551,8 @@ export function SettingsPage() {
         </SettingsSplitRow>
         <SettingsRow
           icon={<Smartphone className="w-4 h-4" />}
-          title="已登录设备"
-          onClick={() => setActiveSheet("sessions")}
+          title="受信任设备"
+          onClick={() => setActiveSheet("device")}
         />
       </SettingsGroup>
 
@@ -727,16 +712,6 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Logout */}
-      <button
-        type="button"
-        onClick={() => void handleLogout()}
-        className="w-full py-3 rounded-2xl border border-[#fed4d8] dark:border-[#f6465d]/35 bg-[#fef1f2] dark:bg-[#f6465d]/12 hover:bg-[#fee2e5] dark:hover:bg-[#f6465d]/20 text-[#e11d48] dark:text-[#f6465d] text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors shadow-xs"
-      >
-        <LogOut className="w-4 h-4" />
-        <span>退出当前账号</span>
-      </button>
-
       {/* Dedicated Settings Sheets */}
       <ServerConnectionSheet
         open={activeSheet === "server"}
@@ -775,8 +750,8 @@ export function SettingsPage() {
         onExportDiagnostics={() => void handleExportDiagnostics()}
       />
 
-      <SessionsSheet
-        open={activeSheet === "sessions"}
+      <TrustedDeviceSheet
+        open={activeSheet === "device"}
         onClose={() => setActiveSheet(null)}
       />
 

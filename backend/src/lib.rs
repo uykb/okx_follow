@@ -19,7 +19,10 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    api::{auth::LoginRateLimiter, copytrade::LiveBinanceSnapshot},
+    api::{
+        auth::{ChallengeStore, LoginRateLimiter},
+        copytrade::LiveBinanceSnapshot,
+    },
     collectors::{
         binance::{BinanceApi, BinanceFuturesClient},
         binance_lead::BinanceLeadAdapter,
@@ -78,6 +81,7 @@ pub struct AppState {
     pub sync_service: Arc<SyncService>,
     pub scheduler: Arc<Scheduler>,
     pub login_limiter: Arc<LoginRateLimiter>,
+    pub auth_challenges: Arc<ChallengeStore>,
     pub live_binance_cache: Arc<tokio::sync::RwLock<(i64, LiveBinanceSnapshot)>>,
     pub live_binance_sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub public_ip_cache: Arc<tokio::sync::RwLock<(i64, Option<String>)>>,
@@ -256,6 +260,7 @@ impl AppState {
             sync_service,
             scheduler,
             login_limiter: Arc::new(LoginRateLimiter::default()),
+            auth_challenges: Arc::new(ChallengeStore::default()),
             live_binance_cache: Arc::new(tokio::sync::RwLock::new((
                 0,
                 LiveBinanceSnapshot::default(),

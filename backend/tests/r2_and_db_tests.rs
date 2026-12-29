@@ -594,36 +594,43 @@ fn test_sentinel_boot_pack_parse_crc_and_override() {
 }
 
 #[tokio::test]
-async fn test_legacy_env_migration_and_r2_only_reboot() {
-    use okx_sentinel_backend::config_store::{BootMode, ConfigStore};
+async fn test_trusted_device_persistence_and_pairing_mode_reboot() {
+    use okx_sentinel_backend::config_store::{
+        BootMode, ConfigStore, TrustedDeviceConfig, KEY_AUTH_TRUSTED_DEVICE, upsert_pretty_config,
+    };
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let db_file = tmp_dir.path().join("mig.db");
     let db_url = format!("sqlite://{}", db_file.to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
 
-    // First boot with legacy env vars
-    let mut legacy = test_settings(&db_url);
-    legacy.app_env = "production".to_string();
-    legacy.env_admin_password_explicit = true;
-    legacy.admin_password = "LegacyStrongPassword1!".to_string();
-    legacy.binance_api_key = "BN_KEY_MIG".to_string();
-    legacy.binance_secret_key = "BN_SEC_MIG".to_string();
-    legacy.okx_api_key = "OKX_KEY_MIG".to_string();
-    legacy.okx_secret_key = "OKX_SEC_MIG".to_string();
-    legacy.okx_passphrase = "OKX_PASS_MIG".to_string();
-    legacy.binance_notional_multiplier = 25.0;
+    let mut s1 = test_settings(&db_url);
+    s1.app_env = "production".to_string();
+    s1.binance_api_key = "BN_KEY_MIG".to_string();
+    s1.binance_secret_key = "BN_SEC_MIG".to_string();
+    s1.okx_api_key = "OKX_KEY_MIG".to_string();
+    s1.okx_secret_key = "OKX_SEC_MIG".to_string();
+    s1.okx_passphrase = "OKX_PASS_MIG".to_string();
+    s1.binance_notional_multiplier = 25.0;
 
-    let store1 = ConfigStore::from_settings(legacy);
-    let r1 = store1.hydrate_from_db(&pool).await.unwrap();
-    assert!(r1.migrated_from_env);
-    assert_eq!(r1.boot_mode, Some(BootMode::Ready));
+    let store1 = ConfigStore::from_settings(s1);
+    let key = TestDeviceKey::generate();
+    let dev = TrustedDeviceConfig {
+        public_key: key.public_key_b64.clone(),
+        fingerprint: "AAAA-BBBB-CCCC-DDDD".to_string(),
+        device_id: Some("d1".to_string()),
+        device_name: Some("Pixel 9".to_string()),
+        platform: Some("android".to_string()),
+        app_version: Some("0.7.7".to_string()),
+        bound_at: Utc::now().to_rfc3339(),
+    };
+    store1.bind_trusted_device(&pool, dev.clone(), true).await.unwrap();
+    assert_eq!(store1.boot_mode(), BootMode::Ready);
+    assert!(store1.active_pairing_window().is_none());
 
-    // Second boot with ZERO exchange/password env vars (only DB remains)
     let mut bare = test_settings(&db_url);
     bare.app_env = "production".to_string();
-    bare.env_admin_password_explicit = false;
-    bare.admin_password = "okx2026admin".to_string();
+    bare.pairing_mode = false;
     bare.binance_api_key.clear();
     bare.binance_secret_key.clear();
     bare.okx_api_key.clear();
@@ -633,22 +640,31 @@ async fn test_legacy_env_migration_and_r2_only_reboot() {
 
     let store2 = ConfigStore::from_settings(bare);
     let r2 = store2.hydrate_from_db(&pool).await.unwrap();
-    assert!(!r2.migrated_from_env);
     assert_eq!(r2.boot_mode, Some(BootMode::Ready));
+    assert!(r2.pairing_code.is_none());
+    assert!(store2.active_pairing_window().is_none());
     let snap = store2.snapshot();
     assert_eq!(snap.binance_api_key, "BN_KEY_MIG");
     assert_eq!(snap.okx_passphrase, "OKX_PASS_MIG");
     assert_eq!(snap.binance_notional_multiplier, 25.0);
-    assert_eq!(
-        store2.verify_login_password("LegacyStrongPassword1!"),
-        Some(("admin", "admin"))
-    );
+    assert_eq!(store2.trusted_device().unwrap().public_key, key.public_key_b64);
+
+    let mut pm = test_settings(&db_url);
+    pm.app_env = "production".to_string();
+    pm.pairing_mode = true;
+    let store3 = ConfigStore::from_settings(pm);
+    let r3 = store3.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(r3.boot_mode, Some(BootMode::Ready));
+    assert!(r3.pairing_code.is_some());
+    assert!(r3.pairing_expires_at.is_some());
+    assert!(store3.active_pairing_window().is_some());
+    let _ = upsert_pretty_config(&pool, KEY_AUTH_TRUSTED_DEVICE, &dev, false, "test").await;
 
     pool.close().await;
 }
 
 #[tokio::test]
-async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
+async fn test_setup_required_blocks_r2_upload_and_pair_oneshot() {
     use okx_sentinel_backend::{
         config_store::{BootMode, ConfigStore},
         services::r2_backup::R2BackupService,
@@ -661,8 +677,6 @@ async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
 
     let mut s = test_settings(&db_url);
     s.app_env = "production".to_string();
-    s.env_admin_password_explicit = false;
-    s.admin_password = "okx2026admin".to_string();
     s.r2_endpoint = "http://127.0.0.1:9".to_string();
     s.r2_bucket = "bkt".to_string();
     s.r2_access_key_id = "ak".to_string();
@@ -671,16 +685,14 @@ async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
     let config = Arc::new(ConfigStore::from_settings(s));
     let report = config.hydrate_from_db(&pool).await.unwrap();
     assert_eq!(report.boot_mode, Some(BootMode::SetupRequired));
-    let setup_code = report.setup_code.expect("setup_code generated");
+    let pairing_code = report.pairing_code.expect("pairing_code generated");
 
-    // In SetupRequired, R2 upload must refuse cleanly without touching network
     let r2 = R2BackupService::with_config(pool.clone(), config.clone(), None);
     assert!(!r2.sync_if_needed(true, "startup").await.unwrap());
 
     let state = AppState::build_with_config(pool.clone(), config.clone());
     let app = build_router(state);
 
-    // /health reports setup_required
     let health_resp = app
         .clone()
         .oneshot(
@@ -692,43 +704,39 @@ async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
         .await
         .unwrap();
     assert_eq!(health_resp.status(), StatusCode::OK);
-    let h_json: Value =
-        serde_json::from_slice(&health_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let h_text = String::from_utf8(
+        health_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!h_text.contains(&pairing_code));
+    let h_json: Value = serde_json::from_str(&h_text).unwrap();
     assert_eq!(h_json["boot_mode"], "setup_required");
+    assert_eq!(h_json["pairing_open"], true);
+    assert_eq!(h_json["has_trusted_device"], false);
 
-    // Wrong setup code rejected
-    let bad_boot = app
+    let key = TestDeviceKey::generate();
+    let ch1 = issue_auth_challenge(&app).await;
+    let sig1 = key.sign(&ch1);
+
+    let bad_pair = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/bootstrap")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "setup_code": "WRONG123", "admin_password": "NewAdminPassword!" })
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(bad_boot.status(), StatusCode::UNAUTHORIZED);
-
-    // Correct setup code initializes once and returns session token
-    let ok_boot = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/bootstrap")
+                .uri("/api/auth/pair")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "setup_code": setup_code,
-                        "admin_password": "NewAdminPassword!",
-                        "binance_api_key": "BN_INIT_KEY",
-                        "binance_secret_key": "BN_INIT_SEC"
+                        "pairing_code": "WRONG123",
+                        "public_key": key.public_key_b64,
+                        "challenge": ch1,
+                        "signature": sig1,
                     })
                     .to_string(),
                 ))
@@ -736,29 +744,59 @@ async fn test_setup_required_blocks_r2_upload_and_bootstrap_oneshot() {
         )
         .await
         .unwrap();
-    assert_eq!(ok_boot.status(), StatusCode::OK);
-    let ok_json: Value =
-        serde_json::from_slice(&ok_boot.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(ok_json["data"]["token"].as_str().unwrap().len() > 16);
-    assert_eq!(config.boot_mode(), BootMode::Ready);
-    assert_eq!(config.snapshot().binance_api_key, "BN_INIT_KEY");
+    assert_eq!(bad_pair.status(), StatusCode::UNAUTHORIZED);
 
-    // Repeat bootstrap must fail (one-shot)
-    let second_boot = app
+    let ok_pair = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/bootstrap")
+                .uri("/api/auth/pair")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "setup_code": setup_code, "admin_password": "AnotherPassword!" })
-                        .to_string(),
+                    json!({
+                        "pairing_code": pairing_code,
+                        "public_key": key.public_key_b64,
+                        "challenge": ch1,
+                        "signature": sig1,
+                        "device_name": "Pixel 9",
+                        "platform": "android",
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(second_boot.status(), StatusCode::CONFLICT);
+    assert_eq!(ok_pair.status(), StatusCode::OK);
+    let ok_json: Value =
+        serde_json::from_slice(&ok_pair.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(ok_json["data"]["token"].as_str().unwrap().len() > 16);
+    assert_eq!(config.boot_mode(), BootMode::Ready);
+    assert!(config.active_pairing_window().is_none());
+
+    let ch2 = issue_auth_challenge(&app).await;
+    let sig2 = key.sign(&ch2);
+    let second_pair = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/pair")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "pairing_code": pairing_code,
+                        "public_key": key.public_key_b64,
+                        "challenge": ch2,
+                        "signature": sig2,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_pair.status(), StatusCode::FORBIDDEN);
 
     pool.close().await;
 }
@@ -1086,8 +1124,6 @@ async fn test_sync_skips_when_setup_required_and_missing_okx_key() {
     // 1. SetupRequired mode: sync must return early with 0 errors and 0 alerts
     let mut s = test_settings(&db_url);
     s.app_env = "production".to_string();
-    s.env_admin_password_explicit = false;
-    s.admin_password = "okx2026admin".to_string();
     s.okx_api_key.clear();
     let cfg = Arc::new(ConfigStore::from_settings(s));
     let report = cfg.hydrate_from_db(&pool).await.unwrap();
@@ -1112,10 +1148,24 @@ async fn test_sync_skips_when_setup_required_and_missing_okx_key() {
     // 2. Ready mode, Orbit trader with missing OKX_API_KEY: must NOT spam error streak or alerts
     let mut s2 = test_settings(&db_url);
     s2.app_env = "production".to_string();
-    s2.env_admin_password_explicit = true;
-    s2.admin_password = "ReadyPassword123!".to_string();
     s2.okx_api_key.clear();
     let cfg2 = Arc::new(ConfigStore::from_settings(s2));
+    let key = TestDeviceKey::generate();
+    cfg2.bind_trusted_device(
+        &pool,
+        okx_sentinel_backend::config_store::TrustedDeviceConfig {
+            public_key: key.public_key_b64,
+            fingerprint: "1111-2222-3333-4444".to_string(),
+            device_id: None,
+            device_name: None,
+            platform: None,
+            app_version: None,
+            bound_at: Utc::now().to_rfc3339(),
+        },
+        true,
+    )
+    .await
+    .unwrap();
     cfg2.hydrate_from_db(&pool).await.unwrap();
     assert_eq!(cfg2.boot_mode(), BootMode::Ready);
     let state2 = AppState::build_with_config(pool.clone(), cfg2);
@@ -1427,7 +1477,8 @@ async fn test_phase4_r2_compressed_pitr_rollback_and_sse_state_delta() {
     let pool = create_pool(&db_url).await.unwrap();
     let state = AppState::build(pool.clone(), s.clone());
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     // Seed v1 with Alpha trader
     sqlx::query(
@@ -1464,7 +1515,7 @@ async fn test_phase4_r2_compressed_pitr_rollback_and_sse_state_delta() {
     let list_json: Value =
         serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let items = list_json["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     let v1_key = items[1]["key"].as_str().unwrap().to_string();
     assert!(v1_key.ends_with(".db.gz"));
 
@@ -1549,8 +1600,8 @@ async fn test_trader_slot_no_reuse_on_delete() {
     let pool = create_pool(&db_url).await.unwrap();
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let addrs = [
         "0x1111111111111111111111111111111111111111",
@@ -1758,7 +1809,7 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Point source.binance_lead base_url at mock server
     let cfg_resp = app

@@ -175,7 +175,22 @@ public class SentinelWidgetProvider extends AppWidgetProvider {
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
             conn.setUseCaches(false);
-            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) {
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                DeviceKeyStore.RenewResult renew = DeviceKeyStore.silentRenewToken(ctx, token);
+                if (renew.status == DeviceKeyStore.RenewStatus.SUCCESS && renew.token != null) {
+                    conn.disconnect();
+                    conn = (HttpURLConnection) new URL(apiBase + "/api/v1/app/snapshot").openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Authorization", "Bearer " + renew.token);
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(8000);
+                    conn.setUseCaches(false);
+                    code = conn.getResponseCode();
+                }
+            }
+            if (code != HttpURLConnection.HTTP_OK) {
                 return null;
             }
             StringBuilder sb = new StringBuilder();

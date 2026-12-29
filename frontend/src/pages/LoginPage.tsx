@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
@@ -15,15 +15,16 @@ import appIconUrl from "@/assets/app-icon.png";
 import {
   AlertCircle,
   ArrowRight,
-  Eye,
-  EyeOff,
   KeyRound,
-  Lock,
   Moon,
+  RefreshCw,
   Server,
+  ShieldCheck,
   Sparkles,
   Sun,
 } from "lucide-react";
+
+type ServerAuthState = "unknown" | "pairing" | "bound" | "error";
 
 export function LoginPage() {
   const navigate = useNavigate();
@@ -37,37 +38,80 @@ export function LoginPage() {
   const [showServerConfig, setShowServerConfig] = useState(
     () => nativeMode && !getStoredApiBase()
   );
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
+  const [pairingCode, setPairingCode] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // First-run setup mode detection
-  const [setupRequired, setSetupRequired] = useState(false);
+  const [serverState, setServerState] = useState<ServerAuthState>("unknown");
   const [serverPublicIp, setServerPublicIp] = useState<string | null>(null);
   const [checkingServer, setCheckingServer] = useState(false);
-  const [setupCode, setSetupCode] = useState("");
-  const [newAdminPassword, setNewAdminPassword] = useState("");
+  const [isBootstrapMode, setIsBootstrapMode] = useState(false);
+  const autoTriedRef = useRef(false);
 
-  const probeServerMode = useCallback(async (urlInput: string) => {
-    const cleaned = normalizeApiBase(urlInput);
-    if (nativeMode && !cleaned) return;
-    if (cleaned && !/^https?:\/\/[^/\s]+/i.test(cleaned)) return;
-    setCheckingServer(true);
-    try {
-      const res = await api.pingHealthUrl(cleaned);
-      if (res.ok) {
-        const mode = res.data?.boot_mode || res.data?.data?.boot_mode;
-        setSetupRequired(mode === "setup_required");
-        setServerPublicIp(res.publicIp ?? res.data?.public_ip ?? res.data?.data?.public_ip ?? null);
+  const attemptDeviceLogin = useCallback(
+    async (baseUrl: string, silent: boolean) => {
+      setIsLoading(true);
+      if (!silent) setErrorMsg(null);
+      try {
+        await setStoredApiBase(baseUrl);
+        await api.deviceLogin();
+        queryClient.setQueryData(["auth", "me"], { authenticated: true });
+        navigate(from, { replace: true });
+      } catch (err: any) {
+        if (!silent) {
+          setErrorMsg(err?.message || "本机未授权或已被替换");
+        }
+        setIsLoading(false);
       }
-    } finally {
-      setCheckingServer(false);
-    }
-  }, [nativeMode]);
+    },
+    [from, navigate, queryClient]
+  );
+
+  const probeServerMode = useCallback(
+    async (urlInput: string, allowAutoLogin = false) => {
+      const cleaned = normalizeApiBase(urlInput);
+      if (nativeMode && !cleaned) return;
+      if (cleaned && !/^https?:\/\/[^/\s]+/i.test(cleaned)) return;
+      setCheckingServer(true);
+      setErrorMsg(null);
+      try {
+        const res = await api.pingHealthUrl(cleaned);
+        if (!res.ok) {
+          setServerState("error");
+          setErrorMsg(res.error || "无法连接服务器");
+          return;
+        }
+        const mode = res.data?.boot_mode || res.data?.data?.boot_mode;
+        const pairingOpen = Boolean(
+          res.data?.pairing_open ?? res.data?.data?.pairing_open ?? mode === "setup_required"
+        );
+        const hasDevice = Boolean(
+          res.data?.has_trusted_device ?? res.data?.data?.has_trusted_device ?? false
+        );
+        setIsBootstrapMode(mode === "setup_required");
+        setServerPublicIp(
+          res.publicIp ?? res.data?.public_ip ?? res.data?.data?.public_ip ?? null
+        );
+        if (pairingOpen) {
+          setServerState("pairing");
+        } else if (hasDevice) {
+          setServerState("bound");
+          if (allowAutoLogin && !autoTriedRef.current) {
+            autoTriedRef.current = true;
+            void attemptDeviceLogin(cleaned, true);
+          }
+        } else {
+          setServerState("pairing");
+        }
+      } finally {
+        setCheckingServer(false);
+      }
+    },
+    [attemptDeviceLogin, nativeMode]
+  );
 
   useEffect(() => {
-    void probeServerMode(apiBase);
+    void probeServerMode(apiBase, true);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeHostLabel = (() => {
@@ -80,7 +124,7 @@ export function LoginPage() {
     }
   })();
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedBase = normalizeApiBase(apiBase);
     if (nativeMode && !cleanedBase) {
@@ -93,52 +137,20 @@ export function LoginPage() {
       setErrorMsg("服务端地址格式无效，须以 http:// 或 https:// 开头");
       return;
     }
-
-    if (setupRequired) {
-      if (!setupCode.trim()) {
-        setErrorMsg("请输入 Koyeb 启动日志中的初始化校验码");
-        return;
-      }
-      if (newAdminPassword.trim().length < 8) {
-        setErrorMsg("管理员密码长度至少为 8 位");
-        return;
-      }
-      setIsLoading(true);
-      setErrorMsg(null);
-      try {
-        await setStoredApiBase(cleanedBase);
-        await api.bootstrap({
-          setup_code: setupCode.trim(),
-          admin_password: newAdminPassword.trim(),
-        });
-        queryClient.setQueryData(["auth", "me"], { authenticated: true });
-        navigate(from, { replace: true });
-      } catch (err: any) {
-        setErrorMsg(err.message || "初始化失败，请核对校验码");
-        setIsLoading(false);
-      }
-      return;
-    }
-
-    if (!password.trim()) {
-      setErrorMsg("请输入管理认证口令");
+    if (!pairingCode.trim()) {
+      setErrorMsg("请输入服务端启动日志中的 8 位配对码");
       return;
     }
 
     setIsLoading(true);
     setErrorMsg(null);
-
     try {
       await setStoredApiBase(cleanedBase);
-      await api.login(password.trim());
+      await api.pairDevice(pairingCode.trim());
       queryClient.setQueryData(["auth", "me"], { authenticated: true });
       navigate(from, { replace: true });
     } catch (err: any) {
-      if (err?.status === 503) {
-        setSetupRequired(true);
-        void probeServerMode(cleanedBase);
-      }
-      setErrorMsg(err.message || "口令认证失败，请检查输入");
+      setErrorMsg(err?.message || "配对失败，请核对配对码");
       setIsLoading(false);
     }
   };
@@ -185,7 +197,11 @@ export function LoginPage() {
             className="w-14 h-14 rounded-2xl object-cover shadow-md ring-4 ring-black/5 dark:ring-white/10"
           />
           <h1 className="text-2xl font-extrabold text-gray-900 dark:text-white tracking-tight">
-            {setupRequired ? "首次初始化服务器" : "CoinSent"}
+            {serverState === "pairing"
+              ? isBootstrapMode
+                ? "首次绑定设备"
+                : "重新配对设备"
+              : "CoinSent"}
           </h1>
           {activeHostLabel && (
             <span className="glass-pill px-2 py-0.5 rounded-full bg-surface-subtle border border-surface-border text-[11px] font-mono text-gray-500 dark:text-gray-400 max-w-full truncate">
@@ -194,28 +210,23 @@ export function LoginPage() {
           )}
         </div>
 
-        {setupRequired && (
+        {serverState === "pairing" && serverPublicIp && (
           <div className="mb-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-500/12 border border-amber-200 dark:border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-300 space-y-1.5">
             <div className="flex items-center gap-1.5 font-bold">
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>检测到全新数据库，请先完成初始化（仅需一次）</span>
+              <span>配对窗口已开放</span>
             </div>
-            <p className="leading-relaxed">
-              请在 Koyeb 启动日志中查找 <code className="font-mono font-bold">setup_code</code>，并设置管理员登录密码。
-            </p>
-            {serverPublicIp && (
-              <div className="pt-1 border-t border-amber-200/70 dark:border-amber-500/25 flex items-center justify-between gap-2">
-                <span className="font-mono">
-                  公网 IP: <strong>{serverPublicIp}</strong>
-                </span>
-                <CopyActionButton
-                  text={serverPublicIp}
-                  label="复制"
-                  successMessage="已复制服务器公网 IP"
-                  className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/40 bg-white/70 dark:bg-black/25 text-[10px] font-semibold"
-                />
-              </div>
-            )}
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono">
+                公网 IP: <strong>{serverPublicIp}</strong>
+              </span>
+              <CopyActionButton
+                text={serverPublicIp}
+                label="复制"
+                successMessage="已复制服务器公网 IP"
+                className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-500/40 bg-white/70 dark:bg-black/25 text-[10px] font-semibold"
+              />
+            </div>
           </div>
         )}
 
@@ -226,107 +237,98 @@ export function LoginPage() {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          {setupRequired ? (
-            <div className="space-y-3">
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
-                  初始化校验码 (setup_code) *
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={setupCode}
-                    onChange={(e) => setSetupCode(e.target.value)}
-                    placeholder="8 位日志校验码"
-                    autoCapitalize="characters"
-                    autoCorrect="off"
-                    className="w-full pl-10 pr-3 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm font-mono uppercase text-gray-900 dark:text-white focus:outline-none focus:border-black dark:focus:border-white"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
-                  设置管理员密码（至少 8 位）*
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    value={newAdminPassword}
-                    onChange={(e) => setNewAdminPassword(e.target.value)}
-                    placeholder="设置强密码..."
-                    className="w-full pl-10 pr-10 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm font-mono text-gray-900 dark:text-white focus:outline-none focus:border-black dark:focus:border-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-            </div>
-          ) : (
+        {serverState === "pairing" ? (
+          <form onSubmit={handlePairSubmit} className="space-y-4">
             <div className="space-y-1.5">
               <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
-                管理员访问口令
+                配对校验码 (pairing_code)
               </label>
               <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-400">
-                  <Lock className="w-4 h-4" />
-                </div>
+                <KeyRound className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入管理员口令..."
+                  type="text"
+                  value={pairingCode}
+                  onChange={(e) => setPairingCode(e.target.value)}
+                  placeholder="8 位日志配对码"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  spellCheck={false}
                   autoFocus={!nativeMode}
-                  className="w-full pl-10 pr-10 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm text-gray-900 dark:text-white placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-black dark:focus:border-white focus:ring-2 focus:ring-black/5 dark:focus:ring-white/10 transition-all font-mono"
+                  className="w-full pl-10 pr-3 py-2.5 bg-surface-subtle border border-surface-border rounded-xl text-sm font-mono uppercase text-gray-900 dark:text-white focus:outline-none focus:border-black dark:focus:border-white"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
               </div>
             </div>
-          )}
 
-          <button
-            type="submit"
-            disabled={isLoading}
-            className="w-full py-2.5 px-4 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-white dark:text-black rounded-xl text-sm font-bold transition-all duration-200 active:scale-[0.985] flex items-center justify-center space-x-2 shadow-sm"
-          >
-            {isLoading ? (
-              <div className="w-5 h-5 border-2 border-current/30 border-t-current rounded-full animate-spin" />
-            ) : (
-              <>
-                <span>{setupRequired ? "完成初始化并登入" : "立即登入系统"}</span>
-                <ArrowRight className="w-4 h-4" />
-              </>
+            <button
+              type="submit"
+              disabled={isLoading}
+              className="w-full py-2.5 px-4 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 disabled:opacity-50 disabled:cursor-not-allowed text-white dark:text-black rounded-xl text-sm font-bold transition-all duration-200 active:scale-[0.985] flex items-center justify-center space-x-2 shadow-sm"
+            >
+              {isLoading ? (
+                <div className="w-5 h-5 border-2 border-current/30 border-t-current rounded-full animate-spin" />
+              ) : (
+                <>
+                  <span>绑定本机并进入</span>
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-3">
+            {serverState === "bound" && (
+              <div className="p-3 rounded-xl bg-surface-subtle border border-surface-border text-xs text-gray-600 dark:text-gray-300 flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-gray-500 dark:text-gray-400 shrink-0 mt-0.5" />
+                <div className="leading-relaxed">
+                  已绑定受信任设备。换机或重装后请在服务端设置{" "}
+                  <code className="font-mono font-semibold text-gray-900 dark:text-white">
+                    PAIRING_MODE=1
+                  </code>{" "}
+                  重启以开启 10 分钟配对窗口。
+                </div>
+              </div>
             )}
-          </button>
-        </form>
+
+            <button
+              type="button"
+              disabled={isLoading || checkingServer}
+              onClick={() => void attemptDeviceLogin(normalizeApiBase(apiBase), false)}
+              className="w-full py-2.5 px-4 bg-black hover:bg-neutral-800 dark:bg-white dark:hover:bg-gray-200 disabled:opacity-50 text-white dark:text-black rounded-xl text-sm font-bold transition-all duration-200 active:scale-[0.985] flex items-center justify-center space-x-2 shadow-sm"
+            >
+              {isLoading ? (
+                <div className="w-5 h-5 border-2 border-current/30 border-t-current rounded-full animate-spin" />
+              ) : (
+                <>
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>重试设备认证</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={checkingServer}
+              onClick={() => void probeServerMode(apiBase, false)}
+              className="w-full py-2.5 px-4 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? "animate-spin" : ""}`} />
+              <span>{checkingServer ? "检测中..." : "重新检测配对窗口"}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       <BottomSheet
         open={showServerConfig}
         onClose={() => setShowServerConfig(false)}
         title="后端服务地址"
-        subtitle={nativeMode ? "填写 Koyeb 或自托管服务地址" : "Web 同域部署可留空"}
         maxWidthClass="sm:max-w-sm"
         footer={
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               disabled={checkingServer}
-              onClick={() => void probeServerMode(apiBase)}
+              onClick={() => void probeServerMode(apiBase, false)}
               className="px-3.5 py-2 rounded-xl border border-surface-border bg-surface-subtle hover:bg-surface-hover text-xs font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-50"
             >
               {checkingServer ? "检测中..." : "检测连接"}
@@ -334,7 +336,7 @@ export function LoginPage() {
             <button
               type="button"
               onClick={() => {
-                void probeServerMode(apiBase);
+                void probeServerMode(apiBase, false);
                 setShowServerConfig(false);
               }}
               className="px-4 py-2 rounded-xl bg-black hover:bg-neutral-800 dark:bg-white dark:text-black dark:hover:bg-gray-200 text-white text-xs font-bold"
@@ -356,7 +358,7 @@ export function LoginPage() {
               type="url"
               value={apiBase}
               onChange={(e) => setApiBase(e.target.value)}
-              onBlur={() => void probeServerMode(apiBase)}
+              onBlur={() => void probeServerMode(apiBase, false)}
               placeholder="https://your-app.koyeb.app"
               autoCapitalize="none"
               autoCorrect="off"

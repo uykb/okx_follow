@@ -3,8 +3,7 @@ import {
   AppAlertsResponse,
   AppSnapshot,
   AppUpdateInfo,
-  AuthSessionItem,
-  BootstrapPayload,
+  AuthMeResponse,
   CopyRuleConfig,
   CopyRuleUpdatePayload,
   CopyTradeOrder,
@@ -40,19 +39,24 @@ import {
   TraderPositionsData,
   TraderScoreCard,
   TraderUpdatePayload,
+  TrustedDeviceInfo,
+  TrustedDeviceStatusResponse,
 } from "@/types";
 
 import {
   getAppPlatform,
   getCachedAppVersion,
   getDeviceName,
+  getNativeAlertsEnabled,
   getOrCreateDeviceId,
   getStoredApiBase,
   getStoredAuthToken,
   isNativeApp,
   setStoredAuthToken,
+  startNativeAlertService,
   stopNativeAlertService,
 } from "@/lib/native";
+import { deleteDeviceKey, signDeviceChallenge } from "@/lib/deviceKey";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -88,6 +92,81 @@ function buildDeviceHeaders(): Record<string, string> {
   };
 }
 
+let inFlightRenewal: Promise<boolean> | null = null;
+
+async function syncTokenToNativeServiceIfEnabled(): Promise<void> {
+  if (!isNativeApp()) return;
+  try {
+    const enabled = await getNativeAlertsEnabled();
+    if (enabled) {
+      await startNativeAlertService();
+    }
+  } catch {
+    // ignore background sync failures
+  }
+}
+
+async function performChallengeAndSign(): Promise<{
+  public_key: string;
+  challenge: string;
+  signature: string;
+  device_id: string;
+  device_name: string;
+  platform: string;
+  app_version: string;
+}> {
+  const chData = await request<{ challenge: string; expires_in_sec: number }>(
+    "/api/auth/challenge",
+    { method: "POST" },
+    true
+  );
+  const { publicKey, signature } = await signDeviceChallenge(chData.challenge);
+  return {
+    public_key: publicKey,
+    challenge: chData.challenge,
+    signature,
+    device_id: getOrCreateDeviceId(),
+    device_name: getDeviceName(),
+    platform: getAppPlatform(),
+    app_version: getCachedAppVersion(),
+  };
+}
+
+export async function attemptSilentDeviceLogin(): Promise<boolean> {
+  if (inFlightRenewal) {
+    return inFlightRenewal;
+  }
+  inFlightRenewal = (async () => {
+    try {
+      const signed = await performChallengeAndSign();
+      const data = await request<{
+        authenticated: boolean;
+        token?: string;
+        expires_at?: string;
+        device?: TrustedDeviceInfo | null;
+      }>(
+        "/api/auth/device-login",
+        {
+          method: "POST",
+          body: JSON.stringify(signed),
+        },
+        true
+      );
+      if (data.token) {
+        await setStoredAuthToken(data.token);
+        void syncTokenToNativeServiceIfEnabled();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      inFlightRenewal = null;
+    }
+  })();
+  return inFlightRenewal;
+}
+
 export async function openAuthorizedSseStream(
   path: string,
   opts: {
@@ -95,7 +174,8 @@ export async function openAuthorizedSseStream(
     onOpen?: () => void;
     onError?: (err: unknown) => void;
     signal: AbortSignal;
-  }
+  },
+  _retried = false
 ): Promise<void> {
   const token = getStoredAuthToken();
   const headers: Record<string, string> = {
@@ -115,9 +195,12 @@ export async function openAuthorizedSseStream(
   });
 
   if (response.status === 401) {
+    if (!_retried && (await attemptSilentDeviceLogin())) {
+      return openAuthorizedSseStream(path, opts, true);
+    }
     void setStoredAuthToken(null);
     window.dispatchEvent(new CustomEvent("okx:unauthorized"));
-    throw new ApiError("未登录或会话已过期", { status: 401, isNetworkError: false });
+    throw new ApiError("设备授权已失效，请重新配对", { status: 401, isNetworkError: false });
   }
 
   if (!response.ok || !response.body) {
@@ -177,7 +260,8 @@ export async function openAuthorizedSseStream(
 
 async function request<T>(
   path: string,
-  options?: RequestInit & { timeoutMs?: number }
+  options?: RequestInit & { timeoutMs?: number },
+  _retried = false
 ): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options || {};
   const token = getStoredAuthToken();
@@ -238,6 +322,9 @@ async function request<T>(
 
   if (response.status === 401) {
     if (!path.startsWith("/api/auth/")) {
+      if (!_retried && (await attemptSilentDeviceLogin())) {
+        return request<T>(path, options, true);
+      }
       void setStoredAuthToken(null);
       window.dispatchEvent(new CustomEvent("okx:unauthorized"));
     }
@@ -341,77 +428,105 @@ export const api = {
     }
   },
 
-  checkAuth: () => request<{ authenticated: boolean; username?: string; role?: string }>("/api/auth/me"),
+  checkAuth: () => request<AuthMeResponse>("/api/auth/me"),
 
-  login: async (password: string) => {
+  pairDevice: async (pairingCode: string) => {
+    const signed = await performChallengeAndSign();
     const data = await request<{
       authenticated: boolean;
       username?: string;
       role?: string;
       token?: string;
       expires_at?: string;
-    }>("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({
-        password,
-        device_id: getOrCreateDeviceId(),
-        device_name: getDeviceName(),
-        platform: getAppPlatform(),
-        app_version: getCachedAppVersion(),
-      }),
-    });
-    if (data.token) {
-      await setStoredAuthToken(data.token);
-    }
-    return data;
-  },
-
-  bootstrap: async (payload: BootstrapPayload) => {
-    const data = await request<{
-      authenticated: boolean;
-      username?: string;
-      role?: string;
-      token?: string;
-      expires_at?: string;
-    }>("/api/auth/bootstrap", {
-      method: "POST",
-      body: JSON.stringify({
-        ...payload,
-        device_id: getOrCreateDeviceId(),
-        device_name: getDeviceName(),
-        platform: getAppPlatform(),
-        app_version: getCachedAppVersion(),
-      }),
-    });
-    if (data.token) {
-      await setStoredAuthToken(data.token);
-    }
-    return data;
-  },
-
-  logout: async () => {
-    try {
-      return await request<{ authenticated: boolean }>("/api/auth/logout", {
+      device?: TrustedDeviceInfo | null;
+    }>(
+      "/api/auth/pair",
+      {
         method: "POST",
+        body: JSON.stringify({
+          pairing_code: pairingCode.trim().toUpperCase(),
+          ...signed,
+        }),
+      },
+      true
+    );
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+      void syncTokenToNativeServiceIfEnabled();
+    }
+    return data;
+  },
+
+  deviceLogin: async () => {
+    const signed = await performChallengeAndSign();
+    const data = await request<{
+      authenticated: boolean;
+      username?: string;
+      role?: string;
+      token?: string;
+      expires_at?: string;
+      device?: TrustedDeviceInfo | null;
+    }>(
+      "/api/auth/device-login",
+      {
+        method: "POST",
+        body: JSON.stringify(signed),
+      },
+      true
+    );
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+      void syncTokenToNativeServiceIfEnabled();
+    }
+    return data;
+  },
+
+  getTrustedDevice: () => request<TrustedDeviceStatusResponse>("/api/v1/auth/device"),
+
+  enrollCurrentDevice: async () => {
+    const signed = await performChallengeAndSign();
+    const data = await request<{
+      enrolled: boolean;
+      token?: string;
+      expires_at?: string;
+      device?: TrustedDeviceInfo | null;
+    }>("/api/v1/auth/device/enroll", {
+      method: "POST",
+      body: JSON.stringify(signed),
+    });
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+      void syncTokenToNativeServiceIfEnabled();
+    }
+    return data;
+  },
+
+  rotateDeviceSession: async () => {
+    const data = await request<{
+      rotated: boolean;
+      token?: string;
+      expires_at?: string;
+    }>("/api/v1/auth/device/rotate", {
+      method: "POST",
+    });
+    if (data.token) {
+      await setStoredAuthToken(data.token);
+      void syncTokenToNativeServiceIfEnabled();
+    }
+    return data;
+  },
+
+  unbindTrustedDevice: async () => {
+    try {
+      return await request<{ unbound: boolean }>("/api/v1/auth/device", {
+        method: "DELETE",
       });
     } finally {
       await setStoredAuthToken(null);
+      await deleteDeviceKey().catch(() => {});
       void stopNativeAlertService();
     }
   },
-
-  getAuthSessions: () => request<{ items: AuthSessionItem[] }>("/api/v1/auth/sessions"),
-
-  revokeAuthSession: (id: number) =>
-    request<{ revoked: boolean; id: number }>(`/api/v1/auth/sessions/${id}`, {
-      method: "DELETE",
-    }),
-
-  logoutAllSessions: (includeCurrent = false) =>
-    request<{ revoked_count: number }>("/api/v1/auth/logout-all", {
-      method: "POST",
-      body: JSON.stringify({ include_current: includeCurrent }),
-    }),
 
   getAppAlerts: (params?: { since_id?: number; limit?: number }) => {
     const sp = new URLSearchParams();

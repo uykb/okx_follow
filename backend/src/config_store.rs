@@ -1,15 +1,17 @@
 use std::{
     collections::HashMap,
-    num::NonZeroU32,
     sync::{Arc, RwLock},
 };
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
+};
+use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
-use ring::pbkdf2;
+use ring::signature::{self, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::watch;
 
@@ -17,12 +19,10 @@ use crate::{config::Settings, db::force_fail_closed_pause, error::AppError};
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const PBKDF2_ITERATIONS: u32 = 210_000;
-const PBKDF2_MIN_ITERATIONS: u32 = 10_000;
-const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
-const PBKDF2_SALT_LEN: usize = 16;
-const PBKDF2_DK_LEN: usize = 32;
+pub const PAIRING_WINDOW_MINUTES: i64 = 10;
+pub const CHALLENGE_MESSAGE_PREFIX: &str = "coinsent-auth-v1:";
 
+pub const KEY_AUTH_TRUSTED_DEVICE: &str = "auth.trusted_device";
 pub const KEY_AUTH_CREDENTIALS: &str = "auth.credentials";
 pub const KEY_EXCHANGE_OKX: &str = "exchange.okx";
 pub const KEY_EXCHANGE_BINANCE: &str = "exchange.binance";
@@ -32,64 +32,62 @@ pub const KEY_POLLING: &str = "polling";
 pub const KEY_APP_RELEASE: &str = "app_release";
 pub const KEY_PLUGINS_REGISTRY: &str = "plugins.registry";
 
-pub fn hash_password(plain: &str) -> Result<String, String> {
-    let trimmed = plain.trim();
+fn decode_b64_flexible(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Password cannot be empty".to_string());
+        return Err("Base64 value cannot be empty".to_string());
     }
-    let mut salt = [0u8; PBKDF2_SALT_LEN];
-    getrandom::getrandom(&mut salt).map_err(|e| format!("OS RNG failure: {e}"))?;
-    let mut dk = [0u8; PBKDF2_DK_LEN];
-    let iters = NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations");
-    pbkdf2::derive(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        iters,
-        &salt,
-        trimmed.as_bytes(),
-        &mut dk,
-    );
-    Ok(format!(
-        "pbkdf2-sha256${PBKDF2_ITERATIONS}${}${}",
-        URL_SAFE_NO_PAD.encode(salt),
-        URL_SAFE_NO_PAD.encode(dk)
-    ))
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .or_else(|_| STANDARD.decode(trimmed))
+        .map_err(|e| format!("Invalid base64 encoding: {e}"))
 }
 
-pub fn verify_password(plain: &str, encoded: &str) -> bool {
-    let trimmed = plain.trim();
-    if trimmed.is_empty() || encoded.trim().is_empty() {
-        return false;
+pub fn decode_p256_public_key(b64: &str) -> Result<Vec<u8>, String> {
+    let bytes = decode_b64_flexible(b64)?;
+    if bytes.len() != 65 || bytes[0] != 0x04 {
+        return Err("Public key must be a 65-byte uncompressed P-256 SEC1 point".to_string());
     }
-    let parts: Vec<&str> = encoded.trim().split('$').collect();
-    if parts.len() != 4 || parts[0] != "pbkdf2-sha256" {
-        return false;
-    }
-    let Ok(iters_raw) = parts[1].parse::<u32>() else {
-        return false;
-    };
-    if !(PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&iters_raw) {
-        return false;
-    }
-    let Some(iters) = NonZeroU32::new(iters_raw) else {
-        return false;
-    };
-    let Ok(salt) = URL_SAFE_NO_PAD.decode(parts[2]) else {
-        return false;
-    };
-    let Ok(expected) = URL_SAFE_NO_PAD.decode(parts[3]) else {
-        return false;
-    };
-    if salt.is_empty() || expected.is_empty() {
-        return false;
-    }
-    pbkdf2::verify(
-        pbkdf2::PBKDF2_HMAC_SHA256,
-        iters,
-        &salt,
-        trimmed.as_bytes(),
-        &expected,
+    Ok(bytes)
+}
+
+pub fn compute_key_fingerprint(raw_pub: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_pub);
+    let digest = hasher.finalize();
+    let hex_str = hex::encode_upper(&digest[..8]);
+    format!(
+        "{}-{}-{}-{}",
+        &hex_str[0..4],
+        &hex_str[4..8],
+        &hex_str[8..12],
+        &hex_str[12..16]
     )
-    .is_ok()
+}
+
+pub fn verify_p256_challenge_signature(
+    public_key_b64: &str,
+    challenge: &str,
+    signature_b64: &str,
+) -> Result<(), String> {
+    let pub_bytes = decode_p256_public_key(public_key_b64)?;
+    let sig_bytes = decode_b64_flexible(signature_b64)?;
+    let message = format!("{CHALLENGE_MESSAGE_PREFIX}{challenge}");
+    if sig_bytes.len() == 64 {
+        UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &pub_bytes)
+            .verify(message.as_bytes(), &sig_bytes)
+            .map_err(|_| "Invalid P-256 fixed signature".to_string())
+    } else {
+        UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &pub_bytes)
+            .verify(message.as_bytes(), &sig_bytes)
+            .map_err(|_| "Invalid P-256 ASN.1 signature".to_string())
+    }
+}
+
+pub fn generate_pairing_code() -> String {
+    let mut buf = [0u8; 4];
+    getrandom::getrandom(&mut buf).expect("OS RNG failure");
+    hex::encode_upper(buf)
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -120,11 +118,26 @@ pub fn mask_secret(val: &str) -> String {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AuthCredentialsConfig {
+pub struct TrustedDeviceConfig {
+    pub public_key: String,
+    pub fingerprint: String,
     #[serde(default)]
-    pub admin_password_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admin_password_plain: Option<String>,
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    pub bound_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingWindowState {
+    pub code: String,
+    pub opened_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub is_bootstrap: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -421,7 +434,7 @@ pub struct SecurityHttpConfig {
 }
 
 fn default_session_ttl_days() -> i64 {
-    7
+    1
 }
 
 impl SecurityHttpConfig {
@@ -518,22 +531,11 @@ pub enum BootMode {
 #[derive(Clone, Debug, Default)]
 pub struct HydrationReport {
     pub boot_mode: Option<BootMode>,
-    pub migrated_from_env: bool,
     pub mutated: bool,
-    pub password_reset_applied: bool,
-    pub setup_code: Option<String>,
+    pub enrollment_required: bool,
+    pub pairing_code: Option<String>,
+    pub pairing_expires_at: Option<DateTime<Utc>>,
     pub seeded_keys: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BootstrapInput {
-    pub setup_code: String,
-    pub admin_password: String,
-    pub okx_api_key: Option<String>,
-    pub okx_secret_key: Option<String>,
-    pub okx_passphrase: Option<String>,
-    pub binance_api_key: Option<String>,
-    pub binance_secret_key: Option<String>,
 }
 
 pub async fn upsert_pretty_config(
@@ -609,16 +611,15 @@ fn derive_setup_code(settings: &Settings) -> String {
         let digest = mac.finalize().into_bytes();
         return hex::encode_upper(&digest[..4]);
     }
-    let mut buf = [0u8; 4];
-    getrandom::getrandom(&mut buf).expect("OS RNG failure");
-    hex::encode_upper(buf)
+    generate_pairing_code()
 }
 
 pub struct ConfigStore {
     settings: RwLock<Arc<Settings>>,
-    auth: RwLock<Option<AuthCredentialsConfig>>,
+    trusted_device: RwLock<Option<TrustedDeviceConfig>>,
+    enrollment_required: RwLock<bool>,
     boot_mode: RwLock<BootMode>,
-    setup_code: RwLock<Option<String>>,
+    pairing_window: RwLock<Option<PairingWindowState>>,
     reload_tx: watch::Sender<u64>,
 }
 
@@ -627,9 +628,10 @@ impl ConfigStore {
         let (reload_tx, _rx) = watch::channel(0u64);
         Self {
             settings: RwLock::new(Arc::new(settings)),
-            auth: RwLock::new(None),
+            trusted_device: RwLock::new(None),
+            enrollment_required: RwLock::new(false),
             boot_mode: RwLock::new(BootMode::Ready),
-            setup_code: RwLock::new(None),
+            pairing_window: RwLock::new(None),
             reload_tx,
         }
     }
@@ -658,68 +660,76 @@ impl ConfigStore {
         *self.boot_mode.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn setup_code(&self) -> Option<String> {
-        self.setup_code
+    pub fn set_boot_mode(&self, mode: BootMode) {
+        *self.boot_mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub fn trusted_device(&self) -> Option<TrustedDeviceConfig> {
+        self.trusted_device
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    pub fn has_admin_password(&self) -> bool {
-        let auth_guard = self.auth.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref creds) = *auth_guard {
-            !creds.admin_password_hash.trim().is_empty()
-        } else {
-            !self.snapshot().admin_password.trim().is_empty()
-        }
+    pub fn set_trusted_device(&self, dev: Option<TrustedDeviceConfig>) {
+        *self
+            .trusted_device
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dev;
     }
 
-    pub fn verify_login_password(&self, candidate: &str) -> Option<(&'static str, &'static str)> {
-        if self.boot_mode() != BootMode::Ready {
-            return None;
-        }
-        let trimmed = candidate.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let auth_opt = self
-            .auth
+    pub fn enrollment_required(&self) -> bool {
+        *self
+            .enrollment_required
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(creds) = auth_opt {
-            if !creds.admin_password_hash.is_empty()
-                && verify_password(trimmed, &creds.admin_password_hash)
-            {
-                return Some(("admin", "admin"));
-            }
-            return None;
-        }
+    }
 
-        // Fallback for direct unit tests using AppState::build without DB hydration
-        let snap = self.snapshot();
-        if !snap.admin_password.trim().is_empty()
-            && constant_time_eq(trimmed, snap.admin_password.trim())
-        {
-            return Some(("admin", "admin"));
+    pub fn set_enrollment_required(&self, val: bool) {
+        *self
+            .enrollment_required
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = val;
+    }
+
+    pub fn pairing_mode_env_active(&self) -> bool {
+        self.snapshot().pairing_mode
+    }
+
+    pub fn active_pairing_window(&self) -> Option<PairingWindowState> {
+        let mut guard = self
+            .pairing_window
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref w) = *guard {
+            if let Some(exp) = w.expires_at {
+                if Utc::now() >= exp {
+                    *guard = None;
+                    return None;
+                }
+            }
+            return Some(w.clone());
         }
         None
+    }
+
+    pub fn open_pairing_window(&self, window: PairingWindowState) {
+        *self
+            .pairing_window
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(window);
+    }
+
+    pub fn close_pairing_window(&self) {
+        *self
+            .pairing_window
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn apply_settings_snapshot(&self, next: Settings) {
         *self.settings.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         self.notify_reload();
-    }
-
-    pub fn auth_credentials(&self) -> Option<AuthCredentialsConfig> {
-        self.auth
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn set_auth_credentials(&self, creds: AuthCredentialsConfig) {
-        *self.auth.write().unwrap_or_else(|e| e.into_inner()) = Some(creds);
     }
 
     async fn read_all_rows(pool: &SqlitePool) -> Result<HashMap<String, String>, String> {
@@ -739,15 +749,104 @@ impl ConfigStore {
         Ok(map)
     }
 
+    async fn load_or_seed_non_auth_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        rows: &HashMap<String, String>,
+        next: &mut Settings,
+        report: &mut HydrationReport,
+    ) -> Result<(), String> {
+        match rows.get(KEY_EXCHANGE_OKX) {
+            Some(raw) => {
+                let cfg: ExchangeOkxConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_EXCHANGE_OKX} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = ExchangeOkxConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_EXCHANGE_OKX, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_EXCHANGE_OKX.to_string());
+            }
+        }
+        match rows.get(KEY_EXCHANGE_BINANCE) {
+            Some(raw) => {
+                let cfg: ExchangeBinanceConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_EXCHANGE_BINANCE} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = ExchangeBinanceConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_EXCHANGE_BINANCE, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_EXCHANGE_BINANCE.to_string());
+            }
+        }
+        match rows.get(KEY_COPYTRADE_STRATEGY) {
+            Some(raw) => {
+                let cfg: CopyTradeStrategyConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_COPYTRADE_STRATEGY} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = CopyTradeStrategyConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_COPYTRADE_STRATEGY, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_COPYTRADE_STRATEGY.to_string());
+            }
+        }
+        match rows.get(KEY_SECURITY_HTTP) {
+            Some(raw) => {
+                let cfg: SecurityHttpConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_SECURITY_HTTP} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = SecurityHttpConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_SECURITY_HTTP, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_SECURITY_HTTP.to_string());
+            }
+        }
+        match rows.get(KEY_POLLING) {
+            Some(raw) => {
+                let cfg: PollingRuntimeConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_POLLING} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = PollingRuntimeConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_POLLING, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_POLLING.to_string());
+            }
+        }
+        match rows.get(KEY_APP_RELEASE) {
+            Some(raw) => {
+                let cfg: AppReleaseRuntimeConfig = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid {KEY_APP_RELEASE} JSON: {e}"))?;
+                cfg.apply_to(next);
+            }
+            None => {
+                let cfg = AppReleaseRuntimeConfig::from_settings(next);
+                upsert_pretty_config_tx(tx, KEY_APP_RELEASE, &cfg, false, "seed").await?;
+                report.mutated = true;
+                report.seeded_keys.push(KEY_APP_RELEASE.to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub async fn reload_from_db(&self, pool: &SqlitePool) -> Result<(), String> {
         let rows = Self::read_all_rows(pool).await?;
         let mut next = (*self.snapshot()).clone();
 
-        if let Some(raw) = rows.get(KEY_AUTH_CREDENTIALS) {
-            if let Ok(creds) = serde_json::from_str::<AuthCredentialsConfig>(raw) {
-                self.set_auth_credentials(creds);
-            }
-        }
+        let trusted = rows
+            .get(KEY_AUTH_TRUSTED_DEVICE)
+            .and_then(|raw| serde_json::from_str::<TrustedDeviceConfig>(raw).ok());
+        let enrollment = trusted.is_none() && rows.contains_key(KEY_AUTH_CREDENTIALS);
+        self.set_trusted_device(trusted);
+        self.set_enrollment_required(enrollment);
+
         if let Some(raw) = rows.get(KEY_EXCHANGE_OKX) {
             if let Ok(cfg) = serde_json::from_str::<ExchangeOkxConfig>(raw) {
                 cfg.apply_to(&mut next);
@@ -788,387 +887,238 @@ impl ConfigStore {
         let rows = Self::read_all_rows(pool).await?;
         let mut report = HydrationReport::default();
 
-        if let Some(raw_auth) = rows.get(KEY_AUTH_CREDENTIALS) {
-            let mut creds: AuthCredentialsConfig = serde_json::from_str(raw_auth)
-                .map_err(|e| format!("Invalid {KEY_AUTH_CREDENTIALS} JSON: {e}"))?;
-            let mut auth_dirty = false;
-
-            if let Some(plain) = creds.admin_password_plain.take() {
-                let trimmed = plain.trim();
-                if !trimmed.is_empty() {
-                    creds.admin_password_hash = hash_password(trimmed)?;
-                    auth_dirty = true;
-                    report.password_reset_applied = true;
-                    tracing::info!("Hashed SQL-provided admin_password_plain and stripped plaintext field");
-                }
-            }
-            if let Some(ref reset_pwd) = base.env_reset_admin_password {
-                creds.admin_password_hash = hash_password(reset_pwd)?;
-                auth_dirty = true;
-                report.password_reset_applied = true;
-                tracing::info!("Applied RESET_ADMIN_PASSWORD override into runtime_configs");
-            }
-
+        // Case 1: Trusted Device already bound
+        if let Some(raw_dev) = rows.get(KEY_AUTH_TRUSTED_DEVICE) {
+            let dev: TrustedDeviceConfig = serde_json::from_str(raw_dev)
+                .map_err(|e| format!("Invalid {KEY_AUTH_TRUSTED_DEVICE} JSON: {e}"))?;
+            let mut next = base.clone();
             let mut tx = pool
                 .begin()
                 .await
                 .map_err(|e| format!("Failed starting config hydrate txn: {e}"))?;
 
-            if auth_dirty {
-                upsert_pretty_config_tx(&mut tx, KEY_AUTH_CREDENTIALS, &creds, true, "system")
-                    .await?;
+            if rows.contains_key(KEY_AUTH_CREDENTIALS) {
+                sqlx::query("DELETE FROM runtime_configs WHERE key = ?1")
+                    .bind(KEY_AUTH_CREDENTIALS)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| format!("Failed deleting legacy {KEY_AUTH_CREDENTIALS}: {e}"))?;
                 report.mutated = true;
             }
 
-            let mut next = base.clone();
-
-            // Merge or seed each runtime config key
-            match rows.get(KEY_EXCHANGE_OKX) {
-                Some(raw) => {
-                    let cfg: ExchangeOkxConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_EXCHANGE_OKX} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = ExchangeOkxConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_EXCHANGE_OKX, &cfg, false, "seed").await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_EXCHANGE_OKX.to_string());
-                }
-            }
-            match rows.get(KEY_EXCHANGE_BINANCE) {
-                Some(raw) => {
-                    let cfg: ExchangeBinanceConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_EXCHANGE_BINANCE} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = ExchangeBinanceConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_EXCHANGE_BINANCE, &cfg, false, "seed")
-                        .await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_EXCHANGE_BINANCE.to_string());
-                }
-            }
-            match rows.get(KEY_COPYTRADE_STRATEGY) {
-                Some(raw) => {
-                    let cfg: CopyTradeStrategyConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_COPYTRADE_STRATEGY} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = CopyTradeStrategyConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_COPYTRADE_STRATEGY, &cfg, false, "seed")
-                        .await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_COPYTRADE_STRATEGY.to_string());
-                }
-            }
-            match rows.get(KEY_SECURITY_HTTP) {
-                Some(raw) => {
-                    let cfg: SecurityHttpConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_SECURITY_HTTP} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = SecurityHttpConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_SECURITY_HTTP, &cfg, false, "seed").await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_SECURITY_HTTP.to_string());
-                }
-            }
-            match rows.get(KEY_POLLING) {
-                Some(raw) => {
-                    let cfg: PollingRuntimeConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_POLLING} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = PollingRuntimeConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_POLLING, &cfg, false, "seed").await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_POLLING.to_string());
-                }
-            }
-            match rows.get(KEY_APP_RELEASE) {
-                Some(raw) => {
-                    let cfg: AppReleaseRuntimeConfig = serde_json::from_str(raw)
-                        .map_err(|e| format!("Invalid {KEY_APP_RELEASE} JSON: {e}"))?;
-                    cfg.apply_to(&mut next);
-                }
-                None => {
-                    let cfg = AppReleaseRuntimeConfig::from_settings(&next);
-                    upsert_pretty_config_tx(&mut tx, KEY_APP_RELEASE, &cfg, false, "seed").await?;
-                    report.mutated = true;
-                    report.seeded_keys.push(KEY_APP_RELEASE.to_string());
-                }
-            }
-
+            Self::load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report).await?;
             tx.commit()
                 .await
                 .map_err(|e| format!("Failed committing config hydrate txn: {e}"))?;
 
-            self.set_auth_credentials(creds);
-            *self.boot_mode.write().unwrap_or_else(|e| e.into_inner()) = BootMode::Ready;
-            *self.setup_code.write().unwrap_or_else(|e| e.into_inner()) = None;
+            self.set_trusted_device(Some(dev));
+            self.set_enrollment_required(false);
+            self.set_boot_mode(BootMode::Ready);
+            if base.pairing_mode {
+                let now = Utc::now();
+                let exp = now + Duration::minutes(PAIRING_WINDOW_MINUTES);
+                let code = generate_pairing_code();
+                self.open_pairing_window(PairingWindowState {
+                    code: code.clone(),
+                    opened_at: now,
+                    expires_at: Some(exp),
+                    is_bootstrap: false,
+                });
+                report.pairing_code = Some(code);
+                report.pairing_expires_at = Some(exp);
+            } else {
+                self.close_pairing_window();
+            }
             self.apply_settings_snapshot(next);
             report.boot_mode = Some(BootMode::Ready);
             return Ok(report);
         }
 
-        // Case B: auth.credentials not yet in DB -> check legacy env auto-migration
-        let is_prod = base.app_env.eq_ignore_ascii_case("production");
-        let has_valid_env_pwd = if is_prod {
-            base.env_admin_password_explicit && base.admin_password != "okx2026admin"
-        } else {
-            !base.admin_password.trim().is_empty()
-        };
-
-        if has_valid_env_pwd || base.env_reset_admin_password.is_some() {
-            let admin_plain = base
-                .env_reset_admin_password
-                .as_deref()
-                .unwrap_or(base.admin_password.as_str());
-            let admin_hash = hash_password(admin_plain)?;
-            let creds = AuthCredentialsConfig {
-                admin_password_hash: admin_hash,
-                admin_password_plain: None,
-            };
-
+        // Case 2: Smooth upgrade from legacy password DB (auth.credentials exists, no trusted device yet)
+        if rows.contains_key(KEY_AUTH_CREDENTIALS) {
             let mut next = base.clone();
             let mut tx = pool
                 .begin()
                 .await
-                .map_err(|e| format!("Failed starting env migration txn: {e}"))?;
-
-            upsert_pretty_config_tx(&mut tx, KEY_AUTH_CREDENTIALS, &creds, true, "env_migration")
-                .await?;
-
-            // Preserve any existing partial rows (e.g. polling/app_release saved in earlier version)
-            let okx_cfg = rows
-                .get(KEY_EXCHANGE_OKX)
-                .and_then(|r| serde_json::from_str::<ExchangeOkxConfig>(r).ok())
-                .unwrap_or_else(|| ExchangeOkxConfig::from_settings(&next));
-            okx_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(&mut tx, KEY_EXCHANGE_OKX, &okx_cfg, false, "env_migration")
-                .await?;
-
-            let binance_cfg = rows
-                .get(KEY_EXCHANGE_BINANCE)
-                .and_then(|r| serde_json::from_str::<ExchangeBinanceConfig>(r).ok())
-                .unwrap_or_else(|| ExchangeBinanceConfig::from_settings(&next));
-            binance_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(
-                &mut tx,
-                KEY_EXCHANGE_BINANCE,
-                &binance_cfg,
-                false,
-                "env_migration",
-            )
-            .await?;
-
-            let copy_cfg = rows
-                .get(KEY_COPYTRADE_STRATEGY)
-                .and_then(|r| serde_json::from_str::<CopyTradeStrategyConfig>(r).ok())
-                .unwrap_or_else(|| CopyTradeStrategyConfig::from_settings(&next));
-            copy_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(
-                &mut tx,
-                KEY_COPYTRADE_STRATEGY,
-                &copy_cfg,
-                false,
-                "env_migration",
-            )
-            .await?;
-
-            let sec_cfg = rows
-                .get(KEY_SECURITY_HTTP)
-                .and_then(|r| serde_json::from_str::<SecurityHttpConfig>(r).ok())
-                .unwrap_or_else(|| SecurityHttpConfig::from_settings(&next));
-            sec_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(&mut tx, KEY_SECURITY_HTTP, &sec_cfg, false, "env_migration")
-                .await?;
-
-            let poll_cfg = rows
-                .get(KEY_POLLING)
-                .and_then(|r| serde_json::from_str::<PollingRuntimeConfig>(r).ok())
-                .unwrap_or_else(|| PollingRuntimeConfig::from_settings(&next));
-            poll_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(&mut tx, KEY_POLLING, &poll_cfg, false, "env_migration").await?;
-
-            let rel_cfg = rows
-                .get(KEY_APP_RELEASE)
-                .and_then(|r| serde_json::from_str::<AppReleaseRuntimeConfig>(r).ok())
-                .unwrap_or_else(|| AppReleaseRuntimeConfig::from_settings(&next));
-            rel_cfg.apply_to(&mut next);
-            upsert_pretty_config_tx(&mut tx, KEY_APP_RELEASE, &rel_cfg, false, "env_migration")
-                .await?;
-
+                .map_err(|e| format!("Failed starting legacy hydrate txn: {e}"))?;
+            Self::load_or_seed_non_auth_tx(&mut tx, &rows, &mut next, &mut report).await?;
             tx.commit()
                 .await
-                .map_err(|e| format!("Failed committing env migration txn: {e}"))?;
+                .map_err(|e| format!("Failed committing legacy hydrate txn: {e}"))?;
 
-            self.set_auth_credentials(creds);
-            *self.boot_mode.write().unwrap_or_else(|e| e.into_inner()) = BootMode::Ready;
-            *self.setup_code.write().unwrap_or_else(|e| e.into_inner()) = None;
+            self.set_trusted_device(None);
+            self.set_enrollment_required(true);
+            self.set_boot_mode(BootMode::Ready);
+            if base.pairing_mode {
+                let now = Utc::now();
+                let exp = now + Duration::minutes(PAIRING_WINDOW_MINUTES);
+                let code = generate_pairing_code();
+                self.open_pairing_window(PairingWindowState {
+                    code: code.clone(),
+                    opened_at: now,
+                    expires_at: Some(exp),
+                    is_bootstrap: false,
+                });
+                report.pairing_code = Some(code);
+                report.pairing_expires_at = Some(exp);
+            } else {
+                self.close_pairing_window();
+            }
             self.apply_settings_snapshot(next);
-
             report.boot_mode = Some(BootMode::Ready);
-            report.migrated_from_env = true;
-            report.mutated = true;
+            report.enrollment_required = true;
             return Ok(report);
         }
 
-        // Subcase B2: Fresh uninitialized DB in production with no legacy ADMIN_PASSWORD
+        // Case 3: Fresh uninitialized DB -> automatic bootstrap Pairing Window (fail-closed trading pause)
         let code = derive_setup_code(&base);
-        *self.boot_mode.write().unwrap_or_else(|e| e.into_inner()) = BootMode::SetupRequired;
-        *self.setup_code.write().unwrap_or_else(|e| e.into_inner()) = Some(code.clone());
+        let now = Utc::now();
+        self.set_trusted_device(None);
+        self.set_enrollment_required(false);
+        self.set_boot_mode(BootMode::SetupRequired);
+        self.open_pairing_window(PairingWindowState {
+            code: code.clone(),
+            opened_at: now,
+            expires_at: None,
+            is_bootstrap: true,
+        });
         self.notify_reload();
-        force_fail_closed_pause(pool, "等待首次初始化配置").await;
+        force_fail_closed_pause(pool, "等待首次设备配对").await;
 
         report.boot_mode = Some(BootMode::SetupRequired);
-        report.setup_code = Some(code);
+        report.pairing_code = Some(code);
         Ok(report)
     }
 
-    pub async fn complete_bootstrap(
+    pub async fn bind_trusted_device(
         &self,
         pool: &SqlitePool,
-        input: BootstrapInput,
-    ) -> Result<(), AppError> {
-        if self.boot_mode() != BootMode::SetupRequired {
-            return Err(AppError::conflict("系统已完成初始化，请直接登录"));
-        }
-        let expected_code = self
-            .setup_code()
-            .ok_or_else(|| AppError::conflict("系统当前不处于待初始化状态"))?;
-        let provided_code = input.setup_code.trim().to_ascii_uppercase();
-        if !constant_time_eq(&provided_code, &expected_code.to_ascii_uppercase()) {
-            return Err(AppError::unauthorized(40102, "初始化校验码错误"));
-        }
-
-        let admin_pwd = input.admin_password.trim();
-        if admin_pwd.len() < 8 {
-            return Err(AppError::bad_request(42200, "管理员密码长度至少为 8 位"));
-        }
-        let admin_hash =
-            hash_password(admin_pwd).map_err(|e| AppError::Internal(format!("哈希密码失败: {e}")))?;
-
-        let creds = AuthCredentialsConfig {
-            admin_password_hash: admin_hash,
-            admin_password_plain: None,
-        };
-
-        let mut next = (*self.snapshot()).clone();
-        if let Some(v) = input.okx_api_key.as_deref().map(str::trim) {
-            if !v.is_empty() {
-                next.okx_api_key = v.to_string();
-            }
-        }
-        if let Some(v) = input.okx_secret_key.as_deref().map(str::trim) {
-            if !v.is_empty() {
-                next.okx_secret_key = v.to_string();
-            }
-        }
-        if let Some(v) = input.okx_passphrase.as_deref().map(str::trim) {
-            if !v.is_empty() {
-                next.okx_passphrase = v.to_string();
-            }
-        }
-        if let Some(v) = input.binance_api_key.as_deref().map(str::trim) {
-            if !v.is_empty() {
-                next.binance_api_key = v.to_string();
-            }
-        }
-        if let Some(v) = input.binance_secret_key.as_deref().map(str::trim) {
-            if !v.is_empty() {
-                next.binance_secret_key = v.to_string();
-            }
-        }
-
-        let auth_json = serde_json::to_string_pretty(&creds)
-            .map_err(|e| AppError::Internal(format!("序列化配置失败: {e}")))?;
+        dev: TrustedDeviceConfig,
+        seed_defaults: bool,
+    ) -> Result<TrustedDeviceConfig, AppError> {
+        let mut tx = pool.begin().await?;
+        let dev_json = serde_json::to_string_pretty(&dev)
+            .map_err(|e| AppError::Internal(format!("序列化受信任设备配置失败: {e}")))?;
         let now_str = Utc::now().to_rfc3339();
 
-        let mut tx = pool.begin().await?;
-        let inserted = sqlx::query(
+        sqlx::query(
             r#"
-            INSERT OR IGNORE INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
-            VALUES (?1, ?2, 1, 1, 'bootstrap', ?3)
+            INSERT INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
+            VALUES (?1, ?2, 0, 1, 'device_bind', ?3)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                is_secret = 0,
+                version = runtime_configs.version + 1,
+                updated_by = excluded.updated_by,
+                updated_at = excluded.updated_at
             "#,
         )
-        .bind(KEY_AUTH_CREDENTIALS)
-        .bind(&auth_json)
+        .bind(KEY_AUTH_TRUSTED_DEVICE)
+        .bind(&dev_json)
         .bind(&now_str)
         .execute(&mut *tx)
         .await?;
 
-        if inserted.rows_affected() != 1 {
-            let _ = tx.rollback().await;
-            return Err(AppError::conflict("系统已完成初始化，禁止重复执行"));
+        sqlx::query("DELETE FROM runtime_configs WHERE key = ?1")
+            .bind(KEY_AUTH_CREDENTIALS)
+            .execute(&mut *tx)
+            .await?;
+
+        if seed_defaults {
+            let snap = self.snapshot();
+            let seed_items: Vec<(&str, String)> = vec![
+                (
+                    KEY_EXCHANGE_OKX,
+                    serde_json::to_string_pretty(&ExchangeOkxConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_EXCHANGE_BINANCE,
+                    serde_json::to_string_pretty(&ExchangeBinanceConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_COPYTRADE_STRATEGY,
+                    serde_json::to_string_pretty(&CopyTradeStrategyConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_SECURITY_HTTP,
+                    serde_json::to_string_pretty(&SecurityHttpConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_POLLING,
+                    serde_json::to_string_pretty(&PollingRuntimeConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+                (
+                    KEY_APP_RELEASE,
+                    serde_json::to_string_pretty(&AppReleaseRuntimeConfig::from_settings(&snap))
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                ),
+            ];
+            for (k, val_json) in seed_items {
+                sqlx::query(
+                    r#"
+                    INSERT OR IGNORE INTO runtime_configs (key, value_json, is_secret, version, updated_by, updated_at)
+                    VALUES (?1, ?2, 0, 1, 'pair_seed', ?3)
+                    "#,
+                )
+                .bind(k)
+                .bind(&val_json)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_EXCHANGE_OKX,
-            &ExchangeOkxConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_EXCHANGE_BINANCE,
-            &ExchangeBinanceConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_COPYTRADE_STRATEGY,
-            &CopyTradeStrategyConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_SECURITY_HTTP,
-            &SecurityHttpConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_POLLING,
-            &PollingRuntimeConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
-        upsert_pretty_config_tx(
-            &mut tx,
-            KEY_APP_RELEASE,
-            &AppReleaseRuntimeConfig::from_settings(&next),
-            false,
-            "bootstrap",
-        )
-        .await
-        .map_err(AppError::Internal)?;
+        sqlx::query("DELETE FROM auth_sessions")
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
 
-        self.set_auth_credentials(creds);
-        *self.boot_mode.write().unwrap_or_else(|e| e.into_inner()) = BootMode::Ready;
-        *self.setup_code.write().unwrap_or_else(|e| e.into_inner()) = None;
-        self.apply_settings_snapshot(next);
-        Ok(())
+        self.set_trusted_device(Some(dev.clone()));
+        self.set_enrollment_required(false);
+        self.set_boot_mode(BootMode::Ready);
+        self.close_pairing_window();
+        if let Err(err) = self.reload_from_db(pool).await {
+            tracing::warn!(error = %err, "Failed reloading settings after binding trusted device");
+        } else {
+            self.notify_reload();
+        }
+        Ok(dev)
+    }
+
+    pub async fn unbind_trusted_device(&self, pool: &SqlitePool) -> Result<String, AppError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM runtime_configs WHERE key IN (?1, ?2)")
+            .bind(KEY_AUTH_TRUSTED_DEVICE)
+            .bind(KEY_AUTH_CREDENTIALS)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM auth_sessions")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let code = generate_pairing_code();
+        self.set_trusted_device(None);
+        self.set_enrollment_required(false);
+        self.set_boot_mode(BootMode::SetupRequired);
+        self.open_pairing_window(PairingWindowState {
+            code: code.clone(),
+            opened_at: Utc::now(),
+            expires_at: None,
+            is_bootstrap: true,
+        });
+        self.notify_reload();
+        force_fail_closed_pause(pool, "已解除设备绑定，等待重新配对").await;
+        tracing::warn!(
+            pairing_code = %code,
+            "TRUSTED DEVICE UNBOUND: enter this pairing_code on the CoinSent app to bind a new device. Trading is paused until pairing completes."
+        );
+        Ok(code)
     }
 }

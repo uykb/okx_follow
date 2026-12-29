@@ -309,16 +309,27 @@ public class AlertForegroundService extends Service {
                 int code = conn.getResponseCode();
                 sLastHttpCode = code;
                 if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                    Log.w(TAG, "Alert SSE returned 401; clearing token and stopping service until next login");
-                    NativeLogBuffer.log(TAG, "sse: HTTP 401 Unauthorized, clearing token");
+                    NativeLogBuffer.log(TAG, "sse: HTTP 401, attempting silent hardware-key renewal");
+                    DeviceKeyStore.RenewResult renew = DeviceKeyStore.silentRenewToken(this, token);
+                    if (renew.status == DeviceKeyStore.RenewStatus.SUCCESS) {
+                        attempt = 0;
+                        sLastError = "";
+                        continue;
+                    }
+                    if (renew.status == DeviceKeyStore.RenewStatus.TRANSIENT_ERROR) {
+                        sLastError = "Renew transient: " + (renew.error != null ? renew.error : "unknown");
+                        throw new IllegalStateException(sLastError);
+                    }
+                    Log.w(TAG, "Alert SSE returned 401 and silent renewal failed; stopping service");
+                    NativeLogBuffer.log(TAG, "sse: HTTP 401 Unauthorized, device auth invalidated");
                     sLastError = "HTTP 401 Unauthorized";
                     SecureTokenStore.clearToken(this);
                     postAlertNotification(
                             this,
                             9091L,
                             "critical",
-                            "登录会话已过期",
-                            "实时提醒已暂停，请点击重新登录以恢复推送。",
+                            "设备授权已失效",
+                            "实时提醒已暂停，请打开应用重新配对设备。",
                             "/login"
                     );
                     AlertBridgePlugin.notifyAuthExpired();

@@ -593,7 +593,7 @@ pub fn test_settings(db_path: &str) -> Settings {
     s.binance_max_add_multiplier = 5.0;
     s.binance_avg_px_drift_warn_pct = 0.01;
     s.binance_symbol_leverage_caps = parse_symbol_caps("ANTUSDT:20,SOXLUSDT:20");
-    s.admin_password = "test_password".to_string();
+    s.pairing_mode = false;
     s.binance_api_key = String::new();
     s.binance_secret_key = String::new();
     s.okx_api_key = String::new();
@@ -646,15 +646,64 @@ pub async fn setup_trader_in_db(pool: &sqlx::SqlitePool) {
     .unwrap();
 }
 
-pub async fn login_bearer(app: &axum::Router, password: &str) -> String {
+pub struct TestDeviceKey {
+    pkcs8: Vec<u8>,
+    pub public_key_b64: String,
+}
+
+impl TestDeviceKey {
+    pub fn generate() -> Self {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ring::{
+            rand::SystemRandom,
+            signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
+        };
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("generate p256 pkcs8");
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .expect("parse p256 pkcs8");
+        let public_key_b64 = URL_SAFE_NO_PAD.encode(kp.public_key().as_ref());
+        Self {
+            pkcs8: pkcs8.as_ref().to_vec(),
+            public_key_b64,
+        }
+    }
+
+    pub fn sign(&self, challenge: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ring::{
+            rand::SystemRandom,
+            signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
+        };
+        let rng = SystemRandom::new();
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &self.pkcs8,
+            &rng,
+        )
+        .expect("parse p256 pkcs8");
+        let msg = format!(
+            "{}{challenge}",
+            okx_sentinel_backend::config_store::CHALLENGE_MESSAGE_PREFIX
+        );
+        let sig = kp.sign(&rng, msg.as_bytes()).expect("sign challenge");
+        URL_SAFE_NO_PAD.encode(sig.as_ref())
+    }
+}
+
+pub async fn issue_auth_challenge(app: &axum::Router) -> String {
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "password": password }).to_string()))
+                .uri("/api/auth/challenge")
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
@@ -662,5 +711,53 @@ pub async fn login_bearer(app: &axum::Router, password: &str) -> String {
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    body["data"]["token"].as_str().unwrap().to_string()
+    body["data"]["challenge"].as_str().unwrap().to_string()
+}
+
+pub async fn bind_device_and_login(
+    app: &axum::Router,
+    state: &AppState,
+) -> (String, TestDeviceKey) {
+    use okx_sentinel_backend::config_store::{BootMode, PairingWindowState};
+    let key = TestDeviceKey::generate();
+    let code = okx_sentinel_backend::config_store::generate_pairing_code();
+    state.config.open_pairing_window(PairingWindowState {
+        code: code.clone(),
+        opened_at: Utc::now(),
+        expires_at: None,
+        is_bootstrap: state.config.boot_mode() == BootMode::SetupRequired,
+    });
+    let challenge = issue_auth_challenge(app).await;
+    let signature = key.sign(&challenge);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/pair")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "pairing_code": code,
+                        "public_key": key.public_key_b64,
+                        "challenge": challenge,
+                        "signature": signature,
+                        "device_name": "Test Android",
+                        "platform": "android",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let token = body["data"]["token"].as_str().unwrap().to_string();
+    (token, key)
+}
+
+pub async fn login_bearer_device(app: &axum::Router, state: &AppState) -> String {
+    bind_device_and_login(app, state).await.0
 }

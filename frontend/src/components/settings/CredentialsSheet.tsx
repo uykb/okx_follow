@@ -19,11 +19,8 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
   const [okxPassphraseInput, setOkxPassphraseInput] = useState("");
   const [binanceApiKeyInput, setBinanceApiKeyInput] = useState("");
   const [binanceSecretInput, setBinanceSecretInput] = useState("");
-  const [currentPwdInput, setCurrentPwdInput] = useState("");
-  const [newAdminPwdInput, setNewAdminPwdInput] = useState("");
   const [showOkxCreds, setShowOkxCreds] = useState(false);
   const [showBinanceCreds, setShowBinanceCreds] = useState(false);
-  const [showPasswordEdit, setShowPasswordEdit] = useState(false);
   const [exchangeTestResult, setExchangeTestResult] = useState<ExchangeTestResponse | null>(null);
 
   const { data: systemConfig, refetch: refetchSystemConfig } = useQuery({
@@ -49,11 +46,8 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
       setOkxPassphraseInput("");
       setBinanceApiKeyInput("");
       setBinanceSecretInput("");
-      setCurrentPwdInput("");
-      setNewAdminPwdInput("");
       setShowOkxCreds(false);
       setShowBinanceCreds(false);
-      setShowPasswordEdit(false);
       if (res.dual_position_mode === true) {
         emitIsland({
           message: "配置已热生效，但检测到币安双向持仓模式 (Hedge)，请改为单向持仓",
@@ -125,12 +119,6 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               secret_key: binanceSecretInput.trim() || undefined,
             }
           : undefined,
-      password_change: newAdminPwdInput.trim()
-        ? {
-            current_password: currentPwdInput.trim(),
-            new_admin_password: newAdminPwdInput.trim(),
-          }
-        : undefined,
     });
   };
 
@@ -138,7 +126,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
     <BottomSheet
       open={open}
       onClose={onClose}
-      title="交易所凭证与密码"
+      title="交易所凭证"
       maxWidthClass="sm:max-w-lg"
       disabled={updateSystemConfigMutation.isPending}
       footer={
@@ -288,40 +276,6 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
             )}
           </div>
         )}
-
-        <div className="rounded-xl bg-surface-subtle border border-surface-border overflow-hidden">
-          <button
-            type="button"
-            aria-expanded={showPasswordEdit}
-            onClick={() => setShowPasswordEdit((v) => !v)}
-            className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-hover transition-colors"
-          >
-            <span className="font-semibold text-gray-900 dark:text-white">修改管理员密码</span>
-            <ChevronDown
-              className={`w-3.5 h-3.5 text-gray-400 shrink-0 transition-transform duration-200 ${
-                showPasswordEdit ? "rotate-180" : ""
-              }`}
-            />
-          </button>
-          {showPasswordEdit && (
-            <div className="px-3 pb-3 pt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 border-t border-surface-border/70 animate-fade-in">
-              <input
-                type="password"
-                value={currentPwdInput}
-                onChange={(e) => setCurrentPwdInput(e.target.value)}
-                placeholder="当前管理员密码"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-              <input
-                type="password"
-                value={newAdminPwdInput}
-                onChange={(e) => setNewAdminPwdInput(e.target.value)}
-                placeholder="新密码（至少 8 位）"
-                className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
-              />
-            </div>
-          )}
-        </div>
 
         {exchangeTestResult && (
           <div className="rounded-xl border border-surface-border bg-surface-subtle p-2.5 text-[11px] space-y-1 font-mono">

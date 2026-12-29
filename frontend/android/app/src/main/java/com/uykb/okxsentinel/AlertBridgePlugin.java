@@ -186,6 +186,46 @@ public class AlertBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getDevicePublicKey(PluginCall call) {
+        try {
+            String pubKey = DeviceKeyStore.getOrCreatePublicKeyBase64Url();
+            JSObject ret = new JSObject();
+            ret.put("publicKey", pubKey);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Failed to access device keypair: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void signDeviceChallenge(PluginCall call) {
+        String challenge = call.getString("challenge", "");
+        String trimmed = challenge != null ? challenge.trim() : "";
+        if (trimmed.isEmpty()) {
+            call.reject("challenge is required");
+            return;
+        }
+        try {
+            String pubKey = DeviceKeyStore.getOrCreatePublicKeyBase64Url();
+            String signature = DeviceKeyStore.signChallenge(trimmed);
+            JSObject ret = new JSObject();
+            ret.put("publicKey", pubKey);
+            ret.put("signature", signature);
+            call.resolve(ret);
+        } catch (Exception ex) {
+            call.reject("Failed to sign challenge: " + ex.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void deleteDeviceKey(PluginCall call) {
+        DeviceKeyStore.deleteKeyPair();
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void startAlertService(PluginCall call) {
         String apiBase = call.getString("apiBase", "");
         String token = call.getString("token", "");

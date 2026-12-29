@@ -147,13 +147,12 @@ async fn test_martin_strategy_entry_grid_tp_and_cycle_reset() {
 async fn test_martin_api_endpoints_rbac_and_audit() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "martin-admin-pass".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&settings.database_url).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "martin-admin-pass").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let state_resp = app
         .clone()
@@ -388,8 +387,7 @@ fn test_parse_binance_kline_event_and_interval_whitelist() {
 async fn test_p2_cursor_pagination_and_kline_etag() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "p2-admin-pass".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&settings.database_url).await.unwrap();
 
     let fake_binance = Arc::new(FakeBinance::new());
@@ -404,28 +402,9 @@ async fn test_p2_cursor_pagination_and_kline_etag() {
         fake_binance.clone(),
         state.notifier.clone(),
     ));
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    // Login as admin to get Bearer token
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "password": "p2-admin-pass" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_json: Value =
-        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    let token = login_bearer_device(&app, &state).await;
 
     // 1. /api/v1/alerts cursor pagination (before_id + since_id compatibility)
     let mut alert_ids = Vec::new();
@@ -870,7 +849,7 @@ async fn test_phase2_martin_multi_slot_crud_and_conflict_guard() {
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. Create custom SOLUSDT slot via API (must default to paused=true)
     let create_payload = json!({
@@ -1046,8 +1025,8 @@ async fn test_phase2_martin_backtest_engine_and_api() {
     *fake_binance.klines.lock().await = rebound_bars;
     let mut state = AppState::build(pool.clone(), settings);
     state.binance = fake_binance;
-    let app = build_router(state);
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let api_resp = app
         .oneshot(

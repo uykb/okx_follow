@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::Arc};
 use okx_sentinel_backend::{
     api::build_router,
     config::{pack_sentinel_boot, parse_sentinel_boot, SentinelBootPayload, Settings},
-    config_store::{hash_password, mask_secret, BootMode, ConfigStore},
+    config_store::{mask_secret, BootMode, ConfigStore},
     db::{create_pool, force_fail_closed_pause, normalize_sqlite_path},
     services::{
         notifier::NotifierBackend,
@@ -142,23 +142,7 @@ fn try_handle_cli() -> Option<i32> {
                     }
                 }
                 _ => {
-                    eprintln!("Usage:\n  okx-sentinel-backend boot pack [--endpoint URL] [--bucket NAME] [--access-key AK] [--secret-key SK] [--region auto] [--object-key okx-sentinel/app.db] [--require-restore]\n  okx-sentinel-backend boot inspect [SENTINEL_BOOT] [--show-secret]\n  okx-sentinel-backend hash-password <PLAIN>");
-                    Some(1)
-                }
-            }
-        }
-        "hash-password" => {
-            let Some(plain) = args.get(2) else {
-                eprintln!("Usage: okx-sentinel-backend hash-password <PLAIN>");
-                return Some(1);
-            };
-            match hash_password(plain) {
-                Ok(h) => {
-                    println!("{h}");
-                    Some(0)
-                }
-                Err(e) => {
-                    eprintln!("Error hashing password: {e}");
+                    eprintln!("Usage:\n  okx-sentinel-backend boot pack [--endpoint URL] [--bucket NAME] [--access-key AK] [--secret-key SK] [--region auto] [--object-key okx-sentinel/app.db] [--require-restore]\n  okx-sentinel-backend boot inspect [SENTINEL_BOOT] [--show-secret]");
                     Some(1)
                 }
             }
@@ -286,23 +270,30 @@ async fn main() {
         .await
         .expect("Failed to hydrate runtime configuration from SQLite");
 
-    if hydrate_report.migrated_from_env {
-        tracing::info!(
-            "Migrated legacy env vars into SQLite runtime_configs! You can now remove ADMIN_PASSWORD, OKX_*, BINANCE_*, and strategy env vars from Koyeb and keep only SENTINEL_BOOT."
-        );
-    } else if !hydrate_report.seeded_keys.is_empty() {
+    if !hydrate_report.seeded_keys.is_empty() {
         tracing::info!(
             keys = ?hydrate_report.seeded_keys,
             "Seeded missing runtime_configs keys into SQLite"
         );
     }
     if hydrate_report.boot_mode == Some(BootMode::SetupRequired) {
-        if let Some(code) = hydrate_report.setup_code {
+        if let Some(code) = hydrate_report.pairing_code {
             tracing::warn!(
-                setup_code = %code,
-                "FIRST-RUN SETUP REQUIRED: open the CoinSent APK, enter this setup_code on the login screen to initialize admin password and exchange APIs. Trading is paused until setup completes."
+                pairing_code = %code,
+                "FIRST-RUN DEVICE PAIRING REQUIRED: open the CoinSent app and enter this pairing_code to bind your Trusted Device. Trading is paused until pairing completes."
             );
         }
+    } else if let Some(code) = hydrate_report.pairing_code {
+        tracing::warn!(
+            pairing_code = %code,
+            expires_at = ?hydrate_report.pairing_expires_at,
+            "PAIRING_MODE=1 ACTIVE (10m single-use): enter this pairing_code in the CoinSent app to replace the Trusted Device. Remember to remove PAIRING_MODE afterwards."
+        );
+    }
+    if hydrate_report.enrollment_required {
+        tracing::info!(
+            "Legacy password DB detected; waiting for the currently logged-in Trusted Device to auto-enroll its hardware key."
+        );
     }
 
     let state = AppState::build_with_config(pool.clone(), config_store.clone());
@@ -311,13 +302,11 @@ async fn main() {
     state.r2_backup.mark_restored_on_boot(restored_on_boot).await;
     state.r2_backup.set_remote_etag(restored_etag).await;
 
-    if (hydrate_report.migrated_from_env
-        || hydrate_report.mutated
-        || hydrate_report.password_reset_applied)
+    if hydrate_report.mutated
         && state.r2_backup.is_enabled()
         && config_store.boot_mode() == BootMode::Ready
     {
-        if let Err(err) = state.r2_backup.sync_if_needed(true, "env_migration").await {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "hydrate").await {
             tracing::warn!(error = %err, "Failed uploading hydrated runtime_configs snapshot to R2");
         }
     } else if restored_on_boot {

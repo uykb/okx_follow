@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
 use axum::{
-    body::Bytes,
-    extract::{Extension, Path, Request, State},
+    extract::{Extension, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,7 +17,10 @@ use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 
 use crate::{
-    config_store::{BootMode, BootstrapInput},
+    config_store::{
+        compute_key_fingerprint, constant_time_eq, decode_p256_public_key,
+        verify_p256_challenge_signature, BootMode, TrustedDeviceConfig,
+    },
     db::get_datetime,
     error::AppError,
     models::ResponseEnvelope,
@@ -26,6 +29,8 @@ use crate::{
 
 const MAX_LOGIN_FAILURES: u32 = 5;
 const LOCKOUT_MINUTES: i64 = 15;
+const CHALLENGE_TTL_SECONDS: i64 = 120;
+const CHALLENGE_MAX_ENTRIES: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct AuthSession {
@@ -36,6 +41,46 @@ pub struct AuthSession {
 }
 
 type LoginAttemptEntry = (u32, DateTime<Utc>, Option<DateTime<Utc>>);
+
+#[derive(Default)]
+pub struct ChallengeStore {
+    items: Mutex<HashMap<String, DateTime<Utc>>>,
+}
+
+impl ChallengeStore {
+    pub async fn issue(&self) -> String {
+        let mut map = self.items.lock().await;
+        let now = Utc::now();
+        map.retain(|_, exp| *exp > now);
+        while map.len() >= CHALLENGE_MAX_ENTRIES {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        let mut buf = [0u8; 32];
+        getrandom::getrandom(&mut buf).expect("OS RNG failure");
+        let challenge = URL_SAFE_NO_PAD.encode(buf);
+        map.insert(challenge.clone(), now + Duration::seconds(CHALLENGE_TTL_SECONDS));
+        challenge
+    }
+
+    pub async fn consume(&self, challenge: &str) -> bool {
+        let trimmed = challenge.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut map = self.items.lock().await;
+        let now = Utc::now();
+        map.retain(|_, exp| *exp > now);
+        map.remove(trimmed).map(|exp| exp > now).unwrap_or(false)
+    }
+}
 
 #[derive(Default)]
 pub struct LoginRateLimiter {
@@ -239,7 +284,7 @@ fn setup_required_err() -> AppError {
     AppError::Business {
         code: 50301,
         status: StatusCode::SERVICE_UNAVAILABLE,
-        message: "系统尚未完成首次初始化，请先在登录页完成设置".to_string(),
+        message: "系统尚未绑定受信任设备，请使用启动日志中的配对码完成绑定".to_string(),
         data: json!({ "boot_mode": "setup_required" }),
     }
 }
@@ -261,15 +306,6 @@ pub async fn require_auth(
 
     req.extensions_mut().insert(session);
     Ok(next.run(req).await)
-}
-
-#[derive(Deserialize)]
-pub struct LoginPayload {
-    pub password: String,
-    pub device_name: Option<String>,
-    pub device_id: Option<String>,
-    pub platform: Option<String>,
-    pub app_version: Option<String>,
 }
 
 fn clean_opt_meta(val: Option<&str>, max_len: usize) -> Option<String> {
@@ -295,80 +331,39 @@ fn resolve_device_meta(
     })
 }
 
-async fn login(
+async fn issue_challenge(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<LoginPayload>,
-) -> Result<Response, AppError> {
-    if state.config.boot_mode() == BootMode::SetupRequired {
-        return Err(setup_required_err());
-    }
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
     let ip = extract_client_ip(&headers);
     if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
         return Err(AppError::rate_limit(format!(
-            "登录失败次数过多，请在 {rem_sec} 秒后重试"
+            "验证失败次数过多，请在 {rem_sec} 秒后重试"
         )));
     }
-
-    let trimmed = payload.password.trim();
-    let role_match = state.config.verify_login_password(trimmed);
-
-    let Some((username, role)) = role_match else {
-        let fails = state.login_limiter.record_failure(&ip).await;
-        record_audit_log(
-            &state.pool,
-            "anonymous",
-            "none",
-            Some(&ip),
-            "LOGIN_FAILED",
-            "auth",
-            None,
-            None,
-            Some(json!({ "failures": fails })),
-            "FAILED",
-        )
-        .await;
-        return Err(AppError::unauthorized(
-            40101,
-            "管理认证口令错误，请重新输入",
-        ));
-    };
-
-    state.login_limiter.clear(&ip).await;
-    issue_session_response(
-        &state,
-        &headers,
-        username,
-        role,
-        payload.device_name.as_deref(),
-        payload.device_id.as_deref(),
-        payload.platform.as_deref(),
-        payload.app_version.as_deref(),
-        "LOGIN",
-        "认证成功",
-    )
-    .await
+    let challenge = state.auth_challenges.issue().await;
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "challenge": challenge,
+        "expires_in_sec": CHALLENGE_TTL_SECONDS,
+    }))))
 }
 
 #[derive(Deserialize)]
-pub struct BootstrapPayload {
-    pub setup_code: String,
-    pub admin_password: String,
-    pub okx_api_key: Option<String>,
-    pub okx_secret_key: Option<String>,
-    pub okx_passphrase: Option<String>,
-    pub binance_api_key: Option<String>,
-    pub binance_secret_key: Option<String>,
+pub struct PairDevicePayload {
+    pub pairing_code: String,
+    pub public_key: String,
+    pub challenge: String,
+    pub signature: String,
     pub device_name: Option<String>,
     pub device_id: Option<String>,
     pub platform: Option<String>,
     pub app_version: Option<String>,
 }
 
-async fn bootstrap(
+async fn pair_device(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<BootstrapPayload>,
+    Json(payload): Json<PairDevicePayload>,
 ) -> Result<Response, AppError> {
     let ip = extract_client_ip(&headers);
     if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
@@ -376,40 +371,234 @@ async fn bootstrap(
             "验证失败次数过多，请在 {rem_sec} 秒后重试"
         )));
     }
-    let res = state
-        .config
-        .complete_bootstrap(
+
+    let Some(window) = state.config.active_pairing_window() else {
+        return Err(AppError::Business {
+            code: 40301,
+            status: StatusCode::FORBIDDEN,
+            message: "当前未开放设备配对窗口，请在服务端开启 PAIRING_MODE=1 后重启".to_string(),
+            data: json!({ "pairing_open": false }),
+        });
+    };
+
+    let provided_code = payload.pairing_code.trim().to_ascii_uppercase();
+    if !constant_time_eq(&provided_code, &window.code.to_ascii_uppercase()) {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
             &state.pool,
-            BootstrapInput {
-                setup_code: payload.setup_code,
-                admin_password: payload.admin_password,
-                okx_api_key: payload.okx_api_key,
-                okx_secret_key: payload.okx_secret_key,
-                okx_passphrase: payload.okx_passphrase,
-                binance_api_key: payload.binance_api_key,
-                binance_secret_key: payload.binance_secret_key,
-            },
+            "anonymous",
+            "none",
+            Some(&ip),
+            "PAIR_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "invalid_code" })),
+            "FAILED",
         )
         .await;
-    if let Err(err) = res {
-        if matches!(
-            err,
-            AppError::Business {
-                status: StatusCode::UNAUTHORIZED,
-                ..
-            }
-        ) {
-            state.login_limiter.record_failure(&ip).await;
-        }
-        return Err(err);
+        return Err(AppError::unauthorized(40102, "配对校验码错误"));
     }
+
+    let pub_key_b64 = payload.public_key.trim().to_string();
+    let raw_pub = decode_p256_public_key(&pub_key_b64)
+        .map_err(|e| AppError::bad_request(42200, format!("设备公钥格式无效: {e}")))?;
+
+    if !state.auth_challenges.consume(&payload.challenge).await {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "PAIR_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "invalid_challenge" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(40105, "挑战码无效或已过期，请重试"));
+    }
+
+    if verify_p256_challenge_signature(&pub_key_b64, &payload.challenge, &payload.signature)
+        .is_err()
+    {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "PAIR_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "bad_signature" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(40105, "设备密钥签名验证失败"));
+    }
+
+    let fingerprint = compute_key_fingerprint(&raw_pub);
+    let device_name = resolve_device_meta(payload.device_name.as_deref(), &headers, "x-device-name", 128);
+    let device_id = resolve_device_meta(payload.device_id.as_deref(), &headers, "x-device-id", 128);
+    let platform = resolve_device_meta(payload.platform.as_deref(), &headers, "x-app-platform", 32);
+    let app_version = resolve_device_meta(payload.app_version.as_deref(), &headers, "x-app-version", 32);
+
+    let dev = TrustedDeviceConfig {
+        public_key: pub_key_b64,
+        fingerprint,
+        device_id: device_id.clone(),
+        device_name: device_name.clone(),
+        platform: platform.clone(),
+        app_version: app_version.clone(),
+        bound_at: Utc::now().to_rfc3339(),
+    };
+
+    state
+        .config
+        .bind_trusted_device(&state.pool, dev, window.is_bootstrap)
+        .await?;
     state.login_limiter.clear(&ip).await;
     state.binance_client.invalidate_caches().await;
     if state.r2_backup.is_enabled() {
-        if let Err(err) = state.r2_backup.sync_if_needed(true, "bootstrap").await {
-            tracing::warn!(error = %err, "Initial R2 backup after bootstrap failed");
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "device_pair").await {
+            tracing::warn!(error = %err, "Immediate R2 sync after device pairing failed");
         }
     }
+
+    issue_session_response(
+        &state,
+        &headers,
+        "admin",
+        "admin",
+        device_name.as_deref(),
+        device_id.as_deref(),
+        platform.as_deref(),
+        app_version.as_deref(),
+        "PAIR_DEVICE",
+        "设备绑定成功",
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct DeviceLoginPayload {
+    pub public_key: String,
+    pub challenge: String,
+    pub signature: String,
+    pub device_name: Option<String>,
+    pub device_id: Option<String>,
+    pub platform: Option<String>,
+    pub app_version: Option<String>,
+}
+
+async fn device_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<DeviceLoginPayload>,
+) -> Result<Response, AppError> {
+    if state.config.boot_mode() == BootMode::SetupRequired {
+        return Err(setup_required_err());
+    }
+    let ip = extract_client_ip(&headers);
+    if let Some(rem_sec) = state.login_limiter.check_locked(&ip).await {
+        return Err(AppError::rate_limit(format!(
+            "验证失败次数过多，请在 {rem_sec} 秒后重试"
+        )));
+    }
+
+    let trimmed_pub = payload.public_key.trim();
+    let Some(trusted) = state.config.trusted_device() else {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "DEVICE_LOGIN_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "no_trusted_device" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(
+            40104,
+            "当前设备未授权或已被其他设备替换",
+        ));
+    };
+
+    if !constant_time_eq(trimmed_pub, trusted.public_key.trim()) {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "DEVICE_LOGIN_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "unknown_key" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(
+            40104,
+            "当前设备未授权或已被其他设备替换",
+        ));
+    }
+
+    if !state.auth_challenges.consume(&payload.challenge).await {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "DEVICE_LOGIN_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "invalid_challenge" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(40105, "挑战码无效或已过期，请重试"));
+    }
+
+    if verify_p256_challenge_signature(&trusted.public_key, &payload.challenge, &payload.signature)
+        .is_err()
+    {
+        let fails = state.login_limiter.record_failure(&ip).await;
+        record_audit_log(
+            &state.pool,
+            "anonymous",
+            "none",
+            Some(&ip),
+            "DEVICE_LOGIN_FAILED",
+            "auth",
+            None,
+            None,
+            Some(json!({ "failures": fails, "reason": "bad_signature" })),
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::unauthorized(40105, "设备密钥签名验证失败"));
+    }
+
+    state.login_limiter.clear(&ip).await;
+    let now_str = Utc::now().to_rfc3339();
+    let _ = sqlx::query("DELETE FROM auth_sessions WHERE expires_at <= ?1")
+        .bind(&now_str)
+        .execute(&state.pool)
+        .await;
+
     issue_session_response(
         &state,
         &headers,
@@ -419,14 +608,14 @@ async fn bootstrap(
         payload.device_id.as_deref(),
         payload.platform.as_deref(),
         payload.app_version.as_deref(),
-        "BOOTSTRAP",
-        "首次初始化成功",
+        "DEVICE_LOGIN",
+        "设备认证成功",
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn issue_session_response(
+async fn insert_session_token(
     state: &AppState,
     headers: &HeaderMap,
     username: &str,
@@ -435,9 +624,7 @@ async fn issue_session_response(
     body_device_id: Option<&str>,
     body_platform: Option<&str>,
     body_app_version: Option<&str>,
-    audit_action: &str,
-    msg: &str,
-) -> Result<Response, AppError> {
+) -> Result<(String, DateTime<Utc>), AppError> {
     let ip = extract_client_ip(headers);
     let cfg = state.config.snapshot();
     let raw_token = generate_random_token();
@@ -475,6 +662,36 @@ async fn issue_session_response(
     .execute(&state.pool)
     .await?;
 
+    Ok((raw_token, expires_at))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn issue_session_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    username: &str,
+    role: &str,
+    body_device_name: Option<&str>,
+    body_device_id: Option<&str>,
+    body_platform: Option<&str>,
+    body_app_version: Option<&str>,
+    audit_action: &str,
+    msg: &str,
+) -> Result<Response, AppError> {
+    let ip = extract_client_ip(headers);
+    let (raw_token, expires_at) = insert_session_token(
+        state,
+        headers,
+        username,
+        role,
+        body_device_name,
+        body_device_id,
+        body_platform,
+        body_app_version,
+    )
+    .await?;
+    let device = state.config.trusted_device();
+
     record_audit_log(
         &state.pool,
         username,
@@ -482,7 +699,7 @@ async fn issue_session_response(
         Some(&ip),
         audit_action,
         "auth",
-        None,
+        device.as_ref().map(|d| d.fingerprint.as_str()),
         None,
         Some(json!({ "role": role })),
         "SUCCESS",
@@ -500,43 +717,12 @@ async fn issue_session_response(
                 "role": role,
                 "token": raw_token,
                 "expires_at": expires_at.to_rfc3339(),
+                "device": device,
             }
         })),
     )
         .into_response();
     Ok(resp)
-}
-
-async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let ip = extract_client_ip(&headers);
-    if let Some(raw_token) = extract_bearer_token(&headers) {
-        let token_hash = hash_session_token(&raw_token);
-        if let Some(session) = lookup_valid_session(&state.pool, &headers).await {
-            record_audit_log(
-                &state.pool,
-                &session.username,
-                &session.role,
-                Some(&ip),
-                "LOGOUT",
-                "auth",
-                None,
-                None,
-                None,
-                "SUCCESS",
-            )
-            .await;
-        }
-        let _ = sqlx::query("DELETE FROM auth_sessions WHERE token_hash = ?1")
-            .bind(&token_hash)
-            .execute(&state.pool)
-            .await;
-    }
-
-    (
-        StatusCode::OK,
-        Json(ResponseEnvelope::ok(json!({ "authenticated": false }))),
-    )
-        .into_response()
 }
 
 async fn me(
@@ -551,6 +737,9 @@ async fn me(
             "authenticated": true,
             "username": session.username,
             "role": session.role,
+            "enrollment_required": state.config.enrollment_required(),
+            "pairing_mode_env_active": state.config.pairing_mode_env_active(),
+            "device": state.config.trusted_device(),
         }))))
     } else {
         Err(AppError::unauthorized(401, "未登录"))
@@ -559,143 +748,211 @@ async fn me(
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/login", post(login))
-        .route("/bootstrap", post(bootstrap))
-        .route("/logout", post(logout))
+        .route("/challenge", post(issue_challenge))
+        .route("/pair", post(pair_device))
+        .route("/device-login", post(device_login))
         .route("/me", get(me))
 }
 
-async fn list_sessions(
+async fn get_trusted_device(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let now_str = Utc::now().to_rfc3339();
-    let rows = sqlx::query(
+    let row = sqlx::query(
         r#"
-        SELECT rowid AS id, username, role, ip_addr,
-               device_name, device_id, platform, app_version,
+        SELECT rowid AS id, ip_addr, device_name, platform, app_version,
                created_at, last_seen_at, expires_at
         FROM auth_sessions
-        WHERE expires_at > ?1
-        ORDER BY COALESCE(last_seen_at, created_at) DESC, rowid DESC
+        WHERE rowid = ?1
+        LIMIT 1
         "#,
     )
-    .bind(&now_str)
-    .fetch_all(&state.pool)
+    .bind(session.session_id)
+    .fetch_optional(&state.pool)
     .await?;
 
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let id: i64 = row.get("id");
-            json!({
-                "id": id,
-                "username": row.get::<String, _>("username"),
-                "role": row.get::<String, _>("role"),
-                "ip_addr": row.try_get::<Option<String>, _>("ip_addr").ok().flatten(),
-                "device_name": row.try_get::<Option<String>, _>("device_name").ok().flatten(),
-                "device_id": row.try_get::<Option<String>, _>("device_id").ok().flatten(),
-                "platform": row.try_get::<Option<String>, _>("platform").ok().flatten(),
-                "app_version": row.try_get::<Option<String>, _>("app_version").ok().flatten(),
-                "created_at": row.get::<String, _>("created_at"),
-                "last_seen_at": row.try_get::<Option<String>, _>("last_seen_at").ok().flatten(),
-                "expires_at": row.get::<String, _>("expires_at"),
-                "is_current": id == session.session_id,
-            })
+    let current_session = row.map(|r| {
+        json!({
+            "id": r.get::<i64, _>("id"),
+            "ip_addr": r.try_get::<Option<String>, _>("ip_addr").ok().flatten(),
+            "device_name": r.try_get::<Option<String>, _>("device_name").ok().flatten(),
+            "platform": r.try_get::<Option<String>, _>("platform").ok().flatten(),
+            "app_version": r.try_get::<Option<String>, _>("app_version").ok().flatten(),
+            "created_at": r.get::<String, _>("created_at"),
+            "last_seen_at": r.try_get::<Option<String>, _>("last_seen_at").ok().flatten(),
+            "expires_at": r.get::<String, _>("expires_at"),
         })
-        .collect();
+    });
 
-    Ok(Json(ResponseEnvelope::ok(json!({ "items": items }))))
+    Ok(Json(ResponseEnvelope::ok(json!({
+        "device": state.config.trusted_device(),
+        "enrollment_required": state.config.enrollment_required(),
+        "pairing_mode_env_active": state.config.pairing_mode_env_active(),
+        "current_session": current_session,
+    }))))
 }
 
-async fn revoke_session(
+async fn enroll_device(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
     headers: HeaderMap,
-    Path(id): Path<i64>,
+    Json(payload): Json<DeviceLoginPayload>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let res = sqlx::query("DELETE FROM auth_sessions WHERE rowid = ?1")
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(AppError::not_found("会话不存在"));
+    if state.config.trusted_device().is_some() {
+        return Err(AppError::conflict("已绑定受信任设备"));
     }
     let ip = extract_client_ip(&headers);
+    let pub_key_b64 = payload.public_key.trim().to_string();
+    let raw_pub = decode_p256_public_key(&pub_key_b64)
+        .map_err(|e| AppError::bad_request(42200, format!("设备公钥格式无效: {e}")))?;
+
+    if !state.auth_challenges.consume(&payload.challenge).await {
+        return Err(AppError::unauthorized(40105, "挑战码无效或已过期，请重试"));
+    }
+    if verify_p256_challenge_signature(&pub_key_b64, &payload.challenge, &payload.signature)
+        .is_err()
+    {
+        return Err(AppError::unauthorized(40105, "设备密钥签名验证失败"));
+    }
+
+    let fingerprint = compute_key_fingerprint(&raw_pub);
+    let device_name = resolve_device_meta(payload.device_name.as_deref(), &headers, "x-device-name", 128);
+    let device_id = resolve_device_meta(payload.device_id.as_deref(), &headers, "x-device-id", 128);
+    let platform = resolve_device_meta(payload.platform.as_deref(), &headers, "x-app-platform", 32);
+    let app_version = resolve_device_meta(payload.app_version.as_deref(), &headers, "x-app-version", 32);
+
+    let dev = TrustedDeviceConfig {
+        public_key: pub_key_b64,
+        fingerprint: fingerprint.clone(),
+        device_id: device_id.clone(),
+        device_name: device_name.clone(),
+        platform: platform.clone(),
+        app_version: app_version.clone(),
+        bound_at: Utc::now().to_rfc3339(),
+    };
+
+    let bound = state
+        .config
+        .bind_trusted_device(&state.pool, dev, false)
+        .await?;
+    if state.r2_backup.is_enabled() {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "device_enroll").await {
+            tracing::warn!(error = %err, "Immediate R2 sync after device enrollment failed");
+        }
+    }
+
+    let (raw_token, expires_at) = insert_session_token(
+        &state,
+        &headers,
+        &session.username,
+        &session.role,
+        device_name.as_deref(),
+        device_id.as_deref(),
+        platform.as_deref(),
+        app_version.as_deref(),
+    )
+    .await?;
+
     record_audit_log(
         &state.pool,
         &session.username,
         &session.role,
         Some(&ip),
-        "REVOKE_SESSION",
-        "auth_session",
-        Some(&id.to_string()),
+        "ENROLL_DEVICE",
+        "auth",
+        Some(&fingerprint),
         None,
-        Some(json!({ "revoked_id": id })),
+        Some(json!({ "enrolled": true })),
         "SUCCESS",
     )
     .await;
+
     Ok(Json(ResponseEnvelope::ok(json!({
-        "revoked": true,
-        "id": id,
+        "enrolled": true,
+        "token": raw_token,
+        "expires_at": expires_at.to_rfc3339(),
+        "device": bound,
     }))))
 }
 
-#[derive(Deserialize, Default)]
-pub struct LogoutAllPayload {
-    #[serde(default)]
-    pub include_current: bool,
-}
-
-async fn logout_all_sessions(
+async fn rotate_device_session(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
     headers: HeaderMap,
-    body: Bytes,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let payload: LogoutAllPayload = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        LogoutAllPayload::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|_| AppError::bad_request(40001, "Invalid JSON payload"))?
-    };
-
-    let res = if payload.include_current {
-        sqlx::query("DELETE FROM auth_sessions")
-            .execute(&state.pool)
-            .await?
-    } else {
-        sqlx::query("DELETE FROM auth_sessions WHERE rowid != ?1")
-            .bind(session.session_id)
-            .execute(&state.pool)
-            .await?
-    };
-    let revoked_count = res.rows_affected();
     let ip = extract_client_ip(&headers);
+    sqlx::query("DELETE FROM auth_sessions")
+        .execute(&state.pool)
+        .await?;
+
+    let (raw_token, expires_at) = insert_session_token(
+        &state,
+        &headers,
+        &session.username,
+        &session.role,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+
     record_audit_log(
         &state.pool,
         &session.username,
         &session.role,
         Some(&ip),
-        "LOGOUT_ALL",
+        "ROTATE_SESSION",
         "auth_session",
         None,
         None,
-        Some(json!({
-            "include_current": payload.include_current,
-            "revoked_count": revoked_count,
-        })),
+        Some(json!({ "rotated": true })),
         "SUCCESS",
     )
     .await;
+
     Ok(Json(ResponseEnvelope::ok(json!({
-        "revoked_count": revoked_count,
+        "rotated": true,
+        "token": raw_token,
+        "expires_at": expires_at.to_rfc3339(),
     }))))
 }
 
-pub fn audit_router() -> Router<AppState> {
+async fn unbind_device(
+    State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
+    headers: HeaderMap,
+) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
+    let ip = extract_client_ip(&headers);
+    let prev_fp = state.config.trusted_device().map(|d| d.fingerprint);
+    state.config.unbind_trusted_device(&state.pool).await?;
+
+    record_audit_log(
+        &state.pool,
+        &session.username,
+        &session.role,
+        Some(&ip),
+        "UNBIND_DEVICE",
+        "auth",
+        prev_fp.as_deref(),
+        None,
+        Some(json!({ "unbound": true })),
+        "SUCCESS",
+    )
+    .await;
+
+    if state.r2_backup.is_enabled() {
+        if let Err(err) = state.r2_backup.sync_if_needed(true, "device_unbind").await {
+            tracing::warn!(error = %err, "Immediate R2 sync after device unbind failed");
+        }
+    }
+
+    Ok(Json(ResponseEnvelope::ok(json!({ "unbound": true }))))
+}
+
+pub fn device_router() -> Router<AppState> {
     Router::new()
-        .route("/auth/sessions", get(list_sessions))
-        .route("/auth/sessions/:id", delete(revoke_session))
-        .route("/auth/logout-all", post(logout_all_sessions))
+        .route("/auth/device", get(get_trusted_device).delete(unbind_device))
+        .route("/auth/device/enroll", post(enroll_device))
+        .route("/auth/device/rotate", post(rotate_device_session))
 }

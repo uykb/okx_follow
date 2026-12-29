@@ -46,9 +46,7 @@ pub struct Settings {
 
     pub server_host: String,
     pub server_port: u16,
-    pub admin_password: String,
-    pub env_admin_password_explicit: bool,
-    pub env_reset_admin_password: Option<String>,
+    pub pairing_mode: bool,
     pub allowed_origins: Vec<String>,
     pub session_ttl_days: i64,
 
@@ -222,10 +220,7 @@ impl Settings {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let raw_admin_env = env_opt_str("ADMIN_PASSWORD");
-        let env_admin_password_explicit = raw_admin_env.is_some();
-        let admin_password = raw_admin_env.unwrap_or_else(|| "okx2026admin".to_string());
-        let env_reset_admin_password = env_opt_str("RESET_ADMIN_PASSWORD");
+        let pairing_mode = env_bool("PAIRING_MODE", false);
 
         // Parse optional single-var SENTINEL_BOOT first; allow individual R2_* env vars to override.
         let boot_opt = env_opt_str("SENTINEL_BOOT");
@@ -357,11 +352,9 @@ impl Settings {
                 })
                 .unwrap_or(8000)
                 .clamp(1, 65535) as u16,
-            admin_password,
-            env_admin_password_explicit,
-            env_reset_admin_password,
+            pairing_mode,
             allowed_origins,
-            session_ttl_days: env_i64("SESSION_TTL_DAYS", 7).clamp(1, 90),
+            session_ttl_days: env_i64("SESSION_TTL_DAYS", 1).clamp(1, 90),
             r2_endpoint,
             r2_bucket,
             r2_access_key_id,

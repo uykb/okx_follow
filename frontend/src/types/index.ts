@@ -495,6 +495,10 @@ export interface HealthCapabilities {
 export interface HealthResponse {
   status: string;
   boot_mode?: "ready" | "setup_required" | string;
+  pairing_open?: boolean;
+  pairing_expires_at?: string | null;
+  has_trusted_device?: boolean;
+  pairing_mode_env_active?: boolean;
   api_version?: string;
   server_version?: string;
   public_ip?: string | null;
@@ -503,6 +507,10 @@ export interface HealthResponse {
   release_url?: string;
   data?: {
     boot_mode?: "ready" | "setup_required" | string;
+    pairing_open?: boolean;
+    pairing_expires_at?: string | null;
+    has_trusted_device?: boolean;
+    pairing_mode_env_active?: boolean;
     capabilities?: HealthCapabilities;
     r2_backup?: R2BackupStatus;
     public_ip?: string | null;
@@ -512,14 +520,39 @@ export interface HealthResponse {
   };
 }
 
-export interface BootstrapPayload {
-  setup_code: string;
-  admin_password: string;
-  okx_api_key?: string;
-  okx_secret_key?: string;
-  okx_passphrase?: string;
-  binance_api_key?: string;
-  binance_secret_key?: string;
+export interface TrustedDeviceInfo {
+  public_key: string;
+  fingerprint: string;
+  device_id?: string | null;
+  device_name?: string | null;
+  platform?: string | null;
+  app_version?: string | null;
+  bound_at: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  username?: string;
+  role?: string;
+  enrollment_required?: boolean;
+  pairing_mode_env_active?: boolean;
+  device?: TrustedDeviceInfo | null;
+}
+
+export interface TrustedDeviceStatusResponse {
+  device: TrustedDeviceInfo | null;
+  enrollment_required: boolean;
+  pairing_mode_env_active: boolean;
+  current_session: {
+    id: number;
+    ip_addr: string | null;
+    device_name: string | null;
+    platform: string | null;
+    app_version: string | null;
+    created_at: string;
+    last_seen_at: string | null;
+    expires_at: string;
+  } | null;
 }
 
 export interface RuntimeConfigResponse {
@@ -562,7 +595,7 @@ export interface RuntimeConfigResponse {
   polling: PollingSettings;
   app_release: AppReleaseInfo;
   auth: {
-    has_admin_password: boolean;
+    has_trusted_device: boolean;
   };
   r2_boot: {
     enabled: boolean;
@@ -618,10 +651,6 @@ export interface RuntimeConfigUpdatePayload {
   };
   polling?: PollingSettings;
   app_release?: AppReleaseInfo;
-  password_change?: {
-    current_password?: string;
-    new_admin_password?: string;
-  };
 }
 
 export interface ExchangeTestResponse {
@@ -637,21 +666,6 @@ export interface ExchangeTestResponse {
     dual_position_mode?: boolean;
     message: string;
   };
-}
-
-export interface AuthSessionItem {
-  id: number;
-  username: string;
-  role: string;
-  ip_addr: string | null;
-  device_name: string | null;
-  device_id: string | null;
-  platform: string | null;
-  app_version: string | null;
-  created_at: string;
-  last_seen_at: string | null;
-  expires_at: string;
-  is_current: boolean;
 }
 
 export interface AppAlertItem {

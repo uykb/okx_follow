@@ -98,18 +98,34 @@ public class AlertWatchdogWorker extends Worker {
 
             int code = conn.getResponseCode();
             if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                NativeLogBuffer.log(ctx, TAG, "watchdog HTTP 401; clearing token");
-                SecureTokenStore.clearToken(ctx);
-                AlertForegroundService.postAlertNotification(
-                        ctx,
-                        9091L,
-                        "critical",
-                        "登录会话已过期",
-                        "后台提醒已暂停，请点击重新登录以恢复推送。",
-                        "/login"
-                );
-                AlertBridgePlugin.notifyAuthExpired();
-                return Result.success();
+                DeviceKeyStore.RenewResult renew = DeviceKeyStore.silentRenewToken(ctx, token);
+                if (renew.status == DeviceKeyStore.RenewStatus.SUCCESS && renew.token != null) {
+                    conn.disconnect();
+                    conn = (HttpURLConnection) new URL(pollUrl).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setRequestProperty("Accept", "application/json");
+                    conn.setRequestProperty("Authorization", "Bearer " + renew.token);
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(10000);
+                    conn.setUseCaches(false);
+                    code = conn.getResponseCode();
+                } else if (renew.status == DeviceKeyStore.RenewStatus.TRANSIENT_ERROR) {
+                    NativeLogBuffer.log(ctx, TAG, "watchdog renew transient failure: " + renew.error);
+                    return Result.retry();
+                } else {
+                    NativeLogBuffer.log(ctx, TAG, "watchdog HTTP 401; device auth invalidated");
+                    SecureTokenStore.clearToken(ctx);
+                    AlertForegroundService.postAlertNotification(
+                            ctx,
+                            9091L,
+                            "critical",
+                            "设备授权已失效",
+                            "后台提醒已暂停，请打开应用重新配对设备。",
+                            "/login"
+                    );
+                    AlertBridgePlugin.notifyAuthExpired();
+                    return Result.success();
+                }
             }
             if (code != HttpURLConnection.HTTP_OK) {
                 NativeLogBuffer.log(ctx, TAG, "watchdog HTTP " + code);

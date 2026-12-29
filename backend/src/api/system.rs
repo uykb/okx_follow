@@ -20,11 +20,10 @@ use crate::{
     collectors::{binance::BinanceApi, okx::OKXExchangeAdapter},
     config::{format_symbol_caps, parse_symbol_caps, Settings},
     config_store::{
-        hash_password, mask_secret, upsert_pretty_config, AppReleaseRuntimeConfig,
-        AuthCredentialsConfig, ConfigStore, CopyTradeStrategyConfig, ExchangeBinanceConfig,
-        ExchangeOkxConfig, PollingRuntimeConfig, SecurityHttpConfig, KEY_APP_RELEASE,
-        KEY_AUTH_CREDENTIALS, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_OKX,
-        KEY_POLLING, KEY_SECURITY_HTTP,
+        mask_secret, upsert_pretty_config, AppReleaseRuntimeConfig, ConfigStore,
+        CopyTradeStrategyConfig, ExchangeBinanceConfig, ExchangeOkxConfig, PollingRuntimeConfig,
+        SecurityHttpConfig, KEY_APP_RELEASE, KEY_COPYTRADE_STRATEGY, KEY_EXCHANGE_BINANCE,
+        KEY_EXCHANGE_OKX, KEY_POLLING, KEY_SECURITY_HTTP,
     },
     error::AppError,
     models::ResponseEnvelope,
@@ -653,7 +652,7 @@ async fn build_system_config_response(state: &AppState) -> Value {
             "release_url": cfg.app_release_url,
         },
         "auth": {
-            "has_admin_password": state.config.has_admin_password(),
+            "has_trusted_device": state.config.trusted_device().is_some(),
         },
         "r2_boot": {
             "enabled": cfg.r2_enabled(),
@@ -726,12 +725,6 @@ struct SecurityHttpPatch {
 }
 
 #[derive(Deserialize, Default)]
-struct PasswordChangePatch {
-    current_password: Option<String>,
-    new_admin_password: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
 struct SystemConfigUpdateDTO {
     exchange_okx: Option<OkxConfigPatch>,
     exchange_binance: Option<BinanceConfigPatch>,
@@ -739,7 +732,6 @@ struct SystemConfigUpdateDTO {
     security_http: Option<SecurityHttpPatch>,
     polling: Option<PollingSettings>,
     app_release: Option<AppReleaseSettings>,
-    password_change: Option<PasswordChangePatch>,
 }
 
 fn keep_or_replace(current: &str, incoming: Option<&str>) -> String {
@@ -946,47 +938,6 @@ async fn update_system_config(
             *cache = (0, None);
         }
         updated_sections.push(KEY_APP_RELEASE);
-    }
-
-    if let Some(pwd) = payload.password_change {
-        let wants_admin = pwd
-            .new_admin_password
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-
-        if wants_admin {
-            let current = pwd.current_password.as_deref().unwrap_or("").trim();
-            if state.config.verify_login_password(current) != Some(("admin", "admin")) {
-                return Err(AppError::unauthorized(40103, "当前管理员密码验证失败"));
-            }
-            let mut creds = state
-                .config
-                .auth_credentials()
-                .unwrap_or_else(|| AuthCredentialsConfig {
-                    admin_password_hash: hash_password(&before.admin_password).unwrap_or_default(),
-                    admin_password_plain: None,
-                });
-            if let Some(new_admin) = pwd.new_admin_password.as_deref().map(str::trim) {
-                if !new_admin.is_empty() {
-                    if new_admin.len() < 8 {
-                        return Err(AppError::bad_request(42200, "新管理员密码长度至少为 8 位"));
-                    }
-                    creds.admin_password_hash =
-                        hash_password(new_admin).map_err(AppError::Internal)?;
-                }
-            }
-            creds.admin_password_plain = None;
-            upsert_pretty_config(
-                &state.pool,
-                KEY_AUTH_CREDENTIALS,
-                &creds,
-                true,
-                &session.username,
-            )
-            .await?;
-            updated_sections.push(KEY_AUTH_CREDENTIALS);
-        }
     }
 
     state

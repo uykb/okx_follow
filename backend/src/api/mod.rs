@@ -117,6 +117,13 @@ async fn health_check(
 ) -> Json<Value> {
     let cfg = state.config.snapshot();
     let boot_mode = state.config.boot_mode();
+    let pairing_window = state.config.active_pairing_window();
+    let pairing_open = pairing_window.is_some();
+    let pairing_expires_at = pairing_window
+        .as_ref()
+        .and_then(|w| w.expires_at.map(|dt| dt.to_rfc3339()));
+    let has_trusted_device = state.config.trusted_device().is_some();
+    let pairing_mode_env_active = state.config.pairing_mode_env_active();
     let r2_status = state.r2_backup.status().await;
     let release = system::effective_app_release_from_settings(&cfg);
     let server_version = env!("CARGO_PKG_VERSION");
@@ -134,6 +141,10 @@ async fn health_check(
         "msg": "success",
         "status": "ok",
         "boot_mode": boot_mode,
+        "pairing_open": pairing_open,
+        "pairing_expires_at": pairing_expires_at,
+        "has_trusted_device": has_trusted_device,
+        "pairing_mode_env_active": pairing_mode_env_active,
         "server_version": server_version,
         "public_ip": public_ip,
         "min_app_version": release.min_app_version,
@@ -142,6 +153,10 @@ async fn health_check(
         "data": {
             "status": "ok",
             "boot_mode": boot_mode,
+            "pairing_open": pairing_open,
+            "pairing_expires_at": pairing_expires_at,
+            "has_trusted_device": has_trusted_device,
+            "pairing_mode_env_active": pairing_mode_env_active,
             "app": cfg.app_name,
             "env": cfg.app_env,
             "api_version": "1",
@@ -224,7 +239,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(plugins::router())
         .merge(analytics::router())
         .merge(sentinels::router())
-        .merge(auth::audit_router())
+        .merge(auth::device_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,

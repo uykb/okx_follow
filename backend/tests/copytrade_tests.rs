@@ -1375,13 +1375,12 @@ async fn test_copy_rule_engine_filters_sizing_and_close_exemption() {
 async fn test_copy_rules_api_rbac_and_audit_log() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "admin-rules-pass".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&settings.database_url).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "admin-rules-pass").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Admin updates rules -> 200 OK + normalized symbols
     let admin_put = app
@@ -1507,9 +1506,9 @@ async fn test_p1_risk_status_get_and_legacy_put_removed() {
     let pool = create_pool(&db_url).await.unwrap();
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let get_resp = app
         .clone()
@@ -1553,7 +1552,7 @@ async fn test_p1_outbox_dead_retry_and_dismiss() {
     let pool = create_pool(&db_url).await.unwrap();
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let now = Utc::now().to_rfc3339();
     let dead1_id: i64 = sqlx::query_scalar(
@@ -1590,7 +1589,7 @@ async fn test_p1_outbox_dead_retry_and_dismiss() {
     .await
     .unwrap();
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Retrying non-DEAD job returns 404
     let miss = app
@@ -1884,8 +1883,8 @@ async fn test_phase2_per_trader_rules_multiplier_and_reverse_copy() {
     setup_trader_in_db(&pool).await;
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings.clone());
-    let app = build_router(state);
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. PUT per-trader rule: multiplier 20, reverse_copy true, TP 5%, SL 3%
     let put_resp = app
@@ -2121,7 +2120,7 @@ async fn test_phase4_multi_venue_router_and_binance_hedge_mode() {
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Enable Binance Hedge Mode & opposite-only conflict guard coexistence
     let r = app
@@ -2359,7 +2358,7 @@ async fn test_batch3_symbols_and_non_binance_close_route() {
     let pool = create_pool(&db_url).await.unwrap();
     let state = AppState::build(pool.clone(), test_settings(&db_url));
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. Canonical cross-exchange symbol normalizer
     let aliases = okx_sentinel_backend::config_store::default_stock_token_aliases();

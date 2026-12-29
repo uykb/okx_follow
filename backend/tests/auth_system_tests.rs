@@ -11,7 +11,7 @@ async fn test_axum_router_auth_and_endpoints() {
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool, settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. /health public
     let health_resp = app
@@ -34,23 +34,8 @@ async fn test_axum_router_auth_and_endpoints() {
         .unwrap();
     assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Login returns Bearer token
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test_password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_body: Value =
-        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let token = login_body["data"]["token"].as_str().unwrap().to_string();
+    // 3. Hardware-key pairing returns Bearer token
+    let token = login_bearer_device(&app, &state).await;
 
     // 4. Authenticated /api/v1/traders & /api/v1/copytrade/status
     let traders_resp = app
@@ -101,7 +86,7 @@ async fn test_axum_router_auth_and_endpoints() {
 }
 
 #[tokio::test]
-async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
+async fn test_device_auth_lockout_rotate_and_unbind() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
     let settings = test_settings(&db_path);
@@ -109,19 +94,29 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
+    let (token, key) = bind_device_and_login(&app, &state).await;
+    let wrong_key = TestDeviceKey::generate();
 
-    // 1. Brute-force lockout after 5 failed attempts from same IP
+    // 1. Brute-force lockout after 5 failed device-login attempts from same IP
     for _ in 0..5 {
+        let ch = issue_auth_challenge(&app).await;
         let fail_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/auth/login")
+                    .uri("/api/auth/device-login")
                     .header(header::CONTENT_TYPE, "application/json")
                     .header("x-forwarded-for", "10.0.0.99")
-                    .body(Body::from(r#"{"password":"wrong_password"}"#))
+                    .body(Body::from(
+                        json!({
+                            "public_key": wrong_key.public_key_b64,
+                            "challenge": ch,
+                            "signature": wrong_key.sign(&ch),
+                        })
+                        .to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -129,73 +124,141 @@ async fn test_auth_sessions_rbac_lockout_and_audit_logs() {
         assert_eq!(fail_resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // 6th attempt even with correct admin password must be rate-limited (429)
+    // 6th attempt even with valid device key must be rate-limited (429)
     let locked_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/login")
+                .uri("/api/auth/device-login")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("x-forwarded-for", "10.0.0.99")
-                .body(Body::from(r#"{"password":"test_password"}"#))
+                .body(Body::from(
+                    json!({
+                        "public_key": key.public_key_b64,
+                        "challenge": "any",
+                        "signature": "any",
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // 2. Admin login uses Bearer token (no Set-Cookie), logout invalidates session
-    let admin_login = app
+    // 2. Bad signature for pinned key rejected (401)
+    let ch_bad = issue_auth_challenge(&app).await;
+    let bad_sig_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/login")
+                .uri("/api/auth/device-login")
                 .header(header::CONTENT_TYPE, "application/json")
-                .header("x-forwarded-for", "10.0.0.2")
-                .body(Body::from(r#"{"password":"test_password"}"#))
+                .header("x-forwarded-for", "10.0.0.3")
+                .body(Body::from(
+                    json!({
+                        "public_key": key.public_key_b64,
+                        "challenge": ch_bad,
+                        "signature": wrong_key.sign(&ch_bad),
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(admin_login.status(), StatusCode::OK);
-    assert!(admin_login.headers().get(header::SET_COOKIE).is_none());
-    let admin_body: Value =
-        serde_json::from_slice(&admin_login.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let admin_token = admin_body["data"]["token"].as_str().unwrap().to_string();
+    assert_eq!(bad_sig_resp.status(), StatusCode::UNAUTHORIZED);
 
-    let (audit_cnt,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM audit_logs")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(audit_cnt >= 6);
-
-    let logout_resp = app
+    // 3. Valid device-login returns Bearer token (no Set-Cookie)
+    let ch_ok = issue_auth_challenge(&app).await;
+    let ok_login = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/logout")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .uri("/api/auth/device-login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "10.0.0.2")
+                .body(Body::from(
+                    json!({
+                        "public_key": key.public_key_b64,
+                        "challenge": ch_ok,
+                        "signature": key.sign(&ch_ok),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_login.status(), StatusCode::OK);
+    assert!(ok_login.headers().get(header::SET_COOKIE).is_none());
+
+    // 4. Rotate session revokes old token & issues working new token
+    let rot_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/device/rotate")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(logout_resp.status(), StatusCode::OK);
+    assert_eq!(rot_resp.status(), StatusCode::OK);
+    let rot_json: Value =
+        serde_json::from_slice(&rot_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let new_tok = rot_json["data"]["token"].as_str().unwrap().to_string();
 
-    let after_logout = app
+    let old_check = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/traders")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(old_check.status(), StatusCode::UNAUTHORIZED);
+
+    let new_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/device")
+                .header(header::AUTHORIZATION, format!("Bearer {new_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_check.status(), StatusCode::OK);
+
+    // 5. Unbind device deletes key, revokes session, and enters SetupRequired
+    let unbind_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/auth/device")
+                .header(header::AUTHORIZATION, format!("Bearer {new_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbind_resp.status(), StatusCode::OK);
+    assert!(state.config.trusted_device().is_none());
+    assert_eq!(
+        state.config.boot_mode(),
+        okx_sentinel_backend::config_store::BootMode::SetupRequired
+    );
 }
 
 #[tokio::test]
@@ -207,9 +270,9 @@ async fn test_emergency_control_endpoints_rbac_and_audit() {
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Pause copytrade
     let pause_resp = app
@@ -257,8 +320,7 @@ async fn test_emergency_control_endpoints_rbac_and_audit() {
 async fn test_metrics_registry_percentiles_and_summary_api() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "admin-pass-metrics".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&settings.database_url).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
 
@@ -284,8 +346,8 @@ async fn test_metrics_registry_percentiles_and_summary_api() {
     assert_eq!(snap.risk_rejected, 1);
     assert_eq!(snap.okx_poll_errors, 2);
 
-    let app = build_router(state);
-    let token = login_bearer(&app, "admin-pass-metrics").await;
+    let app = build_router(state.clone());
+    let token = login_bearer_device(&app, &state).await;
     let resp = app
         .oneshot(
             Request::builder()
@@ -323,12 +385,11 @@ async fn test_bearer_token_auth_logout_and_capacitor_cors() {
     let mut settings = test_settings(&db_path);
     settings.app_env = "production".to_string();
     settings.allowed_origins = Vec::new();
-    settings.admin_password = "test-admin-password".to_string();
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
     let state = AppState::build(pool, settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. Root endpoint exposes headless API status
     let root_resp = app
@@ -364,25 +425,9 @@ async fn test_bearer_token_auth_logout_and_capacitor_cors() {
         Some("https://localhost")
     );
 
-    // 3. Login returns raw Bearer token + expires_at
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
-    let login_json: Value = serde_json::from_slice(&login_bytes).unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    // 3. Pair device returns raw Bearer token + expires_at + device
+    let (token, _key) = bind_device_and_login(&app, &state).await;
     assert!(!token.is_empty());
-    assert!(login_json["data"]["expires_at"].as_str().is_some());
 
     // 4. Protected route works with Authorization: Bearer only (no Cookie)
     let traders_resp = app
@@ -398,22 +443,22 @@ async fn test_bearer_token_auth_logout_and_capacitor_cors() {
         .unwrap();
     assert_eq!(traders_resp.status(), StatusCode::OK);
 
-    // 5. Logout via Bearer revokes session immediately
-    let logout_resp = app
+    // 5. Rotating session revokes old token immediately
+    let rotate_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/logout")
+                .uri("/api/v1/auth/device/rotate")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(logout_resp.status(), StatusCode::OK);
+    assert_eq!(rotate_resp.status(), StatusCode::OK);
 
-    let after_logout = app
+    let after_rotate = app
         .clone()
         .oneshot(
             Request::builder()
@@ -424,15 +469,14 @@ async fn test_bearer_token_auth_logout_and_capacitor_cors() {
         )
         .await
         .unwrap();
-    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(after_rotate.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
 async fn test_app_notifications_persistence_and_endpoints() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "test-admin-password".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     setup_trader_in_db(&pool).await;
 
@@ -443,23 +487,8 @@ async fn test_app_notifications_persistence_and_endpoints() {
         .await;
     assert!(sent);
 
-    let app = build_router(state);
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
-    let login_json: Value = serde_json::from_slice(&login_bytes).unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    let app = build_router(state.clone());
+    let token = login_bearer_device(&app, &state).await;
 
     // 1. Persisted alert strips HTML and classifies severity/category
     let alerts_resp = app
@@ -598,8 +627,7 @@ async fn test_p0_health_capabilities_and_cors_headers() {
 async fn test_p0_alerts_route_unread_read_ack_and_sse_last_event_id() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "test-admin-password".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     let state = AppState::build(pool, settings);
 
@@ -632,24 +660,8 @@ async fn test_p0_alerts_route_unread_read_ack_and_sse_last_event_id() {
     assert!(a_martin.read_at.is_none());
     assert!(a_martin.acked_at.is_none());
 
-    let app = build_router(state);
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let login_bytes = login_resp.into_body().collect().await.unwrap().to_bytes();
-    let token = serde_json::from_slice::<Value>(&login_bytes).unwrap()["data"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let app = build_router(state.clone());
+    let token = login_bearer_device(&app, &state).await;
 
     // Unread count initially 5
     let list_resp = app
@@ -796,8 +808,7 @@ async fn test_p0_alerts_route_unread_read_ack_and_sse_last_event_id() {
 async fn test_delete_and_clear_app_alerts() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "test-admin-password".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     let state = AppState::build(pool, settings);
 
@@ -806,23 +817,8 @@ async fn test_delete_and_clear_app_alerts() {
     let _a3 = state.notifier.publish_app_alert("risk", "critical", "T3", "B3").await;
     state.notifier.mark_app_alerts_read(Some(a2.id)).await.unwrap();
 
-    let app = build_router(state);
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let login_json: Value =
-        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    let app = build_router(state.clone());
+    let token = login_bearer_device(&app, &state).await;
 
     // Delete single alert
     let del_one = app
@@ -894,30 +890,45 @@ async fn test_delete_and_clear_app_alerts() {
 }
 
 #[tokio::test]
-async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
+async fn test_single_device_replacement_and_legacy_enrollment() {
+    use okx_sentinel_backend::config_store::{
+        generate_pairing_code, upsert_pretty_config, ConfigStore, PairingWindowState,
+        KEY_AUTH_CREDENTIALS,
+    };
+
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let db_path = tmp.path().to_str().unwrap().to_string();
-    let mut settings = test_settings(&db_path);
-    settings.admin_password = "test-admin-password".to_string();
+    let settings = test_settings(&db_path);
     let pool = create_pool(&db_path).await.unwrap();
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
-    // Login #1 via JSON body metadata
-    let r1 = app
+    let (tok_a, key_a) = bind_device_and_login(&app, &state).await;
+
+    let code_b = generate_pairing_code();
+    state.config.open_pairing_window(PairingWindowState {
+        code: code_b.clone(),
+        opened_at: Utc::now(),
+        expires_at: Some(Utc::now() + chrono::Duration::minutes(10)),
+        is_bootstrap: false,
+    });
+    let key_b = TestDeviceKey::generate();
+    let ch_b = issue_auth_challenge(&app).await;
+    let pair_b = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/login")
+                .uri("/api/auth/pair")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "password": "test-admin-password",
-                        "device_name": "MacBook Pro",
-                        "device_id": "dev-mac-1",
-                        "platform": "web",
-                        "app_version": "1.2.3",
+                        "pairing_code": code_b,
+                        "public_key": key_b.public_key_b64,
+                        "challenge": ch_b,
+                        "signature": key_b.sign(&ch_b),
+                        "device_name": "Pixel 9 Pro",
+                        "platform": "android",
                     })
                     .to_string(),
                 ))
@@ -925,217 +936,169 @@ async fn test_p0_multi_device_sessions_revoke_and_logout_all() {
         )
         .await
         .unwrap();
-    let tok1 = serde_json::from_slice::<Value>(
-        &r1.into_body().collect().await.unwrap().to_bytes(),
+    assert_eq!(pair_b.status(), StatusCode::OK);
+    let tok_b = serde_json::from_slice::<Value>(
+        &pair_b.into_body().collect().await.unwrap().to_bytes(),
     )
     .unwrap()["data"]["token"]
         .as_str()
         .unwrap()
         .to_string();
 
-    // Login #2 via X-* header fallback
-    let r2 = app
+    let old_tok_check = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("X-Device-Name", "Pixel 9")
-                .header("X-Device-Id", "dev-and-2")
-                .header("X-App-Platform", "android")
-                .header("X-App-Version", "1.2.4")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .uri("/api/v1/auth/device")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+                .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let tok2 = serde_json::from_slice::<Value>(
-        &r2.into_body().collect().await.unwrap().to_bytes(),
+    assert_eq!(old_tok_check.status(), StatusCode::UNAUTHORIZED);
+
+    let ch_a = issue_auth_challenge(&app).await;
+    let old_key_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/device-login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "public_key": key_a.public_key_b64,
+                        "challenge": ch_a,
+                        "signature": key_a.sign(&ch_a),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_key_login.status(), StatusCode::UNAUTHORIZED);
+
+    assert!(state.config.active_pairing_window().is_none());
+    let new_tok_check = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/device")
+                .header(header::AUTHORIZATION, format!("Bearer {tok_b}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_tok_check.status(), StatusCode::OK);
+
+    // Smooth upgrade from legacy auth.credentials DB
+    let tmp2 = tempfile::tempdir().unwrap();
+    let db_url2 = format!("sqlite://{}", tmp2.path().join("legacy_enroll.db").to_string_lossy());
+    let pool2 = create_pool(&db_url2).await.unwrap();
+    upsert_pretty_config(
+        &pool2,
+        KEY_AUTH_CREDENTIALS,
+        &json!({ "admin_password_hash": "pbkdf2-sha256$210000$abc$def" }),
+        true,
+        "legacy",
     )
-    .unwrap()["data"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    .await
+    .unwrap();
+    let now_str = Utc::now().to_rfc3339();
+    let exp_str = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let raw_legacy_tok = "legacy-active-session-token-123";
+    let tok_hash = okx_sentinel_backend::api::auth::hash_session_token(raw_legacy_tok);
+    let other_hash = okx_sentinel_backend::api::auth::hash_session_token("other-session-token");
+    for h in [&tok_hash, &other_hash] {
+        sqlx::query(
+            "INSERT INTO auth_sessions (token_hash, username, role, created_at, expires_at) VALUES (?1, 'admin', 'admin', ?2, ?3)",
+        )
+        .bind(h)
+        .bind(&now_str)
+        .bind(&exp_str)
+        .execute(&pool2)
+        .await
+        .unwrap();
+    }
 
-    // Login #3 as admin (to test logout-all keeping current)
-    let r3 = app
+    let cfg2 = Arc::new(ConfigStore::from_settings(test_settings(&db_url2)));
+    let report2 = cfg2.hydrate_from_db(&pool2).await.unwrap();
+    assert!(report2.enrollment_required);
+    let state2 = AppState::build_with_config(pool2.clone(), cfg2.clone());
+    let app2 = build_router(state2);
+
+    let me_resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_legacy_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_resp.status(), StatusCode::OK);
+    let me_json: Value =
+        serde_json::from_slice(&me_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(me_json["data"]["enrollment_required"], true);
+
+    let key_c = TestDeviceKey::generate();
+    let ch_c = issue_auth_challenge(&app2).await;
+    let enroll_resp = app2
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/auth/login")
+                .uri("/api/v1/auth/device/enroll")
+                .header(header::AUTHORIZATION, format!("Bearer {raw_legacy_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"password":"test-admin-password"}"#))
+                .body(Body::from(
+                    json!({
+                        "public_key": key_c.public_key_b64,
+                        "challenge": ch_c,
+                        "signature": key_c.sign(&ch_c),
+                        "device_name": "Migrated Phone",
+                    })
+                    .to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
-    let tok3 = serde_json::from_slice::<Value>(
-        &r3.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap()["data"]["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // Admin lists all 3 sessions and verifies metadata + is_current
-    let ls_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ls_resp.status(), StatusCode::OK);
-    let ls_json: Value =
-        serde_json::from_slice(&ls_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let items = ls_json["data"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 3);
-
-    let s1 = items.iter().find(|i| i["device_id"] == "dev-mac-1").unwrap();
-    assert_eq!(s1["device_name"], "MacBook Pro");
-    assert_eq!(s1["platform"], "web");
-    assert_eq!(s1["app_version"], "1.2.3");
-    assert_eq!(s1["is_current"], true);
-    assert!(s1["last_seen_at"].as_str().is_some());
-
-    let s2 = items.iter().find(|i| i["device_id"] == "dev-and-2").unwrap();
-    let s2_id = s2["id"].as_i64().unwrap();
-    assert_eq!(s2["device_name"], "Pixel 9");
-    assert_eq!(s2["platform"], "android");
-    assert_eq!(s2["app_version"], "1.2.4");
-    assert_eq!(s2["is_current"], false);
-
-    // Admin revokes session #2
-    let del_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/auth/sessions/{s2_id}"))
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(del_resp.status(), StatusCode::OK);
-    let del_json: Value =
-        serde_json::from_slice(&del_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(del_json["data"]["revoked"], true);
-    assert_eq!(del_json["data"]["id"], s2_id);
-
-    // tok2 is now invalid
-    let tok2_check = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok2}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok2_check.status(), StatusCode::UNAUTHORIZED);
-
-    // Logout-all keeping current (tok1) revokes tok3 (1 session)
-    let la_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/auth/logout-all")
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"include_current":false}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(la_resp.status(), StatusCode::OK);
-    let la_json: Value =
-        serde_json::from_slice(&la_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(la_json["data"]["revoked_count"], 1);
-
-    // tok3 invalid, tok1 still valid
-    let tok3_check = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok3}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok3_check.status(), StatusCode::UNAUTHORIZED);
-
-    let tok1_check = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok1_check.status(), StatusCode::OK);
-
-    // Logout-all including current revokes tok1
-    let la_all = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/auth/logout-all")
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"include_current":true}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(la_all.status(), StatusCode::OK);
-    let la_all_json: Value =
-        serde_json::from_slice(&la_all.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(la_all_json["data"]["revoked_count"], 1);
-
-    // tok1 now invalid
-    let tok1_after = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/auth/sessions")
-                .header(header::AUTHORIZATION, format!("Bearer {tok1}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tok1_after.status(), StatusCode::UNAUTHORIZED);
-
-    // Audit logs recorded REVOKE_SESSION and LOGOUT_ALL
-    let (revoke_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'REVOKE_SESSION'")
-            .fetch_one(&pool)
-            .await
+    assert_eq!(enroll_resp.status(), StatusCode::OK);
+    let enroll_json: Value =
+        serde_json::from_slice(&enroll_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    let (logout_all_cnt,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM audit_logs WHERE action = 'LOGOUT_ALL'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(revoke_cnt, 1);
-    assert_eq!(logout_all_cnt, 2);
+    assert_eq!(enroll_json["data"]["enrolled"], true);
+    assert!(!cfg2.enrollment_required());
+
+    let legacy_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_configs WHERE key = ?1",
+    )
+    .bind(KEY_AUTH_CREDENTIALS)
+    .fetch_one(&pool2)
+    .await
+    .unwrap();
+    assert_eq!(legacy_cnt, 0);
+
+    let old_legacy_check = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/me")
+                .header(header::AUTHORIZATION, "Bearer other-session-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_legacy_check.status(), StatusCode::UNAUTHORIZED);
+
+    pool2.close().await;
 }
 
 #[tokio::test]
@@ -1156,7 +1119,7 @@ async fn test_p1_health_snapshot_and_diagnostics() {
         .publish_app_alert("system", "info", "Hello", "World")
         .await;
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. /health floors latest_app_version at CARGO_PKG_VERSION
     let health_resp = app
@@ -1326,7 +1289,7 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
     let state = AppState::build(pool.clone(), settings.clone());
     let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // GET defaults
     let get_resp = app
@@ -1484,53 +1447,28 @@ async fn test_p1_settings_alert_prefs_and_test_bypass() {
 }
 
 #[tokio::test]
-async fn test_pbkdf2_hash_verify_and_sql_plain_reset() {
+async fn test_p256_key_decode_fingerprint_and_signature_verify() {
     use okx_sentinel_backend::config_store::{
-        hash_password, upsert_pretty_config, verify_password, AuthCredentialsConfig, ConfigStore,
-        KEY_AUTH_CREDENTIALS,
+        compute_key_fingerprint, decode_p256_public_key, verify_p256_challenge_signature,
     };
 
-    let h = hash_password("StrongPass!2026").unwrap();
-    assert!(h.starts_with("pbkdf2-sha256$"));
-    assert!(verify_password("StrongPass!2026", &h));
-    assert!(!verify_password("WrongPass", &h));
+    let key = TestDeviceKey::generate();
+    let raw_pub = decode_p256_public_key(&key.public_key_b64).expect("valid uncompressed P-256");
+    assert_eq!(raw_pub.len(), 65);
+    assert_eq!(raw_pub[0], 0x04);
 
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let db_url = format!("sqlite://{}", tmp_dir.path().join("pbkdf2.db").to_string_lossy());
-    let pool = create_pool(&db_url).await.unwrap();
-    // Simulate a user opening app.db in DB Browser and setting admin_password_plain
-    let creds = AuthCredentialsConfig {
-        admin_password_hash: h,
-        admin_password_plain: Some("SqlResetPass!99".to_string()),
-    };
-    upsert_pretty_config(&pool, KEY_AUTH_CREDENTIALS, &creds, true, "sqlite_gui")
-        .await
-        .unwrap();
+    let fp = compute_key_fingerprint(&raw_pub);
+    assert_eq!(fp.len(), 19);
+    assert_eq!(fp.matches('-').count(), 3);
 
-    let mut s = test_settings("sqlite::memory:");
-    s.app_env = "production".to_string();
-    let store = ConfigStore::from_settings(s);
-    let report = store.hydrate_from_db(&pool).await.unwrap();
-    assert!(report.password_reset_applied);
-    assert!(report.mutated);
-    assert_eq!(
-        store.verify_login_password("SqlResetPass!99"),
-        Some(("admin", "admin"))
-    );
-    assert_eq!(store.verify_login_password("StrongPass!2026"), None);
-
-    // Verify plaintext field was stripped in SQLite
-    let raw: String = sqlx::query_scalar("SELECT value_json FROM runtime_configs WHERE key = ?1")
-        .bind(KEY_AUTH_CREDENTIALS)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!raw.contains("SqlResetPass!99"));
-    assert!(!raw.contains("admin_password_plain"));
+    let sig = key.sign("challenge-123");
+    assert!(verify_p256_challenge_signature(&key.public_key_b64, "challenge-123", &sig).is_ok());
+    assert!(verify_p256_challenge_signature(&key.public_key_b64, "challenge-wrong", &sig).is_err());
+    assert!(decode_p256_public_key("not-a-valid-key").is_err());
 }
 
 #[tokio::test]
-async fn test_system_config_api_masking_hot_reload_and_password_change() {
+async fn test_system_config_api_masking_and_hot_reload() {
     use okx_sentinel_backend::config_store::ConfigStore;
 
     let tmp_dir = tempfile::tempdir().unwrap();
@@ -1538,8 +1476,6 @@ async fn test_system_config_api_masking_hot_reload_and_password_change() {
     let pool = create_pool(&db_url).await.unwrap();
     let mut s = test_settings(&db_url);
     s.app_env = "production".to_string();
-    s.env_admin_password_explicit = true;
-    s.admin_password = "OldAdminPassword1".to_string();
     s.binance_api_key.clear();
     s.binance_secret_key.clear();
 
@@ -1550,27 +1486,8 @@ async fn test_system_config_api_masking_hot_reload_and_password_change() {
     assert!(!state.binance.has_credentials());
     let app = build_router(state.clone());
 
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "password": "OldAdminPassword1" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_json: Value =
-        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    let token = login_bearer_device(&app, &state).await;
 
-    // Update Binance keys, multiplier, and admin password live
     let put_resp = app
         .clone()
         .oneshot(
@@ -1589,10 +1506,6 @@ async fn test_system_config_api_masking_hot_reload_and_password_change() {
                             "enabled": true,
                             "target_trader_codes": ["TRADER_LIVE"],
                             "notional_multiplier": 15.5
-                        },
-                        "password_change": {
-                            "current_password": "OldAdminPassword1",
-                            "new_admin_password": "NewAdminPassword2"
                         }
                     })
                     .to_string(),
@@ -1608,14 +1521,13 @@ async fn test_system_config_api_masking_hot_reload_and_password_change() {
         put_json["data"]["exchange_binance"]["api_key_masked"],
         "BN_H••••7890"
     );
+    assert_eq!(put_json["data"]["auth"]["has_trusted_device"], true);
     assert!(!put_json.to_string().contains("BN_HOT_SECRET_XYZ"));
 
-    // Hot-reload took effect immediately without restart!
     assert!(state.binance.has_credentials());
     assert_eq!(state.config.snapshot().binance_notional_multiplier, 15.5);
     assert!(state.copytrade.is_trader_target("TRADER_LIVE"));
 
-    // GET never leaks secret values
     let get_resp = app
         .clone()
         .oneshot(
@@ -1639,40 +1551,6 @@ async fn test_system_config_api_masking_hot_reload_and_password_change() {
     )
     .unwrap();
     assert!(!get_txt.contains("BN_HOT_SECRET_XYZ"));
-    assert!(!get_txt.contains("NewAdminPassword2"));
-    assert!(!get_txt.contains("pbkdf2-sha256"));
-
-    // Old password fails, new password succeeds
-    let old_login = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "password": "OldAdminPassword1" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
-
-    let new_login = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "password": "NewAdminPassword2" }).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(new_login.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -1734,10 +1612,9 @@ async fn test_flexible_bool_query_params_accept_1_and_true() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let db_url = format!("sqlite://{}", tmp_dir.path().join("flexbool.db").to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
-    let mut s = test_settings(&db_url);
-    s.admin_password = "flex-test-pass".to_string();
+    let s = test_settings(&db_url);
     let state = AppState::build(pool.clone(), s);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // /health?refresh_ip=1 must NOT return 400
     let h1 = app
@@ -1765,24 +1642,8 @@ async fn test_flexible_bool_query_params_accept_1_and_true() {
         .unwrap();
     assert_eq!(h2.status(), StatusCode::OK);
 
-    // Login and verify /api/v1/system/app-update?force=1 does NOT return 400
-    let login_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "password": "flex-test-pass" }).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_json: Value =
-        serde_json::from_slice(&login_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    let token = login_json["data"]["token"].as_str().unwrap().to_string();
+    // Bind device and verify /api/v1/system/app-update?force=1 does NOT return 400
+    let token = login_bearer_device(&app, &state).await;
 
     let upd_resp = app
         .oneshot(
@@ -1802,21 +1663,19 @@ async fn test_flexible_bool_query_params_accept_1_and_true() {
 #[tokio::test]
 async fn test_legacy_v03_runtime_configs_deserialize_compat() {
     use okx_sentinel_backend::config_store::{
-        hash_password, ConfigStore, KEY_AUTH_CREDENTIALS, KEY_COPYTRADE_STRATEGY,
-        KEY_SECURITY_HTTP,
+        BootMode, ConfigStore, KEY_AUTH_CREDENTIALS, KEY_COPYTRADE_STRATEGY, KEY_SECURITY_HTTP,
     };
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let db_url = format!("sqlite://{}", tmp_dir.path().join("legacy_v03.db").to_string_lossy());
     let pool = create_pool(&db_url).await.unwrap();
     let now = Utc::now().to_rfc3339();
-    let admin_hash = hash_password("LegacyAdmin!2026").unwrap();
 
     let legacy_rows = [
         (
             KEY_AUTH_CREDENTIALS,
             json!({
-                "admin_password_hash": admin_hash,
+                "admin_password_hash": "pbkdf2-sha256$210000$legacy$hash",
                 "viewer_password_hash": "legacy_ignored_hash",
                 "viewer_password_plain": null
             })
@@ -1859,11 +1718,10 @@ async fn test_legacy_v03_runtime_configs_deserialize_compat() {
     let mut s = test_settings("sqlite::memory:");
     s.app_env = "production".to_string();
     let store = ConfigStore::from_settings(s);
-    store.hydrate_from_db(&pool).await.unwrap();
-    assert_eq!(
-        store.verify_login_password("LegacyAdmin!2026"),
-        Some(("admin", "admin"))
-    );
+    let report = store.hydrate_from_db(&pool).await.unwrap();
+    assert_eq!(report.boot_mode, Some(BootMode::Ready));
+    assert!(report.enrollment_required);
+    assert!(store.enrollment_required());
     assert!(store.snapshot().binance_copy_trade_enabled);
     assert_eq!(store.snapshot().session_ttl_days, 7);
     pool.close().await;
@@ -1901,8 +1759,8 @@ async fn test_phase1_3d_risk_guards_and_plugins_api() {
     setup_trader_in_db(&pool).await;
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. GET /api/v1/plugins lists built-in plugins
     let list_resp = app
@@ -2110,7 +1968,7 @@ async fn test_phase3_webhook_hmac_and_secret_signal_dispatch() {
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let body_str = r#"{"source":"tradingview","action":"BUY","symbol":"ETHUSDT.P","price":2000,"signal_id":"tv_001"}"#;
 
@@ -2285,8 +2143,8 @@ async fn test_phase3_analytics_overview_and_6d_trader_scoring() {
 
     let settings = test_settings(&db_url);
     let state = AppState::build(pool.clone(), settings);
-    let app = build_router(state);
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     let ov_resp = app
         .clone()
@@ -2366,7 +2224,7 @@ async fn test_phase4_price_alerts_and_funding_radar() {
     settings.binance_futures_base_url = format!("http://{addr}");
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Create price alert (ABOVE 94000 on BTCUSDT)
     let create_resp = app
@@ -2476,7 +2334,7 @@ async fn test_batch1_core_plugins_copytrade_targets_and_hl_pos() {
     let pool = create_pool(&db_url).await.unwrap();
     let state = AppState::build(pool.clone(), test_settings(&db_url));
     let app = build_router(state.clone());
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // 1. GET /api/v1/plugins marks core modules and omits dead strategy descriptors
     let list_p = app
@@ -2665,7 +2523,7 @@ async fn test_shutdown_token_closes_alerts_sse_and_drains_martin_slots() {
     let state = AppState::build(pool.clone(), settings);
     let app = build_router(state.clone());
 
-    let admin_tok = login_bearer(&app, "test_password").await;
+    let admin_tok = login_bearer_device(&app, &state).await;
 
     // Spawn Martin slot background tasks under shutdown_token
     state

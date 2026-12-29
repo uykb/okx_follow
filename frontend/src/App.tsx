@@ -11,7 +11,7 @@ import {
 } from "react-router-dom";
 import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App as CapApp } from "@capacitor/app";
-import { Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
+import { AlertTriangle, Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { handleBackStack } from "@/lib/backStack";
 import { useStateDeltaSync } from "@/lib/useStateDeltaSync";
@@ -135,7 +135,9 @@ function OfflineBanner({
 
 function AuthGuard() {
   const location = useLocation();
+  const qc = useQueryClient();
   const hasToken = Boolean(getStoredAuthToken());
+  const enrolledRef = useRef(false);
   const { data, error, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ["auth", "me"],
     queryFn: api.checkAuth,
@@ -146,6 +148,22 @@ function AuthGuard() {
     staleTime: 60_000,
     refetchOnReconnect: true,
   });
+
+  useEffect(() => {
+    if (!data?.authenticated || !data?.enrollment_required || enrolledRef.current) {
+      return;
+    }
+    enrolledRef.current = true;
+    api
+      .enrollCurrentDevice()
+      .then(() => {
+        emitIsland({ message: "已自动升级为硬件密钥认证", tone: "success" });
+        void qc.invalidateQueries({ queryKey: ["auth", "me"] });
+      })
+      .catch(() => {
+        enrolledRef.current = false;
+      });
+  }, [data?.authenticated, data?.enrollment_required, qc]);
 
   if (isLoading) {
     // If we have a native token and cached data, keep UI responsive instead of blanking out
@@ -209,6 +227,14 @@ function AuthGuard() {
 
   return (
     <>
+      {data.pairing_mode_env_active && (
+        <div className="mb-3 sm:mb-4 rounded-xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/95 dark:bg-amber-500/12 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200 shadow-xs">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span className="font-semibold">
+            检测到服务端 PAIRING_MODE 仍开启，配对完成后请及时移除
+          </span>
+        </div>
+      )}
       <StateDeltaSyncMount />
       <Outlet />
     </>
