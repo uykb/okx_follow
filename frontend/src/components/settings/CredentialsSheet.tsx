@@ -139,7 +139,6 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
       open={open}
       onClose={onClose}
       title="交易所凭证与密码"
-      subtitle="保存后即时热生效，留空字段保持原值"
       maxWidthClass="sm:max-w-lg"
       disabled={updateSystemConfigMutation.isPending}
       footer={

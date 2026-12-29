@@ -115,11 +115,6 @@ export function DiagnosticsSheet({
         onClose();
       }}
       title="系统诊断与 R2 备份"
-      subtitle={
-        diagnostics?.r2_backup?.enabled
-          ? `R2 已同步 ${diagnostics.r2_backup.sync_count} 次`
-          : "查看运行状态、数据库计数与云端快照"
-      }
       maxWidthClass="sm:max-w-lg"
       disabled={manualBackupMutation.isPending || rollbackMutation.isPending}
     >

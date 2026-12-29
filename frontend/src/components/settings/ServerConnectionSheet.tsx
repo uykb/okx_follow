@@ -43,7 +43,6 @@ export function ServerConnectionSheet({
       open={open}
       onClose={onClose}
       title="服务器连接"
-      subtitle="配置 Koyeb 或自托管后端服务地址（Web 同域可留空）"
       disabled={savingServer}
       footer={
         <div className="flex items-center justify-end gap-2">

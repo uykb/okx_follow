@@ -22,8 +22,9 @@ import {
 import { api, buildApiUrl } from "@/lib/api";
 import {
   SettingsGroup,
+  SettingsIconToggleItem,
   SettingsRow,
-  SettingsToggleRow,
+  SettingsSplitRow,
 } from "@/components/settings/SettingsList";
 import {
   ServerConnectionSheet,
@@ -486,7 +487,7 @@ export function SettingsPage() {
     ? updateStatusText
     : hasUpdate
     ? `发现新版本 v${latestAppVersion}${assetSizeMiB ? ` · ${assetSizeMiB}` : ""}`
-    : `当前已是最新版本 v${localVersion}`;
+    : null;
 
   const alertsBadge = native ? (
     <span
@@ -504,9 +505,7 @@ export function SettingsPage() {
           : "待白名单"
         : "已停止"}
     </span>
-  ) : (
-    <span className="text-[10px] text-gray-400">规则配置</span>
-  );
+  ) : undefined;
 
   return (
     <div className="space-y-4 max-w-3xl mx-auto">
@@ -515,7 +514,7 @@ export function SettingsPage() {
         <SettingsRow
           icon={<Server className="w-4 h-4" />}
           title="服务器连接"
-          subtitle={serverUrl || "Web 同域默认连接"}
+          subtitle={serverUrl || undefined}
           badge={
             health?.status ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076] text-[10px] font-mono font-semibold">
@@ -533,7 +532,6 @@ export function SettingsPage() {
         <SettingsRow
           icon={<KeyRound className="w-4 h-4" />}
           title="交易所凭证与密码"
-          subtitle="OKX 只读 / 币安合约 / 管理员密码"
           onClick={() => setActiveSheet("credentials")}
         />
       </SettingsGroup>
@@ -543,32 +541,32 @@ export function SettingsPage() {
         <SettingsRow
           icon={<Bell className="w-4 h-4" />}
           title="提醒与免打扰"
-          subtitle="后台守护、静音分类与夜间免打扰"
           badge={alertsBadge}
           onClick={() => setActiveSheet("alerts")}
         />
-        <SettingsToggleRow
-          icon={<Fingerprint className="w-4 h-4" />}
-          title="生物识别应用锁"
-          subtitle={!native ? "仅 Android App" : !securityPrefs.biometricAvailable ? "当前设备不可用" : "启动与敏感操作验证"}
-          checked={securityPrefs.biometricEnabled}
-          disabled={!native || !securityPrefs.biometricAvailable}
-          onChange={() => void handleToggleBiometric()}
-          ariaLabel="切换生物识别应用锁"
-        />
-        <SettingsToggleRow
-          icon={<EyeOff className="w-4 h-4" />}
-          title="隐私防截屏保护"
-          subtitle={!native ? "仅 Android App" : "防止截屏与多任务预览泄露"}
-          checked={securityPrefs.privacyScreenEnabled}
-          disabled={!native}
-          onChange={() => void handleTogglePrivacy()}
-          ariaLabel="切换隐私防截屏保护"
-        />
+        <SettingsSplitRow>
+          <SettingsIconToggleItem
+            icon={<Fingerprint className="w-4 h-4" />}
+            title="生物识别应用锁"
+            subtitle={!native ? "仅 Android" : !securityPrefs.biometricAvailable ? "不可用" : undefined}
+            checked={securityPrefs.biometricEnabled}
+            disabled={!native || !securityPrefs.biometricAvailable}
+            onChange={() => void handleToggleBiometric()}
+            ariaLabel="切换生物识别应用锁"
+          />
+          <SettingsIconToggleItem
+            icon={<EyeOff className="w-4 h-4" />}
+            title="隐私防截屏保护"
+            subtitle={!native ? "仅 Android" : undefined}
+            checked={securityPrefs.privacyScreenEnabled}
+            disabled={!native}
+            onChange={() => void handleTogglePrivacy()}
+            ariaLabel="切换隐私防截屏保护"
+          />
+        </SettingsSplitRow>
         <SettingsRow
           icon={<Smartphone className="w-4 h-4" />}
           title="已登录设备"
-          subtitle="查看活跃会话与远程下线"
           onClick={() => setActiveSheet("sessions")}
         />
       </SettingsGroup>
@@ -578,7 +576,6 @@ export function SettingsPage() {
         <SettingsRow
           icon={<Database className="w-4 h-4" />}
           title="系统诊断与 R2 备份"
-          subtitle="运行状态、云端快照与本机日志导出"
           badge={
             capabilities?.r2_enabled !== undefined ? (
               <span className="text-[10px] font-mono text-gray-400">
@@ -591,7 +588,6 @@ export function SettingsPage() {
         <SettingsRow
           icon={<Puzzle className="w-4 h-4" />}
           title="扩展模块"
-          subtitle="外部信号、市场哨兵与多通道执行"
           onClick={() => setActiveSheet("plugins")}
         />
       </SettingsGroup>
@@ -642,15 +638,17 @@ export function SettingsPage() {
                     v{hasUpdate ? latestAppVersion : localVersion} • {deviceAbi}
                   </span>
                 </div>
-                <div
-                  className={`text-[11px] leading-snug ${
-                    isUpdateError
-                      ? "text-[#e11d48] dark:text-[#f6465d]"
-                      : "text-gray-500 dark:text-gray-400"
-                  }`}
-                >
-                  {versionSubtitle}
-                </div>
+                {versionSubtitle && (
+                  <div
+                    className={`text-[11px] leading-snug ${
+                      isUpdateError
+                        ? "text-[#e11d48] dark:text-[#f6465d]"
+                        : "text-gray-500 dark:text-gray-400"
+                    }`}
+                  >
+                    {versionSubtitle}
+                  </div>
+                )}
               </div>
 
               {showDownloadAction ? (

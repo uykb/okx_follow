@@ -65,9 +65,7 @@ export function PluginsSheet({ open, onClose }: PluginsSheetProps) {
       onClose={onClose}
       title="扩展模块"
       subtitle={
-        visiblePlugins.length > 0
-          ? `已启用 ${enabledCount} / ${visiblePlugins.length} 个扩展`
-          : "管理外部信号、市场哨兵与多通道执行插件"
+        visiblePlugins.length > 0 ? `已启用 ${enabledCount} / ${visiblePlugins.length}` : undefined
       }
       maxWidthClass="sm:max-w-lg"
     >

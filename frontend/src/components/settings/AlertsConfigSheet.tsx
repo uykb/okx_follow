@@ -103,7 +103,6 @@ export function AlertsConfigSheet({
       open={open}
       onClose={onClose}
       title="提醒与免打扰"
-      subtitle="管理本机后台守护与服务器推送规则"
       maxWidthClass="sm:max-w-lg"
       disabled={updateSettingsMutation.isPending}
       footer={
@@ -262,7 +261,7 @@ export function AlertsConfigSheet({
 
           <div className="space-y-1.5">
             <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
-              分类静音标签（点击切换）
+              分类静音
             </span>
             <div className="flex flex-wrap gap-1.5">
               {ALERT_CATEGORIES.map((cat) => {
