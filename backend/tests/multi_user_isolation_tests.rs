@@ -657,51 +657,112 @@ async fn test_per_user_isolation_webhooks_quotas_and_retention_pruning() {
         serde_json::from_slice(&b_rules.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(b_rules_json["data"]["direction_filter"], "SHORT_ONLY");
 
-    // 2. Martin slot isolation & quota enforcement
-    let m1 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/martin/slots")
-                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "symbol": "SOLUSDT" }).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(m1.status(), StatusCode::CREATED);
+    // 2. Martin endpoints & martin_conflict plugin are strictly owner-only
+    for (method, uri, body) in [
+        ("GET", "/api/v1/martin/slots", None),
+        ("POST", "/api/v1/martin/slots", Some(json!({ "symbol": "SOLUSDT" }))),
+        ("GET", "/api/v1/martin/state", None),
+        ("POST", "/api/v1/martin/pause", None),
+        ("POST", "/api/v1/martin/resume", None),
+        ("POST", "/api/v1/martin/backtest", Some(json!({}))),
+        ("GET", "/api/v1/martin/klines", None),
+        ("POST", "/api/v1/martin/emergency-close", None),
+    ] {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"));
+        let req_body = if let Some(b) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(b.to_string())
+        } else {
+            Body::empty()
+        };
+        let resp = app.clone().oneshot(builder.body(req_body).unwrap()).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "member must receive 403 for {method} {uri}"
+        );
+    }
 
-    let m2 = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/martin/slots")
-                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "symbol": "ETHUSDT" }).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(m2.status(), StatusCode::BAD_REQUEST);
+    for uri in ["/api/v1/martin/state", "/api/v1/martin/slots"] {
+        let owner_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner_resp.status(), StatusCode::OK, "owner should access {uri}");
+    }
 
-    let b_martin = app
+    let member_plugins = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/martin/slots")
+                .uri("/api/v1/me/plugins")
                 .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    let b_martin_json: Value =
-        serde_json::from_slice(&b_martin.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(b_martin_json["data"].as_array().unwrap().len(), 0);
+    assert_eq!(member_plugins.status(), StatusCode::OK);
+    let member_plugins_json: Value =
+        serde_json::from_slice(&member_plugins.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        !member_plugins_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "risk.martin_conflict"),
+        "member /api/v1/me/plugins must exclude risk.martin_conflict"
+    );
+
+    let member_mc_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/plugins/risk.martin_conflict")
+                .header(header::AUTHORIZATION, format!("Bearer {bob_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "enabled": false }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(member_mc_put.status(), StatusCode::FORBIDDEN);
+
+    let owner_plugins = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/me/plugins")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_plugins.status(), StatusCode::OK);
+    let owner_plugins_json: Value =
+        serde_json::from_slice(&owner_plugins.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        owner_plugins_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "risk.martin_conflict"),
+        "owner /api/v1/me/plugins must still include risk.martin_conflict"
+    );
 
     // 3. Per-user webhook routes alert exclusively to Alice
     let wh_rot = app
@@ -792,6 +853,10 @@ async fn test_per_user_isolation_webhooks_quotas_and_retention_pruning() {
     assert!(snap_json["data"]["metrics"]["ws_connected"].is_boolean());
     assert_eq!(snap_json["data"]["metrics"]["okx_poll_errors"], 0);
 
+    assert_eq!(snap_json["data"]["martin"]["running"], false);
+    assert_eq!(snap_json["data"]["martin"]["paused"], true);
+    assert_eq!(snap_json["data"]["martin"]["symbol"], "");
+
     let ms_resp = app
         .clone()
         .oneshot(
@@ -803,17 +868,7 @@ async fn test_per_user_isolation_webhooks_quotas_and_retention_pruning() {
         )
         .await
         .unwrap();
-    assert_eq!(ms_resp.status(), StatusCode::OK);
-    let ms_json: Value =
-        serde_json::from_slice(&ms_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(ms_json["data"]["balance"].is_number());
-    assert!(ms_json["data"]["equity"].is_number());
-    assert!(ms_json["data"]["open_orders"].is_array());
-    assert!(ms_json["data"]["fills"].is_array());
-    assert!(ms_json["data"]["alerts"].is_array());
-    assert!(ms_json["data"]["position"]["unrealized_pct"].is_number());
-    assert!(ms_json["data"]["grid"]["placed"].is_boolean());
-    assert!(ms_json["data"]["updated_at"].is_number());
+    assert_eq!(ms_resp.status(), StatusCode::FORBIDDEN);
 
     // 5. Per-user retention pruning: Owner 105 -> 100, Alice 5 -> 5
     let now_str = chrono::Utc::now().to_rfc3339();

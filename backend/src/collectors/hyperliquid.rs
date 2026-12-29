@@ -355,12 +355,11 @@ pub struct HyperliquidAdapter {
 
 impl HyperliquidAdapter {
     pub fn new(plugins: Arc<PluginRegistry>) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .user_agent("CoinSent-Hyperliquid/1.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = crate::net::build_ipv4_http_client(|b| {
+            b.connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .user_agent("CoinSent-Hyperliquid/1.0")
+        });
         Self {
             http,
             plugins,

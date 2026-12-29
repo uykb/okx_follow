@@ -12,7 +12,7 @@ pub mod system;
 pub mod traders;
 pub mod webhooks;
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Query, State},
@@ -82,8 +82,8 @@ pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> 
     let mut resolved: Option<String> = None;
     for endpoint in [
         "https://api.ipify.org",
+        "https://ipv4.icanhazip.com",
         "https://ifconfig.me/ip",
-        "https://icanhazip.com",
     ] {
         if let Ok(resp) = state
             .http_client
@@ -95,7 +95,7 @@ pub async fn resolve_server_public_ip(state: &AppState, force_refresh: bool) -> 
             if resp.status().is_success() {
                 if let Ok(text) = resp.text().await {
                     let trimmed = text.trim();
-                    if trimmed.parse::<IpAddr>().is_ok() {
+                    if trimmed.parse::<Ipv4Addr>().is_ok() {
                         resolved = Some(trimmed.to_string());
                         break;
                     }
@@ -300,6 +300,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(system::owner_router())
         .merge(plugins::owner_router())
         .merge(admin::router())
+        .merge(martin::router())
         .route_layer(middleware::from_fn(auth::require_owner));
 
     let protected_v1 = Router::new()
@@ -307,7 +308,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(positions::router())
         .merge(notifications::router())
         .merge(copytrade::router())
-        .merge(martin::router())
         .merge(system::user_router())
         .merge(me::router())
         .merge(owner_v1)

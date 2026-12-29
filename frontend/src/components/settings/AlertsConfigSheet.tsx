@@ -20,6 +20,7 @@ interface AlertsConfigSheetProps {
   open: boolean;
   onClose: () => void;
   native: boolean;
+  isOwner?: boolean;
   alertsEnabled: boolean;
   alertStatus: AlertServiceStatus | null;
   onToggleNativeAlerts: () => void;
@@ -30,6 +31,7 @@ export function AlertsConfigSheet({
   open,
   onClose,
   native,
+  isOwner = false,
   alertsEnabled,
   alertStatus,
   onToggleNativeAlerts,
@@ -264,7 +266,7 @@ export function AlertsConfigSheet({
               分类静音
             </span>
             <div className="flex flex-wrap gap-1.5">
-              {ALERT_CATEGORIES.map((cat) => {
+              {ALERT_CATEGORIES.filter((cat) => isOwner || cat.key !== "martin").map((cat) => {
                 const muted = alertPrefsForm.muted_categories.includes(cat.key);
                 return (
                   <button

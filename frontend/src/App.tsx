@@ -13,7 +13,11 @@ import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-q
 import { App as CapApp } from "@capacitor/app";
 import { AlertTriangle, Fingerprint, RefreshCw, ShieldCheck, WifiOff } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { shouldShowGlobalPauseBanner, shouldShowPairingBanner } from "@/lib/role";
+import {
+  canAccessMartin,
+  shouldShowGlobalPauseBanner,
+  shouldShowPairingBanner,
+} from "@/lib/role";
 import { handleBackStack } from "@/lib/backStack";
 import { useStateDeltaSync } from "@/lib/useStateDeltaSync";
 import { formatGMT8Time } from "@/lib/date";
@@ -543,6 +547,24 @@ function NativeLifecycleBridge() {
   return null;
 }
 
+function OwnerOnlyGuard() {
+  const { data, isLoading } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+  });
+
+  if (isLoading) {
+    return null;
+  }
+
+  if (!canAccessMartin(data)) {
+    return <Navigate to="/" replace />;
+  }
+
+  return <Outlet />;
+}
+
 function AppRoutesShell() {
   const location = useLocation();
   const isLogin = location.pathname === "/login";
@@ -578,7 +600,9 @@ function AppRoutesShell() {
               <Route path="/copytrade" element={<CopyTradePage />} />
               <Route path="/alerts" element={<AlertsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
-              <Route path="/martin" element={<MartinPage />} />
+              <Route element={<OwnerOnlyGuard />}>
+                <Route path="/martin" element={<MartinPage />} />
+              </Route>
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

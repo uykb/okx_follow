@@ -576,12 +576,11 @@ pub struct BinanceLeadAdapter {
 
 impl BinanceLeadAdapter {
     pub fn new(pool: SqlitePool, plugins: Arc<PluginRegistry>) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = crate::net::build_ipv4_http_client(|b| {
+            b.connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        });
         Self {
             pool,
             http,

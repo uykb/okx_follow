@@ -1247,7 +1247,7 @@ async fn me(
         let dn: String = r.get("display_name");
         let q = json!({
             "max_traders": r.try_get::<Option<i64>, _>("quota_max_traders").ok().flatten().unwrap_or(defaults.max_traders),
-            "max_martin_slots": r.try_get::<Option<i64>, _>("quota_max_martin_slots").ok().flatten().unwrap_or(defaults.max_martin_slots),
+            "max_martin_slots": if is_owner { r.try_get::<Option<i64>, _>("quota_max_martin_slots").ok().flatten().unwrap_or(defaults.max_martin_slots) } else { 0 },
             "max_price_alerts": r.try_get::<Option<i64>, _>("quota_max_price_alerts").ok().flatten().unwrap_or(defaults.max_price_alerts),
             "max_devices": r.try_get::<Option<i64>, _>("quota_max_devices").ok().flatten().unwrap_or(defaults.max_devices),
         });
@@ -1257,7 +1257,7 @@ async fn me(
             session.username.clone(),
             json!({
                 "max_traders": defaults.max_traders,
-                "max_martin_slots": defaults.max_martin_slots,
+                "max_martin_slots": if is_owner { defaults.max_martin_slots } else { 0 },
                 "max_price_alerts": defaults.max_price_alerts,
                 "max_devices": defaults.max_devices,
             }),

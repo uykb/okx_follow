@@ -122,10 +122,12 @@ async fn build_user_card(
     .flatten()
     .unwrap_or(false);
 
+    let role: String = r.get("role");
+    let is_owner_row = matches!(role.as_str(), "owner" | "admin");
     Ok(Some(json!({
         "id": r.get::<String, _>("id"),
         "display_name": r.get::<String, _>("display_name"),
-        "role": r.get::<String, _>("role"),
+        "role": role,
         "status": r.get::<String, _>("status"),
         "created_at": r.get::<String, _>("created_at"),
         "updated_at": r.get::<String, _>("updated_at"),
@@ -136,7 +138,7 @@ async fn build_user_card(
             "max_price_alerts": qp,
             "max_devices": qd,
             "effective_max_traders": qt.unwrap_or(defaults.max_traders),
-            "effective_max_martin_slots": qm.unwrap_or(defaults.max_martin_slots),
+            "effective_max_martin_slots": if is_owner_row { qm.unwrap_or(defaults.max_martin_slots) } else { 0 },
             "effective_max_price_alerts": qp.unwrap_or(defaults.max_price_alerts),
             "effective_max_devices": qd.unwrap_or(defaults.max_devices),
         },
@@ -144,7 +146,7 @@ async fn build_user_card(
             "active_devices": active_devices,
             "trader_subscriptions": trader_subscriptions,
             "active_copy_positions": active_copy_positions,
-            "active_martin_slots": active_martin_slots,
+            "active_martin_slots": if is_owner_row { active_martin_slots } else { 0 },
             "unread_error_alerts": unread_error_alerts,
             "copytrade_paused": copytrade_paused,
         }

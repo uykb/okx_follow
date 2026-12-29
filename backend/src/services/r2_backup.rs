@@ -237,10 +237,7 @@ fn current_amz_date() -> String {
 }
 
 fn build_http_client(timeout_secs: u64) -> Client {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    crate::net::build_ipv4_http_client(|b| b.timeout(Duration::from_secs(timeout_secs)))
 }
 
 /// Restore SQLite snapshot from Cloudflare R2 when local database file is missing or empty.

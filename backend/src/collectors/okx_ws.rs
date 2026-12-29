@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
 use tokio::sync::{Notify, RwLock};
 use tokio::time::{interval, sleep, timeout, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -317,7 +317,7 @@ impl OkxWsClient {
 
             let ws_url = cfg.okx_ws_url.clone();
             tracing::info!(ws_url = %ws_url, "Connecting to OKX Public WebSocket");
-            match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
+            match timeout(Duration::from_secs(12), crate::net::connect_ws_ipv4(&ws_url)).await {
                 Ok(Ok((ws_stream, _))) => {
                     *self.connected.write().await = true;
                     backoff_sec = 1;

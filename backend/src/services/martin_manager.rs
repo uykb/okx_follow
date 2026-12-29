@@ -97,9 +97,9 @@ impl MartinSlotManager {
     pub async fn load_and_spawn_slots(&self, cancel: CancellationToken) {
         *self.root_cancel.write().await = Some(cancel.clone());
 
-        // Hydrate custom config for default slot if present
+        // Hydrate custom config for default slot if present (owner-only)
         if let Ok(Some(row)) = sqlx::query(
-            "SELECT config_json FROM martin_slots WHERE slot_id = 'default' LIMIT 1",
+            "SELECT config_json FROM martin_slots WHERE slot_id = 'default' AND (user_id = 'owner' OR user_id = 'default') LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await
@@ -115,7 +115,7 @@ impl MartinSlotManager {
         *self.default_handle.lock().await = Some(self.default_slot.spawn_background(cancel.clone()));
 
         let rows = sqlx::query(
-            "SELECT slot_id, symbol, config_json FROM martin_slots WHERE slot_id != 'default' ORDER BY created_at ASC",
+            "SELECT slot_id, symbol, config_json FROM martin_slots WHERE slot_id != 'default' AND (user_id = 'owner' OR user_id = 'default') ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await

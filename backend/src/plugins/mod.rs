@@ -77,6 +77,10 @@ pub fn plugin_scope(plugin_id: &str) -> &'static str {
     }
 }
 
+pub fn is_owner_only_plugin(plugin_id: &str) -> bool {
+    plugin_scope(plugin_id) == "platform" || plugin_id == "risk.martin_conflict"
+}
+
 pub fn mask_plugin_config(cfg: Value) -> Value {
     match cfg {
         Value::Object(mut map) => {
@@ -939,7 +943,11 @@ impl PluginRegistry {
         let defaults = self.defaults.read().unwrap();
         let mut list: Vec<PluginView> = metas
             .values()
-            .filter(|m| plugin_scope(&m.id) == "user")
+            .filter(|m| {
+                plugin_scope(&m.id) == "user"
+                    && (user_id == crate::config_store::OWNER_USER_ID
+                        || !is_owner_only_plugin(&m.id))
+            })
             .map(|m| {
                 let st = user_map.get(&m.id).or_else(|| {
                     if user_id == crate::config_store::OWNER_USER_ID {

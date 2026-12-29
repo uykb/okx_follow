@@ -1,6 +1,7 @@
 import { Link, useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { canAccessMartin } from "@/lib/role";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { useTheme } from "@/lib/theme";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -74,12 +75,21 @@ export function NavBar() {
     enabled: !isLogin,
   });
 
+  const { data: meData } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+    retry: false,
+    enabled: !isLogin,
+  });
+  const showMartin = canAccessMartin(meData);
+
   const { data: martinState } = useQuery({
     queryKey: ["martinState"],
     queryFn: () => api.getMartinState(),
     staleTime: 10000,
     retry: false,
-    enabled: !isLogin,
+    enabled: !isLogin && showMartin,
   });
 
   const { data: alertsData } = useQuery({
@@ -98,11 +108,12 @@ export function NavBar() {
       { href: "/", matchPaths: ["/"] },
       { href: "/positions", matchPaths: ["/positions", "/traders", "/logs", "/analytics", "/signals"] },
       { href: "/copytrade", matchPaths: ["/copytrade"] },
-      { href: "/martin", matchPaths: ["/martin"] },
+      ...(showMartin ? [{ href: "/martin", matchPaths: ["/martin"] }] : []),
     ].find((item) => item.matchPaths.includes(location.pathname))?.href ?? "";
 
-  const desktopSpring = useSpringIndicator<HTMLElement>(activeNavHref);
-  const mobileSpring = useSpringIndicator<HTMLElement>(activeNavHref);
+  const navLayoutKey = showMartin ? 4 : 3;
+  const desktopSpring = useSpringIndicator<HTMLElement>(activeNavHref, navLayoutKey);
+  const mobileSpring = useSpringIndicator<HTMLElement>(activeNavHref, navLayoutKey);
 
   if (isLogin) {
     return null;
@@ -157,14 +168,18 @@ export function NavBar() {
       matchPaths: ["/copytrade"],
       dot: copytradeDot,
     },
-    {
-      href: "/martin",
-      desktopLabel: "马丁策略",
-      mobileLabel: "马丁",
-      icon: Grid3x3,
-      matchPaths: ["/martin"],
-      dot: martinDot,
-    },
+    ...(showMartin
+      ? [
+          {
+            href: "/martin",
+            desktopLabel: "马丁策略",
+            mobileLabel: "马丁",
+            icon: Grid3x3,
+            matchPaths: ["/martin"],
+            dot: martinDot,
+          },
+        ]
+      : []),
   ];
 
   const isItemActive = (paths: string[]) => paths.includes(location.pathname);
@@ -326,7 +341,9 @@ export function NavBar() {
         <nav
           ref={mobileSpring.containerRef}
           aria-label="主导航"
-          className="relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid grid-cols-4 gap-0.5"
+          className={`relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid ${
+            showMartin ? "grid-cols-4" : "grid-cols-3"
+          } gap-0.5`}
         >
           {mobileSpring.ready && (
             <span

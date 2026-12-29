@@ -9,6 +9,10 @@ export function canViewOwnerSettings(me?: AuthMeResponse | null): boolean {
   return isOwnerUser(me);
 }
 
+export function canAccessMartin(me?: AuthMeResponse | null): boolean {
+  return isOwnerUser(me);
+}
+
 export function shouldShowPairingBanner(me?: AuthMeResponse | null): boolean {
   return isOwnerUser(me) && Boolean(me?.pairing_mode_env_active);
 }

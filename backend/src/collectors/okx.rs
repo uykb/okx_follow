@@ -301,12 +301,11 @@ impl OKXExchangeAdapter {
 
     pub fn with_config(config: Arc<crate::config_store::ConfigStore>) -> Self {
         let cfg = config.snapshot();
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = crate::net::build_ipv4_http_client(|b| {
+            b.connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(12))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        });
 
         let initial_aliases = cfg.okx_orbit_aliases.clone();
 

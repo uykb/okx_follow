@@ -7,7 +7,10 @@ interface IndicatorMetrics {
   height: number;
 }
 
-export function useSpringIndicator<T extends HTMLElement>(activeKey: string | number) {
+export function useSpringIndicator<T extends HTMLElement>(
+  activeKey: string | number,
+  layoutKey?: string | number
+) {
   const containerRef = useRef<T | null>(null);
   const itemRefs = useRef<Map<string | number, HTMLElement>>(new Map());
   const hasMeasuredRef = useRef(false);
@@ -57,7 +60,7 @@ export function useSpringIndicator<T extends HTMLElement>(activeKey: string | nu
       hasMeasuredRef.current = true;
       requestAnimationFrame(() => setAnimate(true));
     }
-  }, [activeKey]);
+  }, [activeKey, layoutKey]);
 
   useLayoutEffect(() => {
     measure();

@@ -812,6 +812,7 @@ export function SettingsPage() {
         open={activeSheet === "alerts"}
         onClose={() => setActiveSheet(null)}
         native={native}
+        isOwner={isOwner}
         alertsEnabled={alertsEnabled}
         alertStatus={alertStatus}
         onToggleNativeAlerts={() => void handleToggleNativeAlerts()}

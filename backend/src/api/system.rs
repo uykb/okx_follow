@@ -314,38 +314,15 @@ async fn get_app_snapshot(
             "unrealized_pnl": martin_snap.position.unrealized_pnl,
         })
     } else {
-        let slot_row = sqlx::query(
-            "SELECT symbol, paused, cycle_id FROM martin_slots WHERE user_id = ?1 ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(&session.user_id)
-        .fetch_optional(&state.pool)
-        .await
-        .ok()
-        .flatten();
-        if let Some(r) = slot_row {
-            let paused: bool = r.try_get("paused").unwrap_or(true);
-            let sym: String = r.try_get("symbol").unwrap_or_default();
-            let cycle_id: i64 = r.try_get("cycle_id").unwrap_or(0);
-            json!({
-                "running": !paused,
-                "paused": paused,
-                "cycle_count": cycle_id,
-                "symbol": sym,
-                "filled_levels": 0,
-                "max_levels": 0,
-                "unrealized_pnl": 0.0,
-            })
-        } else {
-            json!({
-                "running": false,
-                "paused": true,
-                "cycle_count": 0,
-                "symbol": "",
-                "filled_levels": 0,
-                "max_levels": 0,
-                "unrealized_pnl": 0.0,
-            })
-        }
+        json!({
+            "running": false,
+            "paused": true,
+            "cycle_count": 0,
+            "symbol": "",
+            "filled_levels": 0,
+            "max_levels": 0,
+            "unrealized_pnl": 0.0,
+        })
     };
 
     let pending_outbox_count: i64 = sqlx::query_scalar(

@@ -7,6 +7,7 @@ pub mod db;
 pub mod error;
 pub mod lifecycle;
 pub mod models;
+pub mod net;
 pub mod plugins;
 pub mod scheduler;
 pub mod services;
@@ -160,11 +161,10 @@ impl AppState {
             .with_user_stream(user_stream.clone())
             .with_state_delta_tx(state_delta_tx.clone()),
         );
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .user_agent("CoinSent-Backend/1.0")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http_client = crate::net::build_ipv4_http_client(|b| {
+            b.connect_timeout(std::time::Duration::from_secs(5))
+                .user_agent("CoinSent-Backend/1.0")
+        });
 
         let r2_backup = Arc::new(
             R2BackupService::with_config(pool.clone(), config.clone(), Some(notifier.clone()))

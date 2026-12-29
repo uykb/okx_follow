@@ -15,6 +15,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { canAccessMartin } from "@/lib/role";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { formatGMT8DateTime } from "@/lib/date";
 import { AppAlertItem } from "@/types";
@@ -102,6 +103,14 @@ export function AlertsPage() {
   const [paCond, setPaCond] = useState<"ABOVE" | "BELOW">("ABOVE");
   const [paPrice, setPaPrice] = useState("");
   const [paNote, setPaNote] = useState("");
+
+  const { data: meData } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const showMartin = canAccessMartin(meData);
 
   const { data: allPriceAlerts = [], isFetching: fetchingPa, refetch: refetchPa } = useQuery({
     queryKey: ["priceAlerts", "all"],
@@ -339,7 +348,7 @@ export function AlertsPage() {
         <>
       {/* Category Filter Chips */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {CATEGORY_CHIPS.map((chip) => {
+        {CATEGORY_CHIPS.filter((chip) => showMartin || chip.key !== "martin").map((chip) => {
           const count =
             chip.key === "all"
               ? unreadCount

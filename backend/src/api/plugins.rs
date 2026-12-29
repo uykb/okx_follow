@@ -50,8 +50,8 @@ async fn update_plugin(
     Json(payload): Json<PluginUpdateDTO>,
 ) -> Result<Json<ResponseEnvelope<PluginView>>, AppError> {
     let scope = crate::plugins::plugin_scope(&plugin_id);
-    if !session.is_owner() && scope == "platform" {
-        return Err(AppError::forbidden("仅主管理员可修改平台级插件"));
+    if !session.is_owner() && crate::plugins::is_owner_only_plugin(&plugin_id) {
+        return Err(AppError::forbidden("该模块仅限主管理员使用"));
     }
 
     let before = state

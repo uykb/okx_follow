@@ -260,12 +260,11 @@ impl BinanceFuturesClient {
     }
 
     pub fn with_config(config: Arc<ConfigStore>) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .user_agent("OKX-CopyTrader/2.0")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = crate::net::build_ipv4_http_client(|b| {
+            b.timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .user_agent("OKX-CopyTrader/2.0")
+        });
 
         Self {
             config,

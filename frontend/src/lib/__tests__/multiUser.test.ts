@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  canAccessMartin,
   canViewOwnerSettings,
   isOwnerUser,
   resolveInitialLoginMode,
@@ -16,6 +17,10 @@ describe("multi-user role & banner helpers", () => {
     expect(isOwnerUser(null)).toBe(false);
     expect(canViewOwnerSettings({ authenticated: true, is_owner: true })).toBe(true);
     expect(canViewOwnerSettings({ authenticated: true, is_owner: false })).toBe(false);
+    expect(canAccessMartin({ authenticated: true, is_owner: true })).toBe(true);
+    expect(canAccessMartin({ authenticated: true, role: "owner" })).toBe(true);
+    expect(canAccessMartin({ authenticated: true, is_owner: false, role: "member" })).toBe(false);
+    expect(canAccessMartin(null)).toBe(false);
   });
 
   it("shows PAIRING_MODE banner strictly for owner", () => {

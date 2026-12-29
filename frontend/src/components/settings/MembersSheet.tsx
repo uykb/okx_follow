@@ -36,7 +36,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [newName, setNewName] = useState("");
   const [newQuotaTraders, setNewQuotaTraders] = useState("");
-  const [newQuotaMartin, setNewQuotaMartin] = useState("");
   const [newQuotaAlerts, setNewQuotaAlerts] = useState("");
   const [newQuotaDevices, setNewQuotaDevices] = useState("");
   const [issuedCode, setIssuedCode] = useState<{
@@ -46,7 +45,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
 
   // Per-expanded-member quota edit drafts
   const [qTraders, setQTraders] = useState("");
-  const [qMartin, setQMartin] = useState("");
   const [qAlerts, setQAlerts] = useState("");
   const [qDevices, setQDevices] = useState("");
   const [confirmAction, setConfirmAction] = useState<"suspend" | "delete" | null>(null);
@@ -68,7 +66,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
       api.createAdminMember({
         display_name: newName.trim(),
         quota_max_traders: parseOptionalInt(newQuotaTraders),
-        quota_max_martin_slots: parseOptionalInt(newQuotaMartin),
         quota_max_price_alerts: parseOptionalInt(newQuotaAlerts),
         quota_max_devices: parseOptionalInt(newQuotaDevices),
       }),
@@ -83,7 +80,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
       });
       setNewName("");
       setNewQuotaTraders("");
-      setNewQuotaMartin("");
       setNewQuotaAlerts("");
       setNewQuotaDevices("");
       setShowCreateForm(false);
@@ -99,7 +95,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
     mutationFn: (userId: string) =>
       api.updateAdminMember(userId, {
         quota_max_traders: parseOptionalInt(qTraders),
-        quota_max_martin_slots: parseOptionalInt(qMartin),
         quota_max_price_alerts: parseOptionalInt(qAlerts),
         quota_max_devices: parseOptionalInt(qDevices),
       }),
@@ -184,7 +179,6 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
     }
     setExpandedId(u.id);
     setQTraders(u.quotas.max_traders != null ? String(u.quotas.max_traders) : "");
-    setQMartin(u.quotas.max_martin_slots != null ? String(u.quotas.max_martin_slots) : "");
     setQAlerts(u.quotas.max_price_alerts != null ? String(u.quotas.max_price_alerts) : "");
     setQDevices(u.quotas.max_devices != null ? String(u.quotas.max_devices) : "");
   };
@@ -249,21 +243,13 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
               placeholder="成员显示名称 *"
               className="w-full px-3 py-2 rounded-lg border border-surface-border bg-surface text-xs text-gray-900 dark:text-white"
             />
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <input
                 type="number"
                 min={1}
                 value={newQuotaTraders}
                 onChange={(e) => setNewQuotaTraders(e.target.value)}
-                placeholder={`交易员上限 (${defaults?.max_traders ?? 20})`}
-                className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
-              />
-              <input
-                type="number"
-                min={1}
-                value={newQuotaMartin}
-                onChange={(e) => setNewQuotaMartin(e.target.value)}
-                placeholder={`马丁槽位 (${defaults?.max_martin_slots ?? 5})`}
+                placeholder={`交易员 (${defaults?.max_traders ?? 20})`}
                 className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
               />
               <input
@@ -271,7 +257,7 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
                 min={1}
                 value={newQuotaAlerts}
                 onChange={(e) => setNewQuotaAlerts(e.target.value)}
-                placeholder={`价格警报 (${defaults?.max_price_alerts ?? 50})`}
+                placeholder={`警报 (${defaults?.max_price_alerts ?? 50})`}
                 className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
               />
               <input
@@ -279,7 +265,7 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
                 min={1}
                 value={newQuotaDevices}
                 onChange={(e) => setNewQuotaDevices(e.target.value)}
-                placeholder={`设备上限 (${defaults?.max_devices ?? 5})`}
+                placeholder={`设备 (${defaults?.max_devices ?? 5})`}
                 className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
               />
             </div>
@@ -337,7 +323,7 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
                         <span>设备 {u.summary.active_devices}/{u.quotas.effective_max_devices}</span>
                         <span>订阅 {u.summary.trader_subscriptions}/{u.quotas.effective_max_traders}</span>
                         <span>跟单持仓 {u.summary.active_copy_positions}</span>
-                        <span>马丁 {u.summary.active_martin_slots}</span>
+                        {isOwnerRow && <span>马丁 {u.summary.active_martin_slots}</span>}
                         {u.summary.unread_error_alerts > 0 && (
                           <span className="text-[#e11d48] dark:text-[#f6465d]">
                             异常告警 {u.summary.unread_error_alerts}
@@ -360,21 +346,13 @@ export function MembersSheet({ open, onClose }: MembersSheetProps) {
                         <div className="text-[11px] font-semibold text-gray-500 dark:text-gray-400">
                           配额覆盖（留空用全局默认）
                         </div>
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className="grid grid-cols-3 gap-2">
                           <input
                             type="number"
                             min={1}
                             value={qTraders}
                             onChange={(e) => setQTraders(e.target.value)}
                             placeholder={`交易员 (${defaults?.max_traders ?? 20})`}
-                            className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
-                          />
-                          <input
-                            type="number"
-                            min={1}
-                            value={qMartin}
-                            onChange={(e) => setQMartin(e.target.value)}
-                            placeholder={`马丁 (${defaults?.max_martin_slots ?? 5})`}
                             className="px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-xs font-mono text-gray-900 dark:text-white"
                           />
                           <input

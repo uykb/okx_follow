@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { canAccessMartin } from "@/lib/role";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import {
   ArrowDownRight,
@@ -41,10 +42,19 @@ export function DashboardPage() {
     staleTime: 30_000,
   });
 
+  const { data: meData } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const showMartin = canAccessMartin(meData);
+
   const { data: martinSlots = [] } = useQuery({
     queryKey: ["martinSlots"],
     queryFn: api.getMartinSlots,
     refetchInterval: snapshotInterval,
+    enabled: showMartin,
   });
 
   const traders = tradersData?.items || [];
@@ -67,7 +77,11 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-4 md:space-y-6">
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+      <div
+        className={`grid gap-3 md:gap-4 ${
+          showMartin ? "grid-cols-2 lg:grid-cols-4" : "grid-cols-2 sm:grid-cols-3"
+        }`}
+      >
         <Link
           to="/traders"
           className="group bg-surface px-4 py-3.5 rounded-2xl border border-surface-border shadow-sm hover:shadow-md hover:border-gray-400 dark:hover:border-gray-600 transition-all flex items-center justify-between gap-3"
@@ -122,7 +136,9 @@ export function DashboardPage() {
 
         <Link
           to="/copytrade"
-          className="group bg-surface px-4 py-3.5 rounded-2xl border border-surface-border shadow-sm hover:shadow-md hover:border-gray-400 dark:hover:border-gray-600 transition-all flex items-center justify-between gap-3"
+          className={`group bg-surface px-4 py-3.5 rounded-2xl border border-surface-border shadow-sm hover:shadow-md hover:border-gray-400 dark:hover:border-gray-600 transition-all flex items-center justify-between gap-3 ${
+            showMartin ? "" : "col-span-2 sm:col-span-1"
+          }`}
         >
           <div className="flex items-center gap-3 min-w-0">
             <span className="w-10 h-10 rounded-xl bg-[#eafaf3] dark:bg-[#00c076]/15 flex items-center justify-center shrink-0">
@@ -165,6 +181,7 @@ export function DashboardPage() {
           <ChevronRight className="hidden sm:block w-4 h-4 text-gray-300 dark:text-gray-600 group-hover:text-gray-600 dark:group-hover:text-gray-300 group-hover:translate-x-0.5 transition-all shrink-0" />
         </Link>
 
+        {showMartin && (
         <Link
           to="/martin"
           className="group bg-surface px-4 py-3.5 rounded-2xl border border-surface-border shadow-sm hover:shadow-md hover:border-gray-400 dark:hover:border-gray-600 transition-all flex items-center justify-between gap-3"
@@ -234,6 +251,7 @@ export function DashboardPage() {
             </span>
           ) : null}
         </Link>
+        )}
       </div>
 
       {metricsSnap && (

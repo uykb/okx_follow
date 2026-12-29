@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
 use tokio::time::{interval, sleep, timeout};
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
+use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::{collectors::binance::BinanceApi, config_store::BootMode};
@@ -212,7 +212,7 @@ impl BinanceUserStreamHub {
                         hub.connected.store(false, Ordering::Relaxed);
                         break;
                     }
-                    res = timeout(Duration::from_secs(12), connect_async(&ws_url)) => res,
+                    res = timeout(Duration::from_secs(12), crate::net::connect_ws_ipv4(&ws_url)) => res,
                 };
                 match connect_res {
                     Ok(Ok((ws_stream, _))) => {
@@ -365,7 +365,7 @@ pub fn spawn_binance_user_stream_with_reload(
 
             let connect_res = tokio::select! {
                 _ = cancel.cancelled() => break,
-                res = timeout(Duration::from_secs(12), connect_async(&ws_url)) => res,
+                res = timeout(Duration::from_secs(12), crate::net::connect_ws_ipv4(&ws_url)) => res,
             };
             match connect_res {
                 Ok(Ok((ws_stream, _))) => {
@@ -563,7 +563,7 @@ pub fn spawn_binance_kline_proxy_for_base(
                 break;
             }
 
-            match timeout(Duration::from_secs(12), connect_async(&ws_url)).await {
+            match timeout(Duration::from_secs(12), crate::net::connect_ws_ipv4(&ws_url)).await {
                 Ok(Ok((ws_stream, _))) => {
                     backoff_sec = 2;
                     let (mut write, mut read) = ws_stream.split();
