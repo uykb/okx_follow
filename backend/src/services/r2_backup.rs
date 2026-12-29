@@ -823,6 +823,8 @@ pub async fn compute_tier1_fingerprint(pool: &SqlitePool) -> Result<String, sqlx
     Ok(hex::encode(hasher.finalize()))
 }
 
+const R2_WRITER_TAG: &str = "coinsent-backend";
+
 pub struct R2BackupService {
     pool: SqlitePool,
     config: Arc<ConfigStore>,
@@ -830,6 +832,7 @@ pub struct R2BackupService {
     plugins: Option<Arc<PluginRegistry>>,
     db_path: String,
     client: Client,
+    boot_instant: Instant,
     sync_lock: Mutex<()>,
     state: RwLock<SyncState>,
     notify: Notify,
@@ -862,6 +865,7 @@ impl R2BackupService {
             plugins: None,
             db_path,
             client: build_http_client(15),
+            boot_instant: Instant::now(),
             sync_lock: Mutex::new(()),
             state: RwLock::new(initial_state),
             notify: Notify::new(),
@@ -924,6 +928,43 @@ impl R2BackupService {
         }
     }
 
+    async fn head_remote_metadata(&self, cfg: &Settings, url: &Url) -> Option<(String, bool)> {
+        let empty_sha = sha256_hex(&[]);
+        let amz_date = current_amz_date();
+        let headers = build_sigv4_headers(
+            "HEAD",
+            url,
+            &cfg.r2_region,
+            &cfg.r2_access_key_id,
+            &cfg.r2_secret_access_key,
+            &empty_sha,
+            &[],
+            &amz_date,
+        )
+        .ok()?;
+        let resp = self.client.head(url.clone()).headers(headers).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let etag = normalize_strong_etag(resp.headers())?;
+        let writer_matches = resp
+            .headers()
+            .get("x-amz-meta-writer")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim() == R2_WRITER_TAG)
+            .unwrap_or(false);
+        let sha_looks_backend = resp
+            .headers()
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| {
+                let t = s.trim();
+                t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .unwrap_or(false);
+        Some((etag, writer_matches || sha_looks_backend))
+    }
+
     pub async fn sync_if_needed(&self, force: bool, reason: &str) -> Result<bool, String> {
         if !self.is_enabled() {
             return Ok(false);
@@ -941,7 +982,7 @@ impl R2BackupService {
             .await
             .map_err(|e| format!("Failed to compute Tier-1 fingerprint: {e}"))?;
 
-        let (needs_upload, last_sha, current_etag, conflict_active) = {
+        let (needs_upload, last_sha, mut current_etag, conflict_active, sync_count) = {
             let st = self.state.read().await;
             let fp_changed = st.last_uploaded_fp.as_deref() != Some(tier1_fp.as_str());
             let stale = st
@@ -953,6 +994,7 @@ impl R2BackupService {
                 st.last_snapshot_sha256.clone(),
                 st.last_etag.clone(),
                 st.conflict_detected,
+                st.status.sync_count,
             )
         };
 
@@ -1016,12 +1058,14 @@ impl R2BackupService {
 
         let mut last_err = String::new();
         let backoffs_ms = [500u64, 1500u64];
+        let mut rolling_etag_refreshed = false;
 
         for attempt in 0..3usize {
             let amz_date = current_amz_date();
             let mut extra: Vec<(&str, &str)> = vec![
                 ("content-type", "application/x-sqlite3"),
                 ("x-amz-meta-sha256", snapshot_sha.as_str()),
+                ("x-amz-meta-writer", R2_WRITER_TAG),
             ];
             if !is_manual_force {
                 if let Some(ref etag) = current_etag {
@@ -1124,6 +1168,33 @@ impl R2BackupService {
                     return Ok(true);
                 }
                 Ok(resp) if resp.status() == StatusCode::PRECONDITION_FAILED => {
+                    if !is_manual_force
+                        && !rolling_etag_refreshed
+                        && sync_count == 0
+                        && self.boot_instant.elapsed() <= Duration::from_secs(120)
+                    {
+                        if let Some((remote_etag, is_backend_writer)) =
+                            self.head_remote_metadata(&cfg, &url).await
+                        {
+                            if is_backend_writer
+                                && current_etag.as_deref() != Some(remote_etag.as_str())
+                            {
+                                tracing::info!(
+                                    old_etag = ?current_etag,
+                                    new_etag = %remote_etag,
+                                    reason = %reason,
+                                    "Refreshed R2 ETag after rolling-deploy overlap; retrying conditional PUT"
+                                );
+                                rolling_etag_refreshed = true;
+                                current_etag = Some(remote_etag.clone());
+                                let mut st = self.state.write().await;
+                                st.last_etag = Some(remote_etag.clone());
+                                st.status.remote_etag = Some(remote_etag);
+                                continue;
+                            }
+                        }
+                    }
+
                     let msg = "检测到 R2 数据库存在外部修改冲突 (HTTP 412)，已停止自动覆写以保护您的手工修改；请重启容器加载最新库，或在设置页手动强制覆盖".to_string();
                     {
                         let mut st = self.state.write().await;
@@ -1383,6 +1454,7 @@ impl R2BackupService {
         let extra = vec![
             ("content-type", "application/x-sqlite3"),
             ("x-amz-meta-sha256", raw_sha.as_str()),
+            ("x-amz-meta-writer", R2_WRITER_TAG),
         ];
         let mut put_headers = build_sigv4_headers(
             "PUT",

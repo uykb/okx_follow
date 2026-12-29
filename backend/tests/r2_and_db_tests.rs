@@ -1993,3 +1993,185 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_r2_rolling_deploy_boot_overlap_recovers_while_external_412_still_halts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        body::Bytes,
+        extract::{Path as AxumPath, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+        Router,
+    };
+    use okx_sentinel_backend::{
+        config_store::{upsert_pretty_config, ConfigStore},
+        services::{
+            notifier::AppNotifier,
+            r2_backup::{restore_if_missing, R2BackupService, RestoreOutcome},
+        },
+    };
+    use tokio::sync::RwLock;
+
+    #[derive(Clone, Default)]
+    struct OverlapS3 {
+        #[allow(clippy::type_complexity)]
+        objects: Arc<RwLock<HashMap<String, (Vec<u8>, String, Option<String>, Option<String>)>>>,
+        seq: Arc<AtomicUsize>,
+    }
+
+    async fn mock_put(
+        AxumState(st): AxumState<OverlapS3>,
+        AxumPath(key): AxumPath<String>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap) {
+        let mut guard = st.objects.write().await;
+        if let Some(if_match) = headers.get("if-match").and_then(|v| v.to_str().ok()) {
+            let current_etag = guard.get(&key).map(|(_, e, _, _)| e.as_str());
+            if current_etag != Some(if_match) {
+                return (StatusCode::PRECONDITION_FAILED, HeaderMap::new());
+            }
+        }
+        let n = st.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let etag = format!("\"etag-{n}\"");
+        let sha = headers
+            .get("x-amz-meta-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let writer = headers
+            .get("x-amz-meta-writer")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        guard.insert(key, (body.to_vec(), etag.clone(), sha, writer));
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert("etag", etag.parse().unwrap());
+        (StatusCode::OK, resp_h)
+    }
+
+    async fn mock_get(
+        AxumState(st): AxumState<OverlapS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let guard = st.objects.read().await;
+        match guard.get(&key) {
+            Some((bytes, etag, sha, writer)) => {
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                if let Some(s) = sha {
+                    h.insert("x-amz-meta-sha256", s.parse().unwrap());
+                }
+                if let Some(w) = writer {
+                    h.insert("x-amz-meta-writer", w.parse().unwrap());
+                }
+                (StatusCode::OK, h, bytes.clone())
+            }
+            None => (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+        }
+    }
+
+    async fn mock_head(
+        AxumState(st): AxumState<OverlapS3>,
+        AxumPath(key): AxumPath<String>,
+    ) -> (StatusCode, HeaderMap) {
+        let (code, h, _) = mock_get(AxumState(st), AxumPath(key)).await;
+        (code, h)
+    }
+
+    let mock_s3 = OverlapS3::default();
+    let app = Router::new()
+        .route("/*key", put(mock_put).get(mock_get).head(mock_head))
+        .with_state(mock_s3.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_a = tmp_dir.path().join("inst_a.db");
+    let db_a_url = format!("sqlite://{}", db_a.to_string_lossy());
+    let mut s_a = test_settings(&db_a_url);
+    s_a.r2_endpoint = format!("http://{addr}");
+    s_a.r2_bucket = "bucket".to_string();
+    s_a.r2_access_key_id = "ak".to_string();
+    s_a.r2_secret_access_key = "sk".to_string();
+    s_a.r2_object_key = "okx-sentinel/app.db".to_string();
+
+    let pool_a = create_pool(&db_a_url).await.unwrap();
+    let cfg_a = Arc::new(ConfigStore::from_settings(s_a.clone()));
+    let r2_a = R2BackupService::with_config(pool_a.clone(), cfg_a, Some(Arc::new(AppNotifier::default())));
+    assert!(r2_a.sync_if_needed(true, "seed").await.unwrap());
+    let etag1 = r2_a.status().await.remote_etag.unwrap();
+    assert_eq!(etag1, "\"etag-1\"");
+
+    // Instance B restores etag-1 on boot (simulating Koyeb rolling deploy)
+    let db_b = tmp_dir.path().join("inst_b.db");
+    let db_b_path = db_b.to_string_lossy().to_string();
+    let db_b_url = format!("sqlite://{db_b_path}");
+    let mut s_b = s_a.clone();
+    s_b.database_url = db_b_url.clone();
+    let etag_restored = match restore_if_missing(&s_b, &db_b_path).await {
+        RestoreOutcome::Restored { etag, .. } => etag,
+        other => panic!("expected Restored for instance B, got {other:?}"),
+    };
+    assert_eq!(etag_restored.as_deref(), Some("\"etag-1\""));
+
+    let pool_b = create_pool(&db_b_url).await.unwrap();
+    let cfg_b = Arc::new(ConfigStore::from_settings(s_b.clone()));
+    let r2_b = R2BackupService::with_config(pool_b.clone(), cfg_b, Some(Arc::new(AppNotifier::default())));
+    r2_b.mark_restored_on_boot(true).await;
+    r2_b.set_remote_etag(etag_restored).await;
+    r2_b.seed_initial_fingerprint().await;
+
+    // Old container A performs a shutdown upload -> R2 moves to etag-2 with backend writer metadata
+    upsert_pretty_config(&pool_a, "test.key", &json!({ "v": 2 }), false, "shutdown")
+        .await
+        .unwrap();
+    assert!(r2_a.sync_if_needed(false, "shutdown").await.unwrap());
+    assert_eq!(r2_a.status().await.remote_etag.as_deref(), Some("\"etag-2\""));
+
+    // Case A: Instance B's first poll sees 412, verifies backend writer via HEAD, refreshes ETag once & succeeds
+    upsert_pretty_config(&pool_b, "test.key", &json!({ "v": 3 }), false, "b_poll")
+        .await
+        .unwrap();
+    assert!(r2_b.sync_if_needed(false, "poll").await.unwrap());
+    let st_b = r2_b.status().await;
+    assert!(!st_b.conflict_detected);
+    assert_eq!(st_b.remote_etag.as_deref(), Some("\"etag-3\""));
+
+    // Case B: External manual overwrite (no backend writer / sha256 metadata) MUST still halt with 412
+    {
+        let mut guard = mock_s3.objects.write().await;
+        guard.insert(
+            "bucket/okx-sentinel/app.db".to_string(),
+            (vec![1u8; 4096], "\"external-etag\"".to_string(), None, None),
+        );
+    }
+    upsert_pretty_config(&pool_b, "test.key", &json!({ "v": 4 }), false, "b_after_ext")
+        .await
+        .unwrap();
+    let err = r2_b.sync_if_needed(false, "poll").await.unwrap_err();
+    assert!(err.contains("412"), "expected 412 error, got: {err}");
+    assert!(r2_b.status().await.conflict_detected);
+
+    // Case C: Even on a freshly booted instance (sync_count == 0), external manual overwrite MUST halt with 412
+    let db_c = tmp_dir.path().join("inst_c.db");
+    let db_c_url = format!("sqlite://{}", db_c.to_string_lossy());
+    let mut s_c = s_a.clone();
+    s_c.database_url = db_c_url.clone();
+    let pool_c = create_pool(&db_c_url).await.unwrap();
+    let cfg_c = Arc::new(ConfigStore::from_settings(s_c));
+    let r2_c = R2BackupService::with_config(pool_c.clone(), cfg_c, Some(Arc::new(AppNotifier::default())));
+    r2_c.set_remote_etag(Some("\"etag-3\"".to_string())).await;
+    upsert_pretty_config(&pool_c, "test.key", &json!({ "v": 5 }), false, "c_poll")
+        .await
+        .unwrap();
+    let err_c = r2_c.sync_if_needed(false, "poll").await.unwrap_err();
+    assert!(err_c.contains("412"), "expected 412 error on fresh boot for external edit, got: {err_c}");
+    assert!(r2_c.status().await.conflict_detected);
+
+    pool_a.close().await;
+    pool_b.close().await;
+    pool_c.close().await;
+}
