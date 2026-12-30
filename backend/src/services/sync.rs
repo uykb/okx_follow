@@ -563,7 +563,167 @@ impl SyncService {
 
         let mut persisted_events: Vec<PositionEvent> = Vec::new();
         let mut dedup_fallback_closes: Vec<PositionEvent> = Vec::new();
-        let now_str = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now_str = now_dt.to_rfc3339();
+        let now_ms = now_dt.timestamp_millis();
+
+        let mut closed_enrichments: HashMap<String, (String, String)> = HashMap::new();
+        if !closed_sub_pos_ids.is_empty() {
+            let bn_closed_history = if exchange_lc == "binance_lead" {
+                match &self.binance_lead {
+                    Some(bn_lead) => {
+                        bn_lead
+                            .get_or_fetch_position_history(&trader.unique_code, true)
+                            .await
+                    }
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+
+            for closed_id in &closed_sub_pos_ids {
+                let Some(orig) = previous_open.get(closed_id) else {
+                    continue;
+                };
+                let mut prev = orig.clone();
+                prev.updated_at = now_dt;
+                prev.sub_pos_status = "closed".to_string();
+
+                let matched_bn = if exchange_lc == "binance_lead" {
+                    crate::collectors::binance_lead::match_closed_position(&prev, &bn_closed_history)
+                } else {
+                    None
+                };
+
+                if let Some(matched) = matched_bn {
+                    crate::collectors::binance_lead::apply_closed_history_to_position(
+                        &mut prev, matched,
+                    );
+                } else {
+                    if exchange_lc == "hyperliquid" {
+                        crate::collectors::hyperliquid::normalize_hl_raw_data(&mut prev.raw_data);
+                    }
+                    let has_pnl = ["upl", "pnl"].iter().any(|k| {
+                        prev.raw_data
+                            .get(*k)
+                            .map(|v| {
+                                !v.is_null()
+                                    && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !has_pnl {
+                        let okx_inst =
+                            crate::services::sentinels::symbol_to_okx_inst_id(&prev.inst_id);
+                        if let Some(px) = self
+                            .okx_ws
+                            .get_price(&okx_inst)
+                            .await
+                            .filter(|p| *p > rust_decimal::Decimal::ZERO)
+                        {
+                            use std::str::FromStr;
+                            let qty = prev
+                                .raw_data
+                                .get("pos")
+                                .or_else(|| prev.raw_data.get("subPos"))
+                                .and_then(|v| {
+                                    if let Some(s) = v.as_str() {
+                                        rust_decimal::Decimal::from_str(s.trim()).ok()
+                                    } else if v.is_number() {
+                                        rust_decimal::Decimal::from_str(&v.to_string()).ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .map(|d| d.abs())
+                                .unwrap_or(rust_decimal::Decimal::ZERO);
+                            let open_px = prev.open_avg_px;
+                            let lev = if prev.leverage > rust_decimal::Decimal::ZERO {
+                                prev.leverage
+                            } else {
+                                rust_decimal::Decimal::ONE
+                            };
+                            let notional = qty * px;
+                            let margin = if lev > rust_decimal::Decimal::ZERO {
+                                notional / lev
+                            } else {
+                                rust_decimal::Decimal::ZERO
+                            };
+                            let is_long = prev.pos_side.eq_ignore_ascii_case("long");
+                            let upl = if open_px > rust_decimal::Decimal::ZERO
+                                && qty > rust_decimal::Decimal::ZERO
+                            {
+                                if is_long {
+                                    (px - open_px) * qty
+                                } else {
+                                    (open_px - px) * qty
+                                }
+                            } else {
+                                rust_decimal::Decimal::ZERO
+                            };
+                            let upl_ratio = if margin > rust_decimal::Decimal::ZERO {
+                                upl / margin
+                            } else {
+                                rust_decimal::Decimal::ZERO
+                            };
+                            if let Some(obj) = prev.raw_data.as_object_mut() {
+                                let px_str = px.round_dp(6).normalize().to_string();
+                                let upl_str = upl.round_dp(4).normalize().to_string();
+                                obj.insert("closePx".to_string(), serde_json::json!(px_str));
+                                obj.insert("markPx".to_string(), serde_json::json!(px_str));
+                                obj.insert(
+                                    "notionalUsd".to_string(),
+                                    serde_json::json!(notional.round_dp(2).to_string()),
+                                );
+                                obj.insert(
+                                    "margin".to_string(),
+                                    serde_json::json!(margin.round_dp(2).to_string()),
+                                );
+                                obj.insert("upl".to_string(), serde_json::json!(upl_str));
+                                obj.insert("pnl".to_string(), serde_json::json!(upl_str));
+                                obj.insert(
+                                    "uplRatio".to_string(),
+                                    serde_json::json!(upl_ratio.round_dp(6).normalize().to_string()),
+                                );
+                                obj.entry("closedTime".to_string())
+                                    .or_insert_with(|| serde_json::json!(now_ms));
+                                if exchange_lc == "binance_lead" {
+                                    obj.insert(
+                                        "pnlEstimated".to_string(),
+                                        serde_json::json!(true),
+                                    );
+                                }
+                            }
+                        }
+                    } else if let Some(obj) = prev.raw_data.as_object_mut() {
+                        obj.entry("closedTime".to_string())
+                            .or_insert_with(|| serde_json::json!(now_ms));
+                        let has_close_px = obj
+                            .get("closePx")
+                            .map(|v| {
+                                !v.is_null()
+                                    && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+                            })
+                            .unwrap_or(false);
+                        if !has_close_px {
+                            if let Some(fallback_px) =
+                                obj.get("markPx").or_else(|| obj.get("last")).cloned()
+                            {
+                                obj.insert("closePx".to_string(), fallback_px);
+                            }
+                        }
+                    }
+                }
+
+                if prev.raw_data != orig.raw_data || prev.leverage != orig.leverage {
+                    closed_enrichments.insert(
+                        closed_id.clone(),
+                        (prev.raw_data.to_string(), prev.leverage.to_string()),
+                    );
+                }
+            }
+        }
 
         if !has_db_mutations {
             let _ = sqlx::query(
@@ -590,14 +750,27 @@ impl SyncService {
         };
 
         for closed_id in &closed_sub_pos_ids {
-            let _ = sqlx::query(
-                "UPDATE trader_positions SET sub_pos_status = 'closed', updated_at = ?1 WHERE trader_id = ?2 AND sub_pos_id = ?3",
-            )
-            .bind(&now_str)
-            .bind(trader_id)
-            .bind(closed_id)
-            .execute(&mut *tx)
-            .await;
+            if let Some((raw_str, lev_str)) = closed_enrichments.get(closed_id) {
+                let _ = sqlx::query(
+                    "UPDATE trader_positions SET sub_pos_status = 'closed', raw_data = ?1, leverage = ?2, updated_at = ?3 WHERE trader_id = ?4 AND sub_pos_id = ?5",
+                )
+                .bind(raw_str)
+                .bind(lev_str)
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(closed_id)
+                .execute(&mut *tx)
+                .await;
+            } else {
+                let _ = sqlx::query(
+                    "UPDATE trader_positions SET sub_pos_status = 'closed', updated_at = ?1 WHERE trader_id = ?2 AND sub_pos_id = ?3",
+                )
+                .bind(&now_str)
+                .bind(trader_id)
+                .bind(closed_id)
+                .execute(&mut *tx)
+                .await;
+            }
         }
 
         for (pos, exists, raw_str) in &positions_to_upsert {

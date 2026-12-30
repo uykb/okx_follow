@@ -313,6 +313,7 @@ pub fn parse_clearinghouse_positions(val: &Value) -> Vec<StandardPositionDTO> {
                 Value::String(szi.abs().normalize().to_string()),
             );
         }
+        normalize_hl_raw_data(&mut raw_data);
 
         out.push(StandardPositionDTO {
             sub_pos_id: format!("hl_{coin}_{pos_side}"),
@@ -331,6 +332,76 @@ pub fn parse_clearinghouse_positions(val: &Value) -> Vec<StandardPositionDTO> {
     }
 
     out
+}
+
+fn hl_opt_dec(v: Option<&Value>) -> Option<Decimal> {
+    v.and_then(|x| {
+        if let Some(s) = x.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Decimal::from_str(trimmed).ok()
+            }
+        } else if let Some(n) = x.as_i64() {
+            Some(Decimal::from(n))
+        } else if let Some(u) = x.as_u64() {
+            Some(Decimal::from(u))
+        } else if x.is_number() {
+            Decimal::from_str(&x.to_string()).ok()
+        } else {
+            None
+        }
+    })
+}
+
+pub fn normalize_hl_raw_data(raw_data: &mut Value) -> bool {
+    let before = raw_data.clone();
+    let Some(pos_obj) = raw_data.get("position").cloned() else {
+        return false;
+    };
+    let upl = hl_opt_dec(pos_obj.get("unrealizedPnl"));
+    let margin = hl_opt_dec(pos_obj.get("marginUsed"));
+    let roi = hl_opt_dec(pos_obj.get("returnOnEquity"));
+    let pos_val = hl_opt_dec(pos_obj.get("positionValue")).map(|d| d.abs());
+    let szi = hl_opt_dec(pos_obj.get("szi")).map(|d| d.abs());
+
+    let Some(obj) = raw_data.as_object_mut() else {
+        return false;
+    };
+    fn is_missing(obj: &serde_json::Map<String, Value>, k: &str) -> bool {
+        obj.get(k)
+            .map(|v| v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false))
+            .unwrap_or(true)
+    }
+    if is_missing(obj, "upl") {
+        if let Some(u) = upl {
+            obj.insert("upl".to_string(), Value::String(u.round_dp(4).normalize().to_string()));
+        }
+    }
+    if is_missing(obj, "margin") {
+        if let Some(m) = margin.filter(|d| *d > Decimal::ZERO) {
+            obj.insert("margin".to_string(), Value::String(m.round_dp(2).to_string()));
+        }
+    }
+    if is_missing(obj, "uplRatio") {
+        if let Some(r) = roi {
+            obj.insert("uplRatio".to_string(), Value::String(r.round_dp(6).normalize().to_string()));
+        }
+    }
+    if is_missing(obj, "notionalUsd") {
+        if let Some(nv) = pos_val.filter(|d| *d > Decimal::ZERO) {
+            obj.insert("notionalUsd".to_string(), Value::String(nv.round_dp(2).to_string()));
+        }
+    }
+    if is_missing(obj, "markPx") {
+        if let (Some(nv), Some(qty)) = (pos_val, szi) {
+            if nv > Decimal::ZERO && qty > Decimal::ZERO {
+                obj.insert("markPx".to_string(), Value::String((nv / qty).round_dp(6).normalize().to_string()));
+            }
+        }
+    }
+    *raw_data != before
 }
 
 pub fn parse_clearinghouse_equity(val: &Value) -> Option<Decimal> {

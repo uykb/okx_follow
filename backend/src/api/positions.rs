@@ -58,6 +58,28 @@ async fn can_access_trader(
     Ok(sub.is_some())
 }
 
+fn has_non_empty_metric(raw: &serde_json::Value, key: &str) -> bool {
+    raw.get(key)
+        .map(|v| {
+            !v.is_null() && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true)
+        })
+        .unwrap_or(false)
+}
+
+fn closed_position_needs_enrichment(pos: &TraderPosition) -> bool {
+    if pos.sub_pos_status != "closed" {
+        return false;
+    }
+    let has_pnl = has_non_empty_metric(&pos.raw_data, "upl")
+        || has_non_empty_metric(&pos.raw_data, "pnl");
+    let is_estimated = pos
+        .raw_data
+        .get("pnlEstimated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    !has_pnl || is_estimated
+}
+
 async fn get_trader_positions(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
@@ -87,6 +109,62 @@ async fn get_trader_positions(
     };
 
     let mut positions: Vec<TraderPosition> = rows.iter().map(row_to_position).collect();
+
+    if positions.iter().any(closed_position_needs_enrichment) {
+        let trader_meta: Option<(String, String)> = sqlx::query_as(
+            "SELECT exchange, unique_code FROM monitored_traders WHERE id = ?1 LIMIT 1",
+        )
+        .bind(trader_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some((exchange, unique_code)) = trader_meta {
+            if exchange.eq_ignore_ascii_case("binance_lead") {
+                let history = state
+                    .binance_lead
+                    .get_or_fetch_position_history(&unique_code, false)
+                    .await;
+                for pos in &mut positions {
+                    if !closed_position_needs_enrichment(pos) {
+                        continue;
+                    }
+                    if let Some(matched) =
+                        crate::collectors::binance_lead::match_closed_position(pos, &history)
+                    {
+                        if crate::collectors::binance_lead::apply_closed_history_to_position(
+                            pos, matched,
+                        ) {
+                            let _ = sqlx::query(
+                                "UPDATE trader_positions SET raw_data = ?1, leverage = ?2 WHERE id = ?3",
+                            )
+                            .bind(pos.raw_data.to_string())
+                            .bind(pos.leverage.to_string())
+                            .bind(pos.id)
+                            .execute(&state.pool)
+                            .await;
+                        }
+                    }
+                }
+            } else if exchange.eq_ignore_ascii_case("hyperliquid") {
+                for pos in &mut positions {
+                    if !closed_position_needs_enrichment(pos) {
+                        continue;
+                    }
+                    if crate::collectors::hyperliquid::normalize_hl_raw_data(&mut pos.raw_data) {
+                        let _ = sqlx::query(
+                            "UPDATE trader_positions SET raw_data = ?1 WHERE id = ?2",
+                        )
+                        .bind(pos.raw_data.to_string())
+                        .bind(pos.id)
+                        .execute(&state.pool)
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
     let mut price_cache: HashMap<String, Option<Decimal>> = HashMap::new();
     for pos in &mut positions {
         if pos.sub_pos_status != "open" {

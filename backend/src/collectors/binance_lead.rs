@@ -28,9 +28,18 @@ const POSITION_HISTORY_SAFETY_INTERVAL_SECS: u64 = 300;
 const ORDER_END_CLOCK_SKEW_MS: i64 = 60 * 1000;
 
 fn parse_dec(v: Option<&Value>) -> Decimal {
+    parse_opt_dec(v).unwrap_or(Decimal::ZERO)
+}
+
+fn parse_opt_dec(v: Option<&Value>) -> Option<Decimal> {
     v.and_then(|x| {
         if let Some(s) = x.as_str() {
-            Decimal::from_str(s.trim()).ok()
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Decimal::from_str(trimmed).ok()
+            }
         } else if let Some(n) = x.as_i64() {
             Some(Decimal::from(n))
         } else if let Some(u) = x.as_u64() {
@@ -41,7 +50,6 @@ fn parse_dec(v: Option<&Value>) -> Decimal {
             None
         }
     })
-    .unwrap_or(Decimal::ZERO)
 }
 
 fn parse_i64(v: Option<&Value>) -> i64 {
@@ -220,11 +228,17 @@ impl LeadOrderItem {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LeadClosedPositionItem {
     pub symbol: String,
     pub pos_side: String,
+    pub opened_ms: i64,
     pub closed_ms: i64,
+    pub avg_cost: Decimal,
+    pub avg_close_price: Decimal,
+    pub closing_pnl: Option<Decimal>,
+    pub closed_volume: Decimal,
+    pub roi: Option<Decimal>,
     pub leverage: Decimal,
 }
 
@@ -309,14 +323,184 @@ pub fn parse_position_history(data: &Value) -> Vec<LeadClosedPositionItem> {
             continue;
         };
         let lev = parse_dec(item.get("leverage"));
+        let opened_ms = parse_i64(item.get("opened"));
+        let avg_cost = parse_dec(item.get("avgCost"));
+        let avg_close_price = parse_dec(item.get("avgClosePrice"));
+        let closing_pnl = parse_opt_dec(item.get("closingPnl"));
+        let mut closed_volume = parse_dec(item.get("closedVolume"));
+        if closed_volume <= Decimal::ZERO {
+            closed_volume = parse_dec(item.get("maxOpenInterest"));
+        }
+        let roi = parse_opt_dec(item.get("roi"));
         out.push(LeadClosedPositionItem {
             symbol,
             pos_side: pos_side.to_string(),
+            opened_ms,
             closed_ms,
+            avg_cost,
+            avg_close_price,
+            closing_pnl,
+            closed_volume,
+            roi,
             leverage: if lev > Decimal::ZERO { lev } else { Decimal::ONE },
         });
     }
     out
+}
+
+pub fn match_closed_position<'a>(
+    pos: &crate::models::TraderPosition,
+    history: &'a [LeadClosedPositionItem],
+) -> Option<&'a LeadClosedPositionItem> {
+    let sym = pos.inst_id.trim().to_uppercase();
+    let candidates: Vec<&LeadClosedPositionItem> = history
+        .iter()
+        .filter(|item| {
+            item.symbol == sym
+                && item.pos_side.eq_ignore_ascii_case(&pos.pos_side)
+                && item.closed_ms >= pos.open_time - 60_000
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(best) = candidates
+        .iter()
+        .filter(|item| item.opened_ms > 0 && (item.opened_ms - pos.open_time).abs() <= 600_000)
+        .min_by_key(|item| (item.opened_ms - pos.open_time).abs())
+    {
+        return Some(*best);
+    }
+
+    let updated_ms = pos.updated_at.timestamp_millis();
+    candidates
+        .into_iter()
+        .filter(|item| {
+            (item.closed_ms - updated_ms).abs() <= 3_600_000
+                && (item.opened_ms == 0 || item.opened_ms <= pos.open_time + 600_000)
+        })
+        .min_by_key(|item| (item.closed_ms - updated_ms).abs())
+}
+
+pub fn apply_closed_history_to_position(
+    pos: &mut crate::models::TraderPosition,
+    item: &LeadClosedPositionItem,
+) -> bool {
+    let before_raw = pos.raw_data.clone();
+    let before_lev = pos.leverage;
+
+    let lev = if item.leverage > Decimal::ZERO {
+        item.leverage
+    } else if pos.leverage > Decimal::ZERO {
+        pos.leverage
+    } else {
+        Decimal::ONE
+    };
+    if pos.leverage <= Decimal::ONE && lev > Decimal::ONE {
+        pos.leverage = lev;
+    }
+
+    let existing_qty = pos
+        .raw_data
+        .get("pos")
+        .or_else(|| pos.raw_data.get("subPos"))
+        .and_then(|v| parse_opt_dec(Some(v)))
+        .map(|d| d.abs())
+        .unwrap_or(Decimal::ZERO);
+    let qty = if item.closed_volume > Decimal::ZERO {
+        item.closed_volume.abs()
+    } else {
+        existing_qty
+    };
+    let open_px = if item.avg_cost > Decimal::ZERO {
+        item.avg_cost
+    } else {
+        pos.open_avg_px
+    };
+    let notional = if qty > Decimal::ZERO && open_px > Decimal::ZERO {
+        qty * open_px
+    } else {
+        Decimal::ZERO
+    };
+    let margin = if notional > Decimal::ZERO && lev > Decimal::ZERO {
+        notional / lev
+    } else {
+        Decimal::ZERO
+    };
+    let is_long = pos.pos_side.eq_ignore_ascii_case("long");
+    let pnl_opt = item.closing_pnl.or_else(|| {
+        if item.avg_close_price > Decimal::ZERO && open_px > Decimal::ZERO && qty > Decimal::ZERO {
+            if is_long {
+                Some((item.avg_close_price - open_px) * qty)
+            } else {
+                Some((open_px - item.avg_close_price) * qty)
+            }
+        } else {
+            None
+        }
+    });
+    let roi_opt = item.roi.or_else(|| {
+        if margin > Decimal::ZERO {
+            pnl_opt.map(|p| p / margin)
+        } else {
+            None
+        }
+    });
+
+    let sym_up = pos.inst_id.trim().to_uppercase();
+    let base_ccy = sym_up
+        .strip_suffix("-USDT-SWAP")
+        .or_else(|| sym_up.strip_suffix("-USDC-SWAP"))
+        .or_else(|| sym_up.strip_suffix("USDT"))
+        .or_else(|| sym_up.strip_suffix("USDC"))
+        .unwrap_or(&sym_up)
+        .to_string();
+
+    if !pos.raw_data.is_object() {
+        pos.raw_data = json!({});
+    }
+    if let Some(obj) = pos.raw_data.as_object_mut() {
+        obj.entry("posCcy".to_string())
+            .or_insert_with(|| json!(base_ccy));
+        if qty > Decimal::ZERO && existing_qty <= Decimal::ZERO {
+            obj.insert(
+                "pos".to_string(),
+                json!(qty.round_dp(8).normalize().to_string()),
+            );
+        }
+        if item.avg_close_price > Decimal::ZERO {
+            let close_str = item.avg_close_price.round_dp(6).normalize().to_string();
+            obj.insert("closePx".to_string(), json!(close_str));
+            obj.insert("avgClosePrice".to_string(), json!(close_str));
+            // Keep markPx populated so existing v0.9.2 APK clients display close price immediately.
+            obj.insert("markPx".to_string(), json!(close_str));
+        }
+        if notional > Decimal::ZERO {
+            obj.insert(
+                "notionalUsd".to_string(),
+                json!(notional.round_dp(2).to_string()),
+            );
+        }
+        if margin > Decimal::ZERO {
+            obj.insert("margin".to_string(), json!(margin.round_dp(2).to_string()));
+        }
+        if let Some(pnl) = pnl_opt {
+            let pnl_str = pnl.round_dp(4).normalize().to_string();
+            obj.insert("upl".to_string(), json!(pnl_str));
+            obj.insert("pnl".to_string(), json!(pnl_str));
+        }
+        if let Some(roi) = roi_opt {
+            let roi_str = roi.round_dp(6).normalize().to_string();
+            obj.insert("uplRatio".to_string(), json!(roi_str));
+            obj.insert("roi".to_string(), json!(roi_str));
+        }
+        obj.insert("closedTime".to_string(), json!(item.closed_ms));
+        obj.insert("lever".to_string(), json!(lev.normalize().to_string()));
+        obj.remove("pnlEstimated");
+    }
+
+    pos.raw_data != before_raw || pos.leverage != before_lev
 }
 
 fn classify_order_leg(order: &LeadOrderItem) -> (&'static str, bool) {
@@ -583,6 +767,7 @@ pub struct BinanceLeadAdapter {
     override_base_url: Option<String>,
     poll_cache: Mutex<HashMap<String, PortfolioPollCache>>,
     equity_cache: tokio::sync::RwLock<HashMap<String, (i64, Decimal)>>,
+    closed_history_cache: tokio::sync::RwLock<HashMap<String, (Instant, Vec<LeadClosedPositionItem>)>>,
 }
 
 impl BinanceLeadAdapter {
@@ -599,6 +784,7 @@ impl BinanceLeadAdapter {
             override_base_url: None,
             poll_cache: Mutex::new(HashMap::new()),
             equity_cache: tokio::sync::RwLock::new(HashMap::new()),
+            closed_history_cache: tokio::sync::RwLock::new(HashMap::new()),
         }
     }
 
@@ -653,7 +839,61 @@ impl BinanceLeadAdapter {
     }
 
     pub async fn invalidate_poll_cache(&self, portfolio_id: &str) {
-        self.poll_cache.lock().await.remove(portfolio_id.trim());
+        let key = portfolio_id.trim();
+        self.poll_cache.lock().await.remove(key);
+        self.closed_history_cache.write().await.remove(key);
+    }
+
+    pub async fn get_or_fetch_position_history(
+        &self,
+        raw_portfolio_id: &str,
+        force_refresh: bool,
+    ) -> Vec<LeadClosedPositionItem> {
+        let Some(portfolio_id) = extract_portfolio_id(raw_portfolio_id) else {
+            return Vec::new();
+        };
+        if !force_refresh {
+            let guard = self.closed_history_cache.read().await;
+            if let Some((fetched_at, items)) = guard.get(&portfolio_id) {
+                if fetched_at.elapsed() < Duration::from_secs(60) {
+                    return items.clone();
+                }
+            }
+        }
+        match self
+            .post_bapi_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                json!({
+                    "portfolioId": portfolio_id,
+                    "pageNumber": 1,
+                    "pageSize": 50
+                }),
+            )
+            .await
+        {
+            Ok(data) => {
+                let items = parse_position_history(&data);
+                self.closed_history_cache
+                    .write()
+                    .await
+                    .insert(portfolio_id, (Instant::now(), items.clone()));
+                items
+            }
+            Err(err) => {
+                tracing::debug!(
+                    portfolio_id = %portfolio_id,
+                    error = %err,
+                    "Failed to fetch binance_lead position history for closed PnL backfill"
+                );
+                let mut guard = self.closed_history_cache.write().await;
+                let existing = guard
+                    .get(&portfolio_id)
+                    .map(|(_, items)| items.clone())
+                    .unwrap_or_default();
+                guard.insert(portfolio_id, (Instant::now(), existing.clone()));
+                existing
+            }
+        }
     }
 
     async fn apply_rate_limit_backoff(
@@ -1216,7 +1456,7 @@ impl BinanceLeadAdapter {
                 json!({
                     "portfolioId": portfolio_id,
                     "pageNumber": 1,
-                    "pageSize": 20
+                    "pageSize": 30
                 }),
             )
             .await
@@ -1236,6 +1476,10 @@ impl BinanceLeadAdapter {
         };
 
         let closed = parse_position_history(&pos_hist_data);
+        self.closed_history_cache
+            .write()
+            .await
+            .insert(portfolio_id.clone(), (Instant::now(), closed.clone()));
         apply_shadow_reconciliation(&mut ledger, &orders, &closed);
         self.save_ledger(&portfolio_id, &ledger).await;
 
@@ -1364,6 +1608,7 @@ mod tests {
             pos_side: "short".to_string(),
             closed_ms: 10_000,
             leverage: Decimal::from(5),
+            ..Default::default()
         }];
         let orders = vec![
             // Historical close before closed_ms -> ignored on cold start
@@ -1430,6 +1675,7 @@ mod tests {
             pos_side: "short".to_string(),
             closed_ms: 10_000,
             leverage: Decimal::from(10),
+            ..Default::default()
         }];
         apply_shadow_reconciliation(&mut st, &[], &closed_10x);
         assert_eq!(
@@ -1525,6 +1771,7 @@ mod tests {
             pos_side: "short".to_string(),
             closed_ms: 1_798_607_252_274,
             leverage: Decimal::from(10),
+            ..Default::default()
         }];
         let orders = vec![
             LeadOrderItem {
@@ -1619,5 +1866,114 @@ mod tests {
         }];
         apply_shadow_reconciliation(&mut st, &unclosed_reduce, &closed);
         assert!(st.drift_flag);
+    }
+
+    #[test]
+    fn test_parse_position_history_and_closed_pnl_enrichment() {
+        let data = json!({
+            "list": [
+                {
+                    "id": 1798366258891i64,
+                    "positionId": "1189510733434028032",
+                    "symbol": "BTCUSDT",
+                    "opened": 1798366258891i64,
+                    "closed": 1798607252274i64,
+                    "avgCost": 49702.04620597,
+                    "avgClosePrice": 48244.99446364,
+                    "closingPnl": 430260.81449243,
+                    "maxOpenInterest": 297.217,
+                    "closedVolume": 297.217,
+                    "isolated": "Cross",
+                    "side": "Short",
+                    "status": "All Closed",
+                    "updateTime": 1798607252274i64,
+                    "leverage": "10",
+                    "roi": "0.29126203"
+                },
+                {
+                    "symbol": "BTCUSDT",
+                    "opened": 1797000000000i64,
+                    "closed": 1797100000000i64,
+                    "avgCost": "50000",
+                    "avgClosePrice": "51000",
+                    "closingPnl": "-1000",
+                    "closedVolume": "1",
+                    "side": "Short",
+                    "leverage": "5",
+                    "roi": "-0.1"
+                }
+            ]
+        });
+
+        let parsed = parse_position_history(&data);
+        assert_eq!(parsed.len(), 2);
+        let first = &parsed[0];
+        assert_eq!(first.symbol, "BTCUSDT");
+        assert_eq!(first.pos_side, "short");
+        assert_eq!(first.opened_ms, 1798366258891i64);
+        assert_eq!(first.closed_ms, 1798607252274i64);
+        assert_eq!(
+            first.avg_cost,
+            Decimal::from_str("49702.04620597").unwrap()
+        );
+        assert_eq!(
+            first.avg_close_price,
+            Decimal::from_str("48244.99446364").unwrap()
+        );
+        assert_eq!(
+            first.closing_pnl,
+            Some(Decimal::from_str("430260.81449243").unwrap())
+        );
+        assert_eq!(
+            first.closed_volume,
+            Decimal::from_str("297.217").unwrap()
+        );
+        assert_eq!(
+            first.roi,
+            Some(Decimal::from_str("0.29126203").unwrap())
+        );
+        assert_eq!(first.leverage, Decimal::from(10));
+
+        let mut pos = crate::models::TraderPosition {
+            id: 1,
+            trader_id: 1,
+            sub_pos_id: "bn_BTCUSDT_short".to_string(),
+            inst_id: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            open_avg_px: Decimal::from_str("49702.04620597").unwrap(),
+            open_time: 1798366258891i64 + 5_000,
+            sub_pos_status: "closed".to_string(),
+            margin_mode: "cross".to_string(),
+            leverage: Decimal::ONE,
+            raw_data: json!({ "pos": "297.217", "source": "binance_lead" }),
+            created_at: chrono::DateTime::from_timestamp_millis(1798366258891i64).unwrap(),
+            updated_at: chrono::DateTime::from_timestamp_millis(1798607252274i64).unwrap(),
+        };
+
+        let matched = match_closed_position(&pos, &parsed).expect("must match nearest opened_ms");
+        assert_eq!(matched.closed_ms, 1798607252274i64);
+        assert!(apply_closed_history_to_position(&mut pos, matched));
+        assert_eq!(pos.leverage, Decimal::from(10));
+        assert_eq!(pos.raw_data["upl"], "430260.8145");
+        assert_eq!(pos.raw_data["pnl"], "430260.8145");
+        assert_eq!(pos.raw_data["uplRatio"], "0.291262");
+        assert_eq!(pos.raw_data["margin"], "1477229.31");
+        assert_eq!(pos.raw_data["closePx"], "48244.994464");
+        assert_eq!(pos.raw_data["markPx"], "48244.994464");
+        assert_eq!(pos.raw_data["posCcy"], "BTC");
+        assert_eq!(pos.raw_data["closedTime"], 1798607252274i64);
+        assert!(pos.raw_data.get("pnlEstimated").is_none());
+
+        // Second application is idempotent (no further mutations)
+        assert!(!apply_closed_history_to_position(&mut pos, matched));
+
+        // Tier 2 fallback: match by updated_at when opened_ms differs significantly (e.g. tracker started after open)
+        let mut tier2_pos = pos.clone();
+        tier2_pos.open_time = 1798366258891i64 + 7_200_000;
+        tier2_pos.updated_at =
+            chrono::DateTime::from_timestamp_millis(1798607252274i64 + 30_000).unwrap();
+        let matched_t2 =
+            match_closed_position(&tier2_pos, &parsed).expect("tier2 must match by updated_at");
+        assert_eq!(matched_t2.closed_ms, 1798607252274i64);
     }
 }

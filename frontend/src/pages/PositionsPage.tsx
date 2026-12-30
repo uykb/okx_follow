@@ -42,8 +42,17 @@ function getPosCcy(instId: string, raw?: any): string {
   return instId.replace(/(USDT|USDC)$/, "") || instId;
 }
 
+function toFiniteNumber(v: unknown): number | null {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  if (s === "") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
 function getPositionDetails(pos: Position) {
   const raw = pos.raw_data || {};
+  const isClosed = pos.sub_pos_status?.toLowerCase() === "closed";
   const isLong =
     pos.pos_side.toLowerCase() === "long" ||
     (pos.pos_side.toLowerCase() === "net" && parseFloat(raw.subPos || "0") >= 0);
@@ -78,11 +87,9 @@ function getPositionDetails(pos: Position) {
         })
       : "-";
 
-  const markPxNum = raw.markPx
-    ? parseFloat(raw.markPx)
-    : raw.last
-    ? parseFloat(raw.last)
-    : null;
+  const markPxNum = isClosed
+    ? toFiniteNumber(raw.closePx ?? raw.avgClosePrice ?? raw.markPx ?? raw.last)
+    : toFiniteNumber(raw.markPx ?? raw.last);
   const markPxText =
     markPxNum !== null
       ? markPxNum.toLocaleString(undefined, {
@@ -91,11 +98,12 @@ function getPositionDetails(pos: Position) {
         })
       : "-";
 
-  let marginNum: number | null = null;
-  if (raw.margin) {
-    marginNum = parseFloat(raw.margin);
-  } else if (raw.notionalUsd && lever > 0) {
-    marginNum = parseFloat(raw.notionalUsd) / lever;
+  let marginNum: number | null = toFiniteNumber(raw.margin);
+  if (marginNum === null && lever > 0) {
+    const notional = toFiniteNumber(raw.notionalUsd);
+    if (notional !== null) {
+      marginNum = notional / lever;
+    }
   }
   const marginText =
     marginNum !== null
@@ -105,19 +113,15 @@ function getPositionDetails(pos: Position) {
         })
       : "-";
 
-  let uplNum: number | null = null;
-  if (raw.upl !== undefined && raw.upl !== null && raw.upl !== "") {
-    uplNum = parseFloat(raw.upl);
-  } else if (raw.pnl !== undefined && raw.pnl !== null && raw.pnl !== "") {
-    uplNum = parseFloat(raw.pnl);
-  }
+  const uplNum = toFiniteNumber(raw.upl ?? raw.pnl ?? raw.closingPnl);
 
-  let uplRatioNum: number | null = null;
-  if (raw.uplRatio !== undefined && raw.uplRatio !== null && raw.uplRatio !== "") {
-    uplRatioNum = parseFloat(raw.uplRatio);
-  } else if (uplNum !== null && marginNum && marginNum > 0) {
+  let uplRatioNum: number | null = toFiniteNumber(raw.uplRatio ?? raw.roi);
+  if (uplRatioNum === null && uplNum !== null && marginNum && marginNum > 0) {
     uplRatioNum = uplNum / marginNum;
   }
+
+  const closedTimeRaw = toFiniteNumber(raw.closedTime);
+  const closedTime = closedTimeRaw !== null && closedTimeRaw > 0 ? closedTimeRaw : null;
 
   const uplText =
     uplNum !== null
@@ -136,6 +140,8 @@ function getPositionDetails(pos: Position) {
 
   return {
     raw,
+    isClosed,
+    closedTime,
     isLong,
     sideText,
     marginModeText,
@@ -669,9 +675,18 @@ export function PositionsPage() {
                       <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-surface-hover text-gray-700 dark:text-gray-200 border border-surface-border font-bold">
                         {d.leverText}
                       </span>
+                      {d.isClosed && (
+                        <span className="px-1.5 py-0.5 rounded text-[11px] bg-surface-hover text-gray-500 dark:text-gray-400 border border-surface-border font-medium">
+                          已平仓
+                        </span>
+                      )}
                       <span
                         className="text-gray-400 font-mono text-[11px] ml-1"
-                        title={formatGMT8DateTime(pos.open_time)}
+                        title={
+                          d.closedTime
+                            ? `开仓 ${formatGMT8DateTime(pos.open_time)} · 平仓 ${formatGMT8DateTime(d.closedTime)}`
+                            : formatGMT8DateTime(pos.open_time)
+                        }
                       >
                         {formatGMT8ShortDate(pos.open_time)}
                       </span>
@@ -690,7 +705,9 @@ export function PositionsPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-surface-border">
                   <div>
-                    <span className="text-[11px] text-gray-400 block">收益 (USDT)</span>
+                    <span className="text-[11px] text-gray-400 block">
+                      {d.isClosed ? "平仓盈亏 (USDT)" : "收益 (USDT)"}
+                    </span>
                     <span
                       className={`text-lg font-extrabold font-mono ${
                         d.isProfit ? "text-[#008a52] dark:text-[#00c076]" : "text-[#f6465d]"
@@ -712,7 +729,9 @@ export function PositionsPage() {
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-surface-border text-xs">
                   <div className="min-w-0">
-                    <span className="text-[11px] text-gray-400 block">持仓量 ({d.posCcy})</span>
+                    <span className="text-[11px] text-gray-400 block">
+                      {d.isClosed ? `已平仓量 (${d.posCcy})` : `持仓量 (${d.posCcy})`}
+                    </span>
                     <span className="font-mono font-bold text-gray-900 dark:text-white truncate block">
                       {d.posSize}
                     </span>
@@ -730,7 +749,9 @@ export function PositionsPage() {
                     </span>
                   </div>
                   <div className="min-w-0">
-                    <span className="text-[11px] text-gray-400 block">标记价格</span>
+                    <span className="text-[11px] text-gray-400 block">
+                      {d.isClosed ? "平仓均价" : "标记价格"}
+                    </span>
                     <span className="font-mono font-bold text-gray-900 dark:text-white truncate block">
                       {d.markPxText}
                     </span>

@@ -2644,3 +2644,188 @@ async fn test_tier1_fingerprint_tracks_alert_mutations_and_backfilled_pnl() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_binance_lead_closed_position_history_backfills_and_persists_pnl() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::{
+        extract::State as AxumState,
+        routing::post,
+        Json as AxumJson, Router,
+    };
+
+    #[derive(Clone)]
+    struct MockHistState {
+        calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_position_history(AxumState(st): AxumState<MockHistState>) -> AxumJson<Value> {
+        st.calls.fetch_add(1, Ordering::SeqCst);
+        AxumJson(json!({
+            "code": "000000",
+            "data": {
+                "total": 1,
+                "list": [
+                    {
+                        "id": 1798366258891i64,
+                        "positionId": "1189510733434028032",
+                        "symbol": "BTCUSDT",
+                        "opened": 1798366258891i64,
+                        "closed": 1798607252274i64,
+                        "avgCost": 49702.04620597,
+                        "avgClosePrice": 48244.99446364,
+                        "closingPnl": 430260.81449243,
+                        "maxOpenInterest": 297.217,
+                        "closedVolume": 297.217,
+                        "isolated": "Cross",
+                        "side": "Short",
+                        "status": "All Closed",
+                        "updateTime": 1798607252274i64,
+                        "leverage": "10",
+                        "roi": "0.29126203"
+                    }
+                ]
+            }
+        }))
+    }
+
+    let mock_st = MockHistState {
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let bapi_app = Router::new()
+        .route(
+            "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+            post(mock_position_history),
+        )
+        .with_state(mock_st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, bapi_app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}",
+        tmp_dir.path().join("bn_closed_pnl.db").to_string_lossy()
+    );
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
+
+    let upd_plugin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": {
+                            "base_url": format!("http://{}", addr),
+                            "min_poll_interval_sec": 0,
+                            "fail_closed_on_drift": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_plugin.status(), StatusCode::OK);
+
+    let now_str = chrono::Utc::now().to_rfc3339();
+    let trader_id: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('owner', 1, 'binance_lead', '5075281354358777856', '熬鹰资本', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        r#"
+        INSERT INTO trader_positions (
+            user_id, trader_id, sub_pos_id, inst_id, pos_side,
+            open_avg_px, open_time, sub_pos_status, margin_mode,
+            leverage, raw_data, created_at, updated_at, is_deleted
+        ) VALUES (
+            'owner', ?1, 'bn_BTCUSDT_short', 'BTCUSDT', 'short',
+            '49702.04620597', 1798366258891, 'closed', 'cross',
+            '1', ?2, '2026-12-27T10:10:00Z', '2026-12-30T05:07:40Z', 0
+        )
+        "#,
+    )
+    .bind(trader_id)
+    .bind(json!({ "pos": "297.217", "source": "binance_lead", "mode": "shadow" }).to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // First GET backfills from /position-history and persists to SQLite
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/traders/{trader_id}/positions?status=all"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: Value =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let pos1 = &body1["data"]["positions"][0];
+    assert_eq!(pos1["leverage"], "10");
+    assert_eq!(pos1["raw_data"]["upl"], "430260.8145");
+    assert_eq!(pos1["raw_data"]["pnl"], "430260.8145");
+    assert_eq!(pos1["raw_data"]["uplRatio"], "0.291262");
+    assert_eq!(pos1["raw_data"]["margin"], "1477229.31");
+    assert_eq!(pos1["raw_data"]["closePx"], "48244.994464");
+    assert_eq!(pos1["raw_data"]["markPx"], "48244.994464");
+    assert_eq!(mock_st.calls.load(Ordering::SeqCst), 1);
+
+    // Verify persisted in SQLite
+    let persisted_raw: String = sqlx::query_scalar(
+        "SELECT raw_data FROM trader_positions WHERE trader_id = ?1 AND sub_pos_id = 'bn_BTCUSDT_short'",
+    )
+    .bind(trader_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let persisted_json: Value = serde_json::from_str(&persisted_raw).unwrap();
+    assert_eq!(persisted_json["upl"], "430260.8145");
+    assert_eq!(persisted_json["uplRatio"], "0.291262");
+
+    // Invalidate in-memory cache and re-query: must NOT hit upstream /position-history again
+    state
+        .binance_lead
+        .invalidate_poll_cache("5075281354358777856")
+        .await;
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/traders/{trader_id}/positions?status=all"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        mock_st.calls.load(Ordering::SeqCst),
+        1,
+        "Persisted closed PnL must prevent repeat /position-history calls"
+    );
+
+    pool.close().await;
+}
