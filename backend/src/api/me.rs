@@ -861,9 +861,9 @@ async fn test_my_exchange_credentials(
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
                     let msg = if dual {
-                        "币安合约 API 鉴权通过（双向持仓 Hedge Mode，通道建议选「自动」或「双向」）"
+                        "币安合约 API 鉴权通过（双向持仓 Hedge Mode，已自动适配）"
                     } else {
-                        "币安合约 API 鉴权通过（单向持仓 One-way，通道建议选「自动」或「单向」）"
+                        "币安合约 API 鉴权通过（单向持仓 One-way，已自动适配）"
                     };
                     json!({
                         "ok": true,

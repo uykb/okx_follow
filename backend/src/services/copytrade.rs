@@ -29,8 +29,8 @@ use crate::{
     services::{
         detector::ChangeDetector,
         execution_router::{
-            ExecutionRequest, ExecutionRouter, VENUE_BINANCE_FUTURES, VENUE_HYPERLIQUID,
-            VENUE_OKX_SWAP,
+            is_position_side_mismatch, ExecutionRequest, ExecutionRouter, VENUE_BINANCE_FUTURES,
+            VENUE_HYPERLIQUID, VENUE_OKX_SWAP,
         },
         locks::SymbolLockRegistry,
         metrics::MetricsRegistry,
@@ -1579,10 +1579,11 @@ impl CopyTradeService {
         let open_pos_side_label = if order_side == "SELL" { "short" } else { "long" };
         let order_res = if let Some(ref router) = self.execution_router {
             if target_venue == VENUE_BINANCE_FUTURES {
-                let pos_side_param = router
+                let mut pos_side_param = router
                     .resolve_binance_position_side(open_pos_side_label)
                     .await;
-                self.binance
+                let mut res = self
+                    .binance
                     .place_market_order_with_cid(
                         binance_symbol,
                         order_side,
@@ -1591,7 +1592,32 @@ impl CopyTradeService {
                         false,
                         Some(&mkt_cid),
                     )
-                    .await
+                    .await;
+                if is_position_side_mismatch(&res) {
+                    let refreshed = router
+                        .refresh_binance_position_side(open_pos_side_label)
+                        .await;
+                    if refreshed != pos_side_param {
+                        pos_side_param = refreshed;
+                        tracing::warn!(
+                            symbol = %binance_symbol,
+                            pos_side = pos_side_param,
+                            "Binance -4061 mismatch on market open/add; refreshed mode and retrying once"
+                        );
+                        res = self
+                            .binance
+                            .place_market_order_with_cid(
+                                binance_symbol,
+                                order_side,
+                                formatted_qty,
+                                pos_side_param,
+                                false,
+                                Some(&mkt_cid),
+                            )
+                            .await;
+                    }
+                }
+                res
             } else {
                 let req = ExecutionRequest {
                     symbol: binance_symbol.to_string(),
@@ -1765,10 +1791,11 @@ impl CopyTradeService {
                         .resolve_venue_id(binance_symbol, &source_exchange)
                         .await;
                     if target_venue == VENUE_BINANCE_FUTURES {
-                        let pos_side_param = router
+                        let mut pos_side_param = router
                             .resolve_binance_position_side(open_pos_side_label)
                             .await;
-                        self.binance
+                        let mut res = self
+                            .binance
                             .place_limit_order_with_cid(
                                 binance_symbol,
                                 order_side,
@@ -1779,7 +1806,34 @@ impl CopyTradeService {
                                 false,
                                 Some(&lim_req_cid),
                             )
-                            .await
+                            .await;
+                        if is_position_side_mismatch(&res) {
+                            let refreshed = router
+                                .refresh_binance_position_side(open_pos_side_label)
+                                .await;
+                            if refreshed != pos_side_param {
+                                pos_side_param = refreshed;
+                                tracing::warn!(
+                                    symbol = %binance_symbol,
+                                    pos_side = pos_side_param,
+                                    "Binance -4061 mismatch on limit open/add; refreshed mode and retrying once"
+                                );
+                                res = self
+                                    .binance
+                                    .place_limit_order_with_cid(
+                                        binance_symbol,
+                                        order_side,
+                                        rem_qty,
+                                        limit_price,
+                                        pos_side_param,
+                                        tif,
+                                        false,
+                                        Some(&lim_req_cid),
+                                    )
+                                    .await;
+                            }
+                        }
+                        res
                     } else {
                         let req = ExecutionRequest {
                             symbol: binance_symbol.to_string(),
@@ -2115,7 +2169,7 @@ impl CopyTradeService {
         } else {
             "short"
         };
-        let pos_side_param = if let Some(ref router) = self.execution_router {
+        let mut pos_side_param = if let Some(ref router) = self.execution_router {
             router
                 .resolve_binance_position_side(closing_pos_side)
                 .await
@@ -2140,6 +2194,23 @@ impl CopyTradeService {
             if res.success {
                 self.emit_delta("copytrade", "close", Some(binance_symbol));
                 return res;
+            }
+            if is_position_side_mismatch(&res) {
+                if let Some(ref router) = self.execution_router {
+                    let refreshed = router
+                        .refresh_binance_position_side(closing_pos_side)
+                        .await;
+                    if refreshed != pos_side_param {
+                        pos_side_param = refreshed;
+                        tracing::warn!(
+                            symbol = %binance_symbol,
+                            pos_side = pos_side_param,
+                            "Binance -4061 mismatch on close; refreshed mode and retrying"
+                        );
+                        last_res = res;
+                        continue;
+                    }
+                }
             }
             let is_reduce_rejected = res.raw.get("code").and_then(|c| c.as_i64()) == Some(-2022)
                 || res

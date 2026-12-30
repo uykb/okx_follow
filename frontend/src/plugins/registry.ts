@@ -158,16 +158,6 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
   ],
   "venue.binance_futures": [
     {
-      key: "position_mode",
-      label: "持仓模式",
-      type: "select",
-      options: [
-        { value: "auto", label: "自动" },
-        { value: "one_way", label: "单向" },
-        { value: "hedge", label: "双向" },
-      ],
-    },
-    {
       key: "allow_hedge_coexistence",
       label: "双向共存",
       type: "boolean",

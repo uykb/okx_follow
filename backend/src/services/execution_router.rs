@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -54,9 +57,23 @@ pub trait ExecutionVenuePlugin: Send + Sync {
     ) -> BoxFuture<'a, OrderExecutionResult>;
 }
 
+pub fn is_position_side_mismatch(res: &OrderExecutionResult) -> bool {
+    if res.success {
+        return false;
+    }
+    if res.raw.get("code").and_then(|c| c.as_i64()) == Some(-4061) {
+        return true;
+    }
+    res.error
+        .as_deref()
+        .map(|s| s.to_ascii_lowercase().contains("position side does not match"))
+        .unwrap_or(false)
+}
+
 pub struct BinanceFuturesVenue {
     binance: Arc<dyn BinanceApi>,
     dual_cache: RwLock<Option<(Instant, bool)>>,
+    prefer_live_mode: AtomicBool,
 }
 
 impl BinanceFuturesVenue {
@@ -64,19 +81,34 @@ impl BinanceFuturesVenue {
         Self {
             binance,
             dual_cache: RwLock::new(None),
+            prefer_live_mode: AtomicBool::new(false),
         }
     }
 
     pub async fn resolve_position_side(&self, cfg: &Value, pos_side: &str) -> &'static str {
-        let mode = cfg
-            .get("position_mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("auto");
+        let mode = if self.prefer_live_mode.load(Ordering::Relaxed) {
+            "auto"
+        } else {
+            cfg.get("position_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+        };
         let is_hedge = match mode {
             "hedge" => true,
             "one_way" => false,
             _ => self.is_dual_position_cached().await,
         };
+        Self::pos_side_label(is_hedge, pos_side)
+    }
+
+    pub async fn refresh_position_side(&self, pos_side: &str) -> &'static str {
+        self.prefer_live_mode.store(true, Ordering::Relaxed);
+        *self.dual_cache.write().await = None;
+        let is_hedge = self.is_dual_position_cached().await;
+        Self::pos_side_label(is_hedge, pos_side)
+    }
+
+    fn pos_side_label(is_hedge: bool, pos_side: &str) -> &'static str {
         if !is_hedge {
             return "BOTH";
         }
@@ -129,34 +161,45 @@ impl ExecutionVenuePlugin for BinanceFuturesVenue {
         cfg: &'a Value,
     ) -> BoxFuture<'a, OrderExecutionResult> {
         Box::pin(async move {
-            let pos_side = self.resolve_position_side(cfg, &req.pos_side).await;
+            let mut pos_side = self.resolve_position_side(cfg, &req.pos_side).await;
             let cid = req.client_order_id.as_deref();
-            if let Some(px) = req.price.filter(|p| *p > Decimal::ZERO) {
-                let tif = req.time_in_force.as_deref().unwrap_or("GTC");
-                self.binance
-                    .place_limit_order_with_cid(
-                        &req.symbol,
-                        &req.order_side,
-                        req.quantity,
-                        px,
-                        pos_side,
-                        tif,
-                        req.reduce_only,
-                        cid,
-                    )
-                    .await
-            } else {
-                self.binance
-                    .place_market_order_with_cid(
-                        &req.symbol,
-                        &req.order_side,
-                        req.quantity,
-                        pos_side,
-                        req.reduce_only,
-                        cid,
-                    )
-                    .await
+            for attempt in 0..2 {
+                let res = if let Some(px) = req.price.filter(|p| *p > Decimal::ZERO) {
+                    let tif = req.time_in_force.as_deref().unwrap_or("GTC");
+                    self.binance
+                        .place_limit_order_with_cid(
+                            &req.symbol,
+                            &req.order_side,
+                            req.quantity,
+                            px,
+                            pos_side,
+                            tif,
+                            req.reduce_only,
+                            cid,
+                        )
+                        .await
+                } else {
+                    self.binance
+                        .place_market_order_with_cid(
+                            &req.symbol,
+                            &req.order_side,
+                            req.quantity,
+                            pos_side,
+                            req.reduce_only,
+                            cid,
+                        )
+                        .await
+                };
+                if attempt == 0 && is_position_side_mismatch(&res) {
+                    let refreshed = self.refresh_position_side(&req.pos_side).await;
+                    if refreshed != pos_side {
+                        pos_side = refreshed;
+                        continue;
+                    }
+                }
+                return res;
             }
+            unreachable!()
         })
     }
 }
@@ -609,6 +652,10 @@ impl ExecutionRouter {
         self.binance_venue
             .resolve_position_side(&cfg, pos_side)
             .await
+    }
+
+    pub async fn refresh_binance_position_side(&self, pos_side: &str) -> &'static str {
+        self.binance_venue.refresh_position_side(pos_side).await
     }
 
     pub async fn execute(&self, venue_id: &str, req: &ExecutionRequest) -> OrderExecutionResult {
