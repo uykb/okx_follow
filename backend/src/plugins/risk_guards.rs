@@ -73,6 +73,15 @@ impl RiskGuardPlugin for MartinConflictGuard {
         ctx: &'a RiskCheckContext,
         config: &'a Value,
     ) -> BoxFuture<'a, GuardVerdict> {
+        self.evaluate_for_user(crate::config_store::OWNER_USER_ID, ctx, config)
+    }
+
+    fn evaluate_for_user<'a>(
+        &'a self,
+        user_id: &'a str,
+        ctx: &'a RiskCheckContext,
+        config: &'a Value,
+    ) -> BoxFuture<'a, GuardVerdict> {
         Box::pin(async move {
             let sym_up = ctx.binance_symbol.trim().to_uppercase();
             let mode = config
@@ -88,10 +97,15 @@ impl RiskGuardPlugin for MartinConflictGuard {
                 "long"
             };
 
-            let positions = if let Some(reg) = self.registry.upgrade() {
-                reg.strategy_positions().await
+            let is_owner = user_id == crate::config_store::OWNER_USER_ID || user_id == "default";
+            let positions = if is_owner {
+                if let Some(reg) = self.registry.upgrade() {
+                    reg.strategy_positions().await
+                } else {
+                    super::fallback_martin_positions(&self.pool).await
+                }
             } else {
-                super::fallback_martin_positions(&self.pool).await
+                Vec::new()
             };
 
             let extra_reserved: Vec<String> = config
@@ -105,22 +119,22 @@ impl RiskGuardPlugin for MartinConflictGuard {
                 })
                 .unwrap_or_default();
 
-            let hedge_coexist = self
-                .registry
-                .upgrade()
-                .map(|reg| {
-                    let vcfg = reg.get_config("venue.binance_futures");
-                    let pm = vcfg
-                        .get("position_mode")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("one_way");
-                    let allow = vcfg
-                        .get("allow_hedge_coexistence")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    pm == "hedge" && allow && mode == "opposite_only"
-                })
-                .unwrap_or(false);
+            let hedge_coexist = if let Some(reg) = self.registry.upgrade() {
+                let vcfg = reg
+                    .get_config_for_user(user_id, "venue.binance_futures")
+                    .await;
+                let pm = vcfg
+                    .get("position_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("one_way");
+                let allow = vcfg
+                    .get("allow_hedge_coexistence")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                pm == "hedge" && allow && mode == "opposite_only"
+            } else {
+                false
+            };
 
             for slot in &positions {
                 if !slot.symbol.eq_ignore_ascii_case(&sym_up) {
@@ -214,6 +228,15 @@ impl RiskGuardPlugin for ExposureGuard {
         ctx: &'a RiskCheckContext,
         config: &'a Value,
     ) -> BoxFuture<'a, GuardVerdict> {
+        self.evaluate_for_user(crate::config_store::OWNER_USER_ID, ctx, config)
+    }
+
+    fn evaluate_for_user<'a>(
+        &'a self,
+        user_id: &'a str,
+        ctx: &'a RiskCheckContext,
+        config: &'a Value,
+    ) -> BoxFuture<'a, GuardVerdict> {
         Box::pin(async move {
             let max_sym = config
                 .get("max_symbol_exposure_usd")
@@ -228,10 +251,16 @@ impl RiskGuardPlugin for ExposureGuard {
                 return GuardVerdict::Approve;
             }
 
+            let norm_uid = if user_id == "default" || user_id.trim().is_empty() {
+                crate::config_store::OWNER_USER_ID
+            } else {
+                user_id
+            };
             let sym_up = ctx.binance_symbol.trim().to_uppercase();
             let rows = sqlx::query(
-                "SELECT binance_symbol, notional_usd FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0",
+                "SELECT binance_symbol, notional_usd FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(norm_uid)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
@@ -334,6 +363,15 @@ impl RiskGuardPlugin for DailyLossGuard {
 
     fn evaluate<'a>(
         &'a self,
+        ctx: &'a RiskCheckContext,
+        config: &'a Value,
+    ) -> BoxFuture<'a, GuardVerdict> {
+        self.evaluate_for_user(crate::config_store::OWNER_USER_ID, ctx, config)
+    }
+
+    fn evaluate_for_user<'a>(
+        &'a self,
+        user_id: &'a str,
         _ctx: &'a RiskCheckContext,
         config: &'a Value,
     ) -> BoxFuture<'a, GuardVerdict> {
@@ -350,11 +388,17 @@ impl RiskGuardPlugin for DailyLossGuard {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
 
+            let norm_uid = if user_id == "default" || user_id.trim().is_empty() {
+                crate::config_store::OWNER_USER_ID
+            } else {
+                user_id
+            };
             let gmt8 = FixedOffset::east_opt(8 * 3600).unwrap();
             let today_gmt8 = Utc::now().with_timezone(&gmt8).date_naive();
             let rows = sqlx::query(
-                "SELECT realized_pnl, closed_at FROM copy_trade_positions WHERE status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL AND closed_at IS NOT NULL",
+                "SELECT realized_pnl, closed_at FROM copy_trade_positions WHERE status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL AND closed_at IS NOT NULL AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
             )
+            .bind(norm_uid)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();

@@ -622,6 +622,8 @@ async fn update_my_copytrade_strategy(
         )
         .await?;
         let _ = state.config.reload_from_db(&state.pool).await;
+    } else {
+        state.user_runtimes.invalidate_user(&session.user_id).await;
     }
     state.r2_backup.trigger_sync();
     state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);

@@ -478,6 +478,7 @@ impl ExecutionVenuePlugin for HyperliquidVenue {
 }
 
 pub struct ExecutionRouter {
+    user_id: String,
     plugins: Arc<PluginRegistry>,
     binance_venue: Arc<BinanceFuturesVenue>,
     venues: RwLock<HashMap<String, Arc<dyn ExecutionVenuePlugin>>>,
@@ -485,6 +486,24 @@ pub struct ExecutionRouter {
 
 impl ExecutionRouter {
     pub fn new(
+        plugins: Arc<PluginRegistry>,
+        config: Arc<ConfigStore>,
+        binance: Arc<dyn BinanceApi>,
+        okx: Arc<OKXExchangeAdapter>,
+        hyperliquid: Arc<HyperliquidAdapter>,
+    ) -> Arc<Self> {
+        Self::new_for_user(
+            crate::config_store::OWNER_USER_ID,
+            plugins,
+            config,
+            binance,
+            okx,
+            hyperliquid,
+        )
+    }
+
+    pub fn new_for_user(
+        user_id: impl Into<String>,
         plugins: Arc<PluginRegistry>,
         config: Arc<ConfigStore>,
         binance: Arc<dyn BinanceApi>,
@@ -502,6 +521,7 @@ impl ExecutionRouter {
         map.insert(VENUE_HYPERLIQUID.to_string(), hl_venue);
 
         Arc::new(Self {
+            user_id: user_id.into(),
             plugins,
             binance_venue,
             venues: RwLock::new(map),
@@ -516,16 +536,25 @@ impl ExecutionRouter {
     }
 
     pub async fn resolve_venue_id(&self, symbol: &str, source_exchange: &str) -> String {
-        if !self.plugins.is_enabled(VENUE_ROUTER) {
+        if !self
+            .plugins
+            .is_enabled_for_user(&self.user_id, VENUE_ROUTER)
+            .await
+        {
             return VENUE_BINANCE_FUTURES.to_string();
         }
-        let router_cfg = self.plugins.get_config(VENUE_ROUTER);
+        let router_cfg = self
+            .plugins
+            .get_config_for_user(&self.user_id, VENUE_ROUTER)
+            .await;
         let venues = self.venues.read().await;
         let sym_up = symbol.trim().to_uppercase();
 
         if let Some(routes) = router_cfg.get("symbol_routes").and_then(|v| v.as_object()) {
             if let Some(target) = routes.get(&sym_up).and_then(|v| v.as_str()) {
-                if venues.contains_key(target) && self.plugins.is_enabled(target) {
+                if venues.contains_key(target)
+                    && self.plugins.is_enabled_for_user(&self.user_id, target).await
+                {
                     return target.to_string();
                 }
             }
@@ -543,14 +572,21 @@ impl ExecutionRouter {
                 _ => None,
             };
             if let Some(v) = mapped {
-                if venues.contains_key(v) && self.plugins.is_enabled(v) {
+                if venues.contains_key(v)
+                    && self.plugins.is_enabled_for_user(&self.user_id, v).await
+                {
                     return v.to_string();
                 }
             }
         }
 
         if let Some(default_v) = router_cfg.get("default_venue").and_then(|v| v.as_str()) {
-            if venues.contains_key(default_v) && self.plugins.is_enabled(default_v) {
+            if venues.contains_key(default_v)
+                && self
+                    .plugins
+                    .is_enabled_for_user(&self.user_id, default_v)
+                    .await
+            {
                 return default_v.to_string();
             }
         }
@@ -559,7 +595,10 @@ impl ExecutionRouter {
     }
 
     pub async fn resolve_binance_position_side(&self, pos_side: &str) -> &'static str {
-        let cfg = self.plugins.get_config(VENUE_BINANCE_FUTURES);
+        let cfg = self
+            .plugins
+            .get_config_for_user(&self.user_id, VENUE_BINANCE_FUTURES)
+            .await;
         self.binance_venue
             .resolve_position_side(&cfg, pos_side)
             .await
@@ -578,31 +617,40 @@ impl ExecutionRouter {
                 raw: json!({}),
             };
         };
-        let cfg = self.plugins.get_config(venue_id);
+        let cfg = self
+            .plugins
+            .get_config_for_user(&self.user_id, venue_id)
+            .await;
         v.execute_order(req, &cfg).await
     }
 
     pub async fn list_venues(&self) -> Value {
-        let venues = self.venues.read().await;
-        let mut items: Vec<Value> = venues
-            .values()
-            .map(|v| {
-                let id = v.venue_id();
-                json!({
-                    "id": id,
-                    "name": v.display_name(),
-                    "enabled": self.plugins.is_enabled(id),
-                    "config": self.plugins.get_config(id),
-                })
-            })
-            .collect();
-        items.sort_by(|a, b| {
-            let ka = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let kb = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            ka.cmp(kb)
-        });
+        let venue_list: Vec<(String, String)> = {
+            let venues = self.venues.read().await;
+            let mut list: Vec<(String, String)> = venues
+                .values()
+                .map(|v| (v.venue_id().to_string(), v.display_name().to_string()))
+                .collect();
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list
+        };
+        let mut items: Vec<Value> = Vec::with_capacity(venue_list.len());
+        for (id, name) in venue_list {
+            let enabled = self.plugins.is_enabled_for_user(&self.user_id, &id).await;
+            let config = self.plugins.get_config_for_user(&self.user_id, &id).await;
+            items.push(json!({
+                "id": id,
+                "name": name,
+                "enabled": enabled,
+                "config": config,
+            }));
+        }
+        let router_cfg = self
+            .plugins
+            .get_config_for_user(&self.user_id, VENUE_ROUTER)
+            .await;
         json!({
-            "router": self.plugins.get_config(VENUE_ROUTER),
+            "router": router_cfg,
             "venues": items,
         })
     }

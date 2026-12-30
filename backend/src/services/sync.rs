@@ -21,6 +21,7 @@ use crate::{
         detector::ChangeDetector,
         metrics::MetricsRegistry,
         notifier::{format_gmt8_now, NotifierBackend, NotifyOutcome, StateDeltaEvent},
+        user_runtime::UserRuntimeManager,
     },
 };
 
@@ -51,6 +52,7 @@ pub struct SyncService {
     error_streaks: Mutex<HashMap<i64, u32>>,
     last_polled_write: Mutex<HashMap<i64, i64>>,
     state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
+    user_runtimes: Option<Arc<UserRuntimeManager>>,
 }
 
 impl SyncService {
@@ -77,6 +79,7 @@ impl SyncService {
             error_streaks: Mutex::new(HashMap::new()),
             last_polled_write: Mutex::new(HashMap::new()),
             state_delta_tx: None,
+            user_runtimes: None,
         }
     }
 
@@ -104,7 +107,81 @@ impl SyncService {
             error_streaks: Mutex::new(HashMap::new()),
             last_polled_write: Mutex::new(HashMap::new()),
             state_delta_tx: None,
+            user_runtimes: None,
         }
+    }
+
+    pub fn with_user_runtimes(mut self, runtimes: Arc<UserRuntimeManager>) -> Self {
+        self.user_runtimes = Some(runtimes);
+        self
+    }
+
+    async fn dispatch_copytrade_for_all_users(
+        &self,
+        ev: &PositionEvent,
+        trader_unique_code: &str,
+        trader_name: &str,
+    ) {
+        self.copytrade
+            .process_event(ev, trader_unique_code, trader_name)
+            .await;
+
+        let Some(ref runtimes) = self.user_runtimes else {
+            return;
+        };
+
+        let is_exit = matches!(ev.event_type.as_str(), "CLOSE" | "REDUCE");
+        let member_ids: Vec<String> = if is_exit {
+            sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT DISTINCT u.id
+                FROM users u
+                WHERE u.status = 'active' AND u.role != 'owner'
+                  AND (
+                    EXISTS (
+                        SELECT 1 FROM trader_subscriptions s
+                        JOIN user_configs c ON c.user_id = u.id AND c.key = 'copytrade.strategy'
+                        WHERE s.user_id = u.id AND s.trader_id = ?1 AND s.is_active = 1
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM copy_trade_positions p
+                        WHERE p.user_id = u.id AND p.trader_id = ?1 AND p.status = 'open' AND p.is_deleted = 0
+                    )
+                  )
+                "#,
+            )
+            .bind(ev.trader_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT DISTINCT u.id
+                FROM users u
+                JOIN trader_subscriptions s ON s.user_id = u.id AND s.trader_id = ?1 AND s.is_active = 1
+                JOIN user_configs c ON c.user_id = u.id AND c.key = 'copytrade.strategy'
+                WHERE u.status = 'active' AND u.role != 'owner'
+                "#,
+            )
+            .bind(ev.trader_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        };
+
+        if member_ids.is_empty() {
+            return;
+        }
+
+        let futs = member_ids.into_iter().map(|uid| async move {
+            if let Some(member_ct) = runtimes.get_or_build_copytrade(&uid).await {
+                member_ct
+                    .process_event(ev, trader_unique_code, trader_name)
+                    .await;
+            }
+        });
+        futures::future::join_all(futs).await;
     }
 
     pub fn with_hyperliquid(
@@ -664,8 +741,7 @@ impl SyncService {
 
         // 3. Dispatch copy-trading + in-app alert outside DB transaction
         for ev in &dedup_fallback_closes {
-            self.copytrade
-                .process_event(ev, &trader.unique_code, &trader_name)
+            self.dispatch_copytrade_for_all_users(ev, &trader.unique_code, &trader_name)
                 .await;
         }
 
@@ -674,8 +750,7 @@ impl SyncService {
                 let ms = (age_sec.clamp(0.0, 600.0) * 1000.0).round() as u64;
                 self.metrics.record_signal_latency_ms(ms);
             }
-            self.copytrade
-                .process_event(ev, &trader.unique_code, &trader_name)
+            self.dispatch_copytrade_for_all_users(ev, &trader.unique_code, &trader_name)
                 .await;
 
             let subs = sqlx::query(

@@ -177,9 +177,15 @@ pub struct CopyTradePosition {
     pub updated_at: DateTime<Utc>,
 }
 
+fn default_pending_user_id() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopyTradePendingOrder {
     pub id: i64,
+    #[serde(default = "default_pending_user_id")]
+    pub user_id: String,
     pub trader_id: i64,
     pub sub_pos_id: String,
     pub inst_id: String,

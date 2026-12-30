@@ -759,6 +759,7 @@ async fn delete_trader(
             .is_ok()
             {
                 let _ = state.config.reload_from_db(&state.pool).await;
+                state.user_runtimes.invalidate_user(&session.user_id).await;
                 state.emit_user_state_delta(&session.user_id, "copytrade", "updated", None);
             }
         }

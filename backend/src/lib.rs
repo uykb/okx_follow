@@ -52,7 +52,7 @@ use crate::{
         rules::CopyRuleEngine,
         sentinels::SentinelsService,
         sync::SyncService,
-        user_runtime::UserRuntimeManager,
+        user_runtime::{CopyTradeRuntimeDeps, UserRuntimeManager},
     },
 };
 
@@ -227,6 +227,29 @@ impl AppState {
         )
         .with_state_delta_tx(state_delta_tx.clone());
         plugins.register_strategy_provider(martin_manager.clone());
+        let user_runtimes = Arc::new(
+            UserRuntimeManager::new(pool.clone(), config.clone()).with_copytrade_deps(
+                CopyTradeRuntimeDeps {
+                    okx_ws: okx_ws.clone(),
+                    hyperliquid: hyperliquid.clone(),
+                    binance_lead: binance_lead.clone(),
+                    plugins: plugins.clone(),
+                    notifier: notifier.clone(),
+                    pending_service: pending_service.clone(),
+                    symbol_locks: symbol_locks.clone(),
+                    risk: risk.clone(),
+                    outbox: outbox.clone(),
+                    rules: rules.clone(),
+                    metrics: metrics.clone(),
+                    state_delta_tx: state_delta_tx.clone(),
+                    owner_copytrade: copytrade.clone(),
+                    owner_execution_router: execution_router.clone(),
+                },
+            ),
+        );
+        pending_service.bind_user_runtimes(&user_runtimes);
+        outbox.bind_user_runtimes(&user_runtimes);
+
         let sync_service = Arc::new(
             SyncService::with_config(
                 pool.clone(),
@@ -239,13 +262,13 @@ impl AppState {
             )
             .with_hyperliquid(hyperliquid.clone(), plugins.clone())
             .with_binance_lead(binance_lead.clone())
-            .with_state_delta_tx(state_delta_tx.clone()),
+            .with_state_delta_tx(state_delta_tx.clone())
+            .with_user_runtimes(user_runtimes.clone()),
         );
         let scheduler = Arc::new(Scheduler::with_plugins(
             sync_service.clone(),
             plugins.clone(),
         ));
-        let user_runtimes = Arc::new(UserRuntimeManager::new(pool.clone(), config.clone()));
 
         Self {
             pool,

@@ -159,7 +159,7 @@ pub fn infer_severity_and_category(plain_text: &str) -> (&'static str, &'static 
     (severity, category)
 }
 
-fn split_title_and_body(plain: &str) -> (String, String) {
+pub fn split_title_and_body(plain: &str) -> (String, String) {
     let mut lines = plain.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or("系统通知");
     let title: String = first.chars().take(80).collect();

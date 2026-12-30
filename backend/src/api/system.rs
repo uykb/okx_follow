@@ -1110,6 +1110,7 @@ async fn update_system_config(
             &session.username,
         )
         .await?;
+        state.user_runtimes.invalidate_user(&session.user_id).await;
         updated_sections.push(KEY_COPYTRADE_STRATEGY);
     }
 

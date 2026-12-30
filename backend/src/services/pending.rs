@@ -1,4 +1,9 @@
-use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    str::FromStr,
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -13,15 +18,28 @@ use crate::{
         binance_ws::{BinanceUserStreamHub, UserOrderUpdate},
     },
     config::Settings,
-    config_store::ConfigStore,
+    config_store::{ConfigStore, OWNER_USER_ID},
     db::{row_to_copy_position, row_to_pending_order},
     models::CopyTradePendingOrder,
     services::{
         locks::SymbolLockRegistry,
-        notifier::{NotifierBackend, StateDeltaEvent},
+        notifier::{
+            infer_severity_and_category, split_title_and_body, strip_html_tags, NotifierBackend,
+            StateDeltaEvent,
+        },
         outbox::OutboxWorker,
+        user_runtime::UserRuntimeManager,
     },
 };
+
+fn normalize_uid(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        OWNER_USER_ID
+    } else {
+        trimmed
+    }
+}
 
 pub struct PendingOrderService {
     pool: SqlitePool,
@@ -32,6 +50,7 @@ pub struct PendingOrderService {
     outbox: Arc<OutboxWorker>,
     user_stream: Option<Arc<BinanceUserStreamHub>>,
     state_delta_tx: Option<tokio::sync::broadcast::Sender<StateDeltaEvent>>,
+    user_runtimes: Arc<OnceLock<Weak<UserRuntimeManager>>>,
 }
 
 impl PendingOrderService {
@@ -70,7 +89,12 @@ impl PendingOrderService {
             outbox,
             user_stream: None,
             state_delta_tx: None,
+            user_runtimes: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn bind_user_runtimes(&self, mgr: &Arc<UserRuntimeManager>) {
+        let _ = self.user_runtimes.set(Arc::downgrade(mgr));
     }
 
     pub fn with_user_stream(mut self, user_stream: Arc<BinanceUserStreamHub>) -> Self {
@@ -90,6 +114,55 @@ impl PendingOrderService {
         if let Some(ref tx) = self.state_delta_tx {
             let _ = tx.send(StateDeltaEvent::global(topic, action, symbol));
         }
+    }
+
+    fn emit_user_delta(&self, user_id: &str, topic: &str, action: &str, symbol: Option<&str>) {
+        if let Some(ref tx) = self.state_delta_tx {
+            let _ = tx.send(StateDeltaEvent::for_user(
+                normalize_uid(user_id),
+                topic,
+                action,
+                symbol,
+            ));
+        }
+    }
+
+    async fn resolve_binance_for_user(&self, user_id: &str) -> Option<Arc<dyn BinanceApi>> {
+        let norm_uid = normalize_uid(user_id);
+        if norm_uid == OWNER_USER_ID {
+            return Some(self.binance.clone());
+        }
+        let mgr = self.user_runtimes.get()?.upgrade()?;
+        mgr.load_user_binance_api(norm_uid).await
+    }
+
+    async fn resolve_expire_fallback_for_user(&self, user_id: &str) -> bool {
+        let norm_uid = normalize_uid(user_id);
+        if norm_uid == OWNER_USER_ID {
+            return self.config.snapshot().copy_limit_expire_fallback_market;
+        }
+        if let Some(mgr) = self.user_runtimes.get().and_then(|w| w.upgrade()) {
+            return mgr
+                .load_user_copytrade_strategy(norm_uid)
+                .await
+                .limit_expire_fallback_market;
+        }
+        false
+    }
+
+    async fn notify_user_html(&self, user_id: &str, html_msg: &str) {
+        let norm_uid = normalize_uid(user_id);
+        if norm_uid == OWNER_USER_ID {
+            self.notifier.send_html_message(html_msg).await;
+            return;
+        }
+        let plain = strip_html_tags(html_msg);
+        let (severity, category) = infer_severity_and_category(&plain);
+        let (title, body) = split_title_and_body(&plain);
+        let _ = self
+            .notifier
+            .send_user_structured_alert(norm_uid, category, severity, &title, &body)
+            .await;
     }
 
     pub fn spawn_background(
@@ -163,8 +236,12 @@ impl PendingOrderService {
                             }
                         }
                         _ = fallback_poll_ticker.tick() => {
-                            if !hub.is_connected() && svc.poll_once().await > 0 {
-                                svc.emit_delta("copytrade", "pending", None);
+                            if !hub.is_connected() {
+                                if svc.poll_once().await > 0 {
+                                    svc.emit_delta("copytrade", "pending", None);
+                                }
+                            } else {
+                                let _ = svc.poll_member_orders_once().await;
                             }
                         }
                         _ = safety_ticker.tick() => {
@@ -226,6 +303,7 @@ impl PendingOrderService {
     #[allow(clippy::too_many_arguments)]
     async fn insert_order_log(
         &self,
+        user_id: &str,
         trader_id: i64,
         sub_pos_id: &str,
         action: &str,
@@ -240,6 +318,12 @@ impl PendingOrderService {
         error_message: Option<&str>,
         raw_response: &Value,
     ) {
+        let norm_uid = normalize_uid(user_id);
+        let db_uid = if norm_uid == OWNER_USER_ID {
+            "default"
+        } else {
+            norm_uid
+        };
         let now_str = Utc::now().to_rfc3339();
         let _ = sqlx::query(
             r#"
@@ -249,13 +333,14 @@ impl PendingOrderService {
                 notional_usd, status, error_message, raw_response,
                 created_at, updated_at, is_deleted
             ) VALUES (
-                'default', ?1, ?2, ?3, ?4,
-                ?5, ?6, ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?14, 0
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?15, 0
             )
             "#,
         )
+        .bind(db_uid)
         .bind(trader_id)
         .bind(sub_pos_id)
         .bind(action)
@@ -286,16 +371,19 @@ impl PendingOrderService {
         if delta_qty <= Decimal::ZERO {
             return None;
         }
+        let norm_uid = normalize_uid(&pending.user_id);
         let now_str = Utc::now().to_rfc3339();
         let row = sqlx::query(
             r#"
             SELECT * FROM copy_trade_positions
             WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status = 'open' AND is_deleted = 0
+              AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
             LIMIT 1
             "#,
         )
         .bind(pending.trader_id)
         .bind(&pending.sub_pos_id)
+        .bind(norm_uid)
         .fetch_optional(&self.pool)
         .await
         .ok()
@@ -362,6 +450,7 @@ impl PendingOrderService {
         };
 
         self.insert_order_log(
+            norm_uid,
             pending.trader_id,
             &pending.sub_pos_id,
             "LIMIT_FILL",
@@ -387,12 +476,14 @@ impl PendingOrderService {
         pending_qty: Option<Decimal>,
         pending_status: Option<&str>,
     ) {
+        let norm_uid = normalize_uid(&pending.user_id);
         let now_str = Utc::now().to_rfc3339();
         let _ = sqlx::query(
             r#"
             UPDATE copy_trade_positions
             SET pending_qty = ?1, pending_status = ?2, updated_at = ?3
             WHERE trader_id = ?4 AND sub_pos_id = ?5 AND is_deleted = 0
+              AND (user_id = ?6 OR (?6 = 'owner' AND user_id = 'default'))
             "#,
         )
         .bind(pending_qty.map(|d| d.to_string()))
@@ -400,8 +491,32 @@ impl PendingOrderService {
         .bind(&now_str)
         .bind(pending.trader_id)
         .bind(&pending.sub_pos_id)
+        .bind(norm_uid)
         .execute(&self.pool)
         .await;
+    }
+
+    pub async fn poll_member_orders_once(&self) -> usize {
+        let rows = sqlx::query(
+            r#"
+            SELECT * FROM copy_trade_pending_orders
+            WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+              AND user_id NOT IN ('owner', 'default')
+            ORDER BY id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let pendings: Vec<CopyTradePendingOrder> = rows.iter().map(row_to_pending_order).collect();
+        let mut processed = 0usize;
+        for pending in pendings {
+            processed += 1;
+            self.reconcile_one(&pending).await;
+            self.emit_user_delta(&pending.user_id, "copytrade", "pending", Some(&pending.binance_symbol));
+        }
+        processed
     }
 
     pub async fn poll_once(&self) -> usize {
@@ -470,6 +585,7 @@ impl PendingOrderService {
                     r#"
                     SELECT * FROM copy_trade_pending_orders
                     WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND user_id IN ('owner', 'default')
                       AND (binance_order_id = ?1 OR client_order_id = ?2)
                     LIMIT 1
                     "#,
@@ -486,6 +602,7 @@ impl PendingOrderService {
                     r#"
                     SELECT * FROM copy_trade_pending_orders
                     WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND user_id IN ('owner', 'default')
                       AND binance_order_id = ?1
                     LIMIT 1
                     "#,
@@ -501,6 +618,7 @@ impl PendingOrderService {
                     r#"
                     SELECT * FROM copy_trade_pending_orders
                     WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND user_id IN ('owner', 'default')
                       AND client_order_id = ?1
                     LIMIT 1
                     "#,
@@ -518,7 +636,10 @@ impl PendingOrderService {
             return false;
         };
         let candidate = row_to_pending_order(&row);
-        let lock = self.symbol_locks.get(&candidate.binance_symbol).await;
+        let lock = self
+            .symbol_locks
+            .get_for_user(OWNER_USER_ID, &candidate.binance_symbol)
+            .await;
         let _guard = lock.lock().await;
 
         // Re-read inside the symbol lock to prevent duplicate delta accounting with REST reconciliation.
@@ -552,13 +673,24 @@ impl PendingOrderService {
     }
 
     async fn reconcile_one(&self, pending: &CopyTradePendingOrder) {
-        let lock = self.symbol_locks.get(&pending.binance_symbol).await;
+        let norm_uid = normalize_uid(&pending.user_id).to_string();
+        let Some(bn) = self.resolve_binance_for_user(&norm_uid).await else {
+            tracing::warn!(
+                pending_id = pending.id,
+                user_id = %norm_uid,
+                "Skipping pending order reconcile: user Binance client unavailable"
+            );
+            return;
+        };
+        let lock = self
+            .symbol_locks
+            .get_for_user(&norm_uid, &pending.binance_symbol)
+            .await;
         let _guard = lock.lock().await;
 
         let now = Utc::now();
 
-        let query_res = self
-            .binance
+        let query_res = bn
             .query_order(
                 &pending.binance_symbol,
                 pending.binance_order_id.as_deref(),
@@ -661,7 +793,7 @@ impl PendingOrderService {
                     effective_px,
                     crate::services::notifier::format_gmt8(now)
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_user_html(&pending.user_id, &msg).await;
                 return;
             }
         }
@@ -743,8 +875,11 @@ impl PendingOrderService {
         known_filled: Decimal,
         known_px: Decimal,
     ) {
-        let cancel_res = self
-            .binance
+        let norm_uid = normalize_uid(&pending.user_id);
+        let Some(bn) = self.resolve_binance_for_user(norm_uid).await else {
+            return;
+        };
+        let cancel_res = bn
             .cancel_order(
                 &pending.binance_symbol,
                 pending.binance_order_id.as_deref(),
@@ -779,17 +914,15 @@ impl PendingOrderService {
         let now_str = now.to_rfc3339();
         let mut final_status = "EXPIRED";
 
-        if self.config.snapshot().copy_limit_expire_fallback_market && unfilled_qty > Decimal::ZERO {
-            if let Some(rules) = self.binance.get_symbol_rules(&pending.binance_symbol).await {
-                let mkt_px = self
-                    .binance
+        if self.resolve_expire_fallback_for_user(norm_uid).await && unfilled_qty > Decimal::ZERO {
+            if let Some(rules) = bn.get_symbol_rules(&pending.binance_symbol).await {
+                let mkt_px = bn
                     .get_symbol_price(&pending.binance_symbol)
                     .await
                     .unwrap_or(pending.limit_price);
                 unfilled_qty = format_quantity(unfilled_qty, rules.step_size);
                 if unfilled_qty >= rules.min_qty && unfilled_qty * mkt_px >= rules.min_notional {
-                    let mkt_res = self
-                        .binance
+                    let mkt_res = bn
                         .place_market_order(
                             &pending.binance_symbol,
                             &pending.side,
@@ -817,6 +950,7 @@ impl PendingOrderService {
                                 .or_else(|| v.as_u64().map(|n| n.to_string()))
                         });
                         self.insert_order_log(
+                            norm_uid,
                             pending.trader_id,
                             &pending.sub_pos_id,
                             "LIMIT_EXPIRE_MARKET",
@@ -872,6 +1006,7 @@ impl PendingOrderService {
 
         if final_status == "EXPIRED" {
             self.insert_order_log(
+                norm_uid,
                 pending.trader_id,
                 &pending.sub_pos_id,
                 "LIMIT_EXPIRE",
@@ -903,7 +1038,7 @@ impl PendingOrderService {
                 latest_filled,
                 crate::services::notifier::format_gmt8(now)
             );
-            self.notifier.send_html_message(&msg).await;
+            self.notify_user_html(norm_uid, &msg).await;
         }
     }
 
@@ -914,15 +1049,37 @@ impl PendingOrderService {
         sub_pos_id: &str,
         binance_symbol_fallback: Option<&str>,
     ) -> usize {
+        self.cancel_for_sub_pos_for_user(
+            OWNER_USER_ID,
+            trader_id,
+            sub_pos_id,
+            binance_symbol_fallback,
+        )
+        .await
+    }
+
+    pub async fn cancel_for_sub_pos_for_user(
+        &self,
+        user_id: &str,
+        trader_id: i64,
+        sub_pos_id: &str,
+        binance_symbol_fallback: Option<&str>,
+    ) -> usize {
+        let norm_uid = normalize_uid(user_id);
+        let Some(bn) = self.resolve_binance_for_user(norm_uid).await else {
+            return 0;
+        };
         let mut rows = sqlx::query(
             r#"
             SELECT * FROM copy_trade_pending_orders
             WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+              AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
             ORDER BY id ASC
             "#,
         )
         .bind(trader_id)
         .bind(sub_pos_id)
+        .bind(norm_uid)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -933,11 +1090,13 @@ impl PendingOrderService {
                     r#"
                     SELECT * FROM copy_trade_pending_orders
                     WHERE trader_id = ?1 AND binance_symbol = ?2 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0
+                      AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
                     ORDER BY id ASC
                     "#,
                 )
                 .bind(trader_id)
                 .bind(sym)
+                .bind(norm_uid)
                 .fetch_all(&self.pool)
                 .await
                 .unwrap_or_default();
@@ -949,8 +1108,7 @@ impl PendingOrderService {
         let now_str = Utc::now().to_rfc3339();
 
         for pending in pendings {
-            let cancel_res = self
-                .binance
+            let cancel_res = bn
                 .cancel_order(
                     &pending.binance_symbol,
                     pending.binance_order_id.as_deref(),
@@ -976,7 +1134,8 @@ impl PendingOrderService {
                     "Failed cancelling pending order; enqueueing RETRY_CANCEL in outbox"
                 );
                 self.outbox
-                    .enqueue(
+                    .enqueue_for_user(
+                        norm_uid,
                         &format!("retry_cancel:{}", pending.id),
                         "RETRY_CANCEL",
                         json!({
@@ -989,6 +1148,7 @@ impl PendingOrderService {
                     )
                     .await;
                 self.insert_order_log(
+                    norm_uid,
                     pending.trader_id,
                     &pending.sub_pos_id,
                     "LIMIT_CANCEL",
@@ -1043,6 +1203,7 @@ impl PendingOrderService {
                 .await;
 
             self.insert_order_log(
+                norm_uid,
                 pending.trader_id,
                 &pending.sub_pos_id,
                 "LIMIT_CANCEL",
@@ -1068,14 +1229,28 @@ impl PendingOrderService {
     /// Sweep open orders on Binance that carry the system `okx_` clientOrderId prefix
     /// but are no longer tracked as active pending orders for an open target symbol.
     pub async fn sweep_orphan_open_orders(&self, open_target_symbols: &HashSet<String>) -> usize {
-        let open_orders = self.binance.query_open_orders(None).await;
+        self.sweep_orphan_open_orders_for_user(OWNER_USER_ID, open_target_symbols)
+            .await
+    }
+
+    pub async fn sweep_orphan_open_orders_for_user(
+        &self,
+        user_id: &str,
+        open_target_symbols: &HashSet<String>,
+    ) -> usize {
+        let norm_uid = normalize_uid(user_id);
+        let Some(bn) = self.resolve_binance_for_user(norm_uid).await else {
+            return 0;
+        };
+        let open_orders = bn.query_open_orders(None).await;
         if open_orders.is_empty() {
             return 0;
         }
 
         let active_rows = sqlx::query_as::<_, (Option<String>, Option<String>, String)>(
-            "SELECT binance_order_id, client_order_id, binance_symbol FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+            "SELECT binance_order_id, client_order_id, binance_symbol FROM copy_trade_pending_orders WHERE status IN ('PENDING', 'PARTIAL') AND is_deleted = 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))",
         )
+        .bind(norm_uid)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -1123,15 +1298,13 @@ impl PendingOrderService {
                 continue;
             }
 
-            let lock = self.symbol_locks.get(&sym).await;
+            let lock = self.symbol_locks.get_for_user(norm_uid, &sym).await;
             let _guard = lock.lock().await;
-            let res = self
-                .binance
-                .cancel_order(&sym, oid_opt.as_deref(), Some(&cid))
-                .await;
+            let res = bn.cancel_order(&sym, oid_opt.as_deref(), Some(&cid)).await;
             if res.success {
                 cancelled += 1;
                 tracing::warn!(
+                    user_id = norm_uid,
                     symbol = %sym,
                     client_order_id = %cid,
                     tracked_active,
@@ -1146,7 +1319,7 @@ impl PendingOrderService {
                      ℹ️ 说明: 检测到遗留系统挂单且无对应活跃跟单仓位，已自动撤单。\n\
                      ━━━━━━━━━━━━━━━━━━━━"
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_user_html(norm_uid, &msg).await;
             }
         }
         cancelled

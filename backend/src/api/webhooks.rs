@@ -435,7 +435,7 @@ async fn receive_user_webhook_signal(
     }))
     .unwrap_or_else(|_| "{}".to_string());
 
-    sqlx::query(
+    let ev_row = sqlx::query(
         r#"
         INSERT INTO position_events (
             user_id, dedup_id, trader_id, sub_pos_id, event_type,
@@ -445,7 +445,7 @@ async fn receive_user_webhook_signal(
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10, ?11,
             'SENT', ?12, ?12, 0
-        )
+        ) RETURNING *
         "#,
     )
     .bind(&target_user_id)
@@ -460,8 +460,29 @@ async fn receive_user_webhook_signal(
     .bind(pos_size.map(|d| d.to_string()))
     .bind(&raw_json)
     .bind(&now_str)
-    .execute(&state.pool)
+    .fetch_one(&state.pool)
     .await?;
+
+    let member_copy_enabled = state
+        .user_runtimes
+        .load_user_copytrade_strategy(&target_user_id)
+        .await
+        .enabled;
+    if member_copy_enabled
+        && cfg
+            .get("auto_copytrade")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        if let Some(member_ct) = state
+            .user_runtimes
+            .get_or_build_copytrade(&target_user_id)
+            .await
+        {
+            let ev = crate::db::row_to_event(&ev_row);
+            member_ct.process_webhook_event(&ev, &trader_name).await;
+        }
+    }
 
     state
         .notifier

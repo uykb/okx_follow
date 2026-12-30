@@ -163,6 +163,14 @@ pub trait RiskGuardPlugin: Send + Sync {
         ctx: &'a RiskCheckContext,
         config: &'a Value,
     ) -> BoxFuture<'a, GuardVerdict>;
+    fn evaluate_for_user<'a>(
+        &'a self,
+        _user_id: &'a str,
+        ctx: &'a RiskCheckContext,
+        config: &'a Value,
+    ) -> BoxFuture<'a, GuardVerdict> {
+        self.evaluate(ctx, config)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1127,6 +1135,79 @@ impl PluginRegistry {
         })
     }
 
+    async fn load_user_plugin_map(&self, user_id: &str) -> HashMap<String, PluginStateEntry> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM user_configs WHERE user_id = ?1 AND key = 'plugins.user_registry' LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+    }
+
+    pub async fn is_enabled_for_user(&self, user_id: &str, id: &str) -> bool {
+        if user_id == crate::config_store::OWNER_USER_ID
+            || user_id == "default"
+            || plugin_scope(id) == "platform"
+        {
+            return self.is_enabled(id);
+        }
+        if is_owner_only_plugin(id) {
+            return false;
+        }
+        let user_map = self.load_user_plugin_map(user_id).await;
+        let metas = self.metas.read().unwrap();
+        let Some(meta) = metas.get(id) else {
+            return false;
+        };
+        if meta.core {
+            return true;
+        }
+        user_map
+            .get(id)
+            .map(|e| e.enabled)
+            .unwrap_or(meta.default_enabled)
+    }
+
+    pub async fn get_config_for_user(&self, user_id: &str, id: &str) -> Value {
+        if user_id == crate::config_store::OWNER_USER_ID
+            || user_id == "default"
+            || plugin_scope(id) == "platform"
+        {
+            return self.get_config(id);
+        }
+        let user_map = self.load_user_plugin_map(user_id).await;
+        if let Some(entry) = user_map.get(id) {
+            return entry.config.clone();
+        }
+        self.defaults
+            .read()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    }
+
+    pub async fn enabled_guard_ids_for_user(&self, user_id: &str) -> Vec<String> {
+        let guard_ids: Vec<String> = self
+            .risk_guards
+            .read()
+            .unwrap()
+            .iter()
+            .map(|g| g.meta().id)
+            .collect();
+        let mut out = Vec::new();
+        for id in guard_ids {
+            if self.is_enabled_for_user(user_id, &id).await {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     pub fn enabled_guard_ids(&self) -> Vec<String> {
         let guards = self.risk_guards.read().unwrap();
         guards
@@ -1258,6 +1339,15 @@ impl PluginRegistry {
     }
 
     pub async fn evaluate_risk_guards(&self, ctx: &RiskCheckContext) -> GuardVerdict {
+        self.evaluate_risk_guards_for_user(crate::config_store::OWNER_USER_ID, ctx)
+            .await
+    }
+
+    pub async fn evaluate_risk_guards_for_user(
+        &self,
+        user_id: &str,
+        ctx: &RiskCheckContext,
+    ) -> GuardVerdict {
         // CLOSE / REDUCE orders are ALWAYS exempt from risk guards
         if ctx.reduce_only {
             return GuardVerdict::Approve;
@@ -1266,11 +1356,11 @@ impl PluginRegistry {
         let guards: Vec<Arc<dyn RiskGuardPlugin>> = self.risk_guards.read().unwrap().clone();
         for guard in guards {
             let id = guard.meta().id;
-            if !self.is_enabled(&id) {
+            if !self.is_enabled_for_user(user_id, &id).await {
                 continue;
             }
-            let cfg = self.get_config(&id);
-            match guard.evaluate(ctx, &cfg).await {
+            let cfg = self.get_config_for_user(user_id, &id).await;
+            match guard.evaluate_for_user(user_id, ctx, &cfg).await {
                 GuardVerdict::Approve => {}
                 reject => return reject,
             }

@@ -77,6 +77,10 @@ impl RiskEngine {
         self.plugins.enabled_guard_ids()
     }
 
+    pub async fn enabled_guard_ids_for(&self, user_id: &str) -> Vec<String> {
+        self.plugins.enabled_guard_ids_for_user(user_id).await
+    }
+
     pub fn is_plugin_enabled(&self, id: &str) -> bool {
         self.plugins.is_enabled(id)
     }
@@ -364,7 +368,7 @@ impl RiskEngine {
             return base;
         }
 
-        match self.plugins.evaluate_risk_guards(ctx).await {
+        match self.plugins.evaluate_risk_guards_for_user(user_id, ctx).await {
             GuardVerdict::Approve => RiskVerdict::Approve,
             GuardVerdict::Reject {
                 code,

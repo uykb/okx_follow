@@ -626,6 +626,40 @@ async fn reconcile_for_user(state: &AppState, session: &AuthSession) -> LiveBina
         margin_balance,
     };
     *entry.live_cache.write().await = (now_ts, snap.clone());
+
+    // Reconcile any member copy positions that are now flat on Binance so close_price/realized_pnl backfill cleanly.
+    let open_member_rows = sqlx::query(
+        "SELECT * FROM copy_trade_positions WHERE user_id = ?1 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+    )
+    .bind(&session.user_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    if !open_member_rows.is_empty() {
+        let mut flat_by_symbol: HashMap<String, Vec<crate::models::CopyTradePosition>> =
+            HashMap::new();
+        for row in &open_member_rows {
+            let pos = row_to_copy_position(row);
+            if !snap.positions.contains_key(&pos.binance_symbol) {
+                flat_by_symbol
+                    .entry(pos.binance_symbol.clone())
+                    .or_default()
+                    .push(pos);
+            }
+        }
+        let now_str = Utc::now().to_rfc3339();
+        for (sym, flat_rows) in flat_by_symbol {
+            CopyTradeService::close_flat_binance_positions_with_trades(
+                &state.pool,
+                client.as_ref(),
+                &flat_rows,
+                &sym,
+                &now_str,
+            )
+            .await;
+        }
+    }
+
     snap
 }
 
@@ -1051,7 +1085,7 @@ async fn get_risk_status(
         "consecutive_failures": cfg.consecutive_failures,
         "total_exposure_usd": total_exposure_usd.to_string(),
         "today_realized_loss_usd": today_realized_loss_usd.to_string(),
-        "active_guards": state.risk.enabled_guard_ids(),
+        "active_guards": state.risk.enabled_guard_ids_for(&session.user_id).await,
     }))))
 }
 
@@ -1183,23 +1217,30 @@ async fn emergency_close_positions(
     headers: HeaderMap,
     payload: Option<Json<EmergencyClosePayload>>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    if !session.is_owner() {
-        return Err(AppError::bad_request(
-            40010,
-            "成员级后台跟单执行引擎尚未独立挂载，请直接前往交易所平仓",
-        ));
-    }
     let sym = payload.and_then(|p| p.0.symbol);
-    let result = state
-        .copytrade
-        .emergency_close(sym.as_deref(), &session.username)
-        .await
-        .map_err(AppError::Internal)?;
-
-    {
+    let result = if session.is_owner() {
+        let res = state
+            .copytrade
+            .emergency_close(sym.as_deref(), &session.username)
+            .await
+            .map_err(AppError::Internal)?;
         let mut cache = state.live_binance_cache.write().await;
         *cache = (0, LiveBinanceSnapshot::default());
-    }
+        res
+    } else {
+        let member_ct = state
+            .user_runtimes
+            .get_or_build_copytrade(&session.user_id)
+            .await
+            .ok_or_else(|| AppError::bad_request(40010, "请先配置交易所 API 凭证"))?;
+        let res = member_ct
+            .emergency_close(sym.as_deref(), &session.username)
+            .await
+            .map_err(AppError::Internal)?;
+        let entry = state.user_runtimes.get_or_build_entry(&session.user_id).await;
+        *entry.live_cache.write().await = (0, LiveBinanceSnapshot::default());
+        res
+    };
 
     let ip = extract_client_ip(&headers);
     record_audit_log(
@@ -1620,6 +1661,8 @@ async fn toggle_copytrade_target(
             .reload_from_db(&state.pool)
             .await
             .map_err(AppError::Internal)?;
+    } else {
+        state.user_runtimes.invalidate_user(&session.user_id).await;
     }
 
     let ip = extract_client_ip(&headers);

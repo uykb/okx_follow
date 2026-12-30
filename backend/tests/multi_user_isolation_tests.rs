@@ -1046,3 +1046,476 @@ async fn test_suspend_member_pauses_automation_without_closing_positions_and_pri
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_member_independent_auto_copytrade_open_add_close_and_notification_isolation() {
+    let (_tmp, pool, state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+
+    // 1. Alice subscribes to a shared trader (unique_code = "TRADER_BN_1").
+    let trader_code = "TRADER_BN_1";
+    let now_str = Utc::now().to_rfc3339();
+    let trader_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO monitored_traders (
+            user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval,
+            is_featured, created_at, updated_at, is_deleted
+        ) VALUES ('owner', 1, 'binance_lead', ?1, 'AlphaLead', 1, 10, 1, ?2, ?2, 0)
+        RETURNING id
+        "#,
+    )
+    .bind(trader_code)
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO trader_subscriptions (user_id, trader_id, slot_no, alias, alert_enabled, copy_enabled, is_active, created_at, updated_at)
+        VALUES (?1, ?2, 1, 'AlphaLead', 1, 1, 1, ?3, ?3)
+        "#,
+    )
+    .bind(&alice_id)
+    .bind(trader_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Owner is NOT targeting trader_code; Alice enables her own fixed_notional=50 strategy.
+    assert!(!state.copytrade.is_trader_target(trader_code));
+    let strat_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/copytrade/strategy")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "target_trader_codes": [trader_code],
+                        "sizing_mode": "fixed_notional",
+                        "fixed_notional_usd": 50.0,
+                        "margin_type": "CROSSED",
+                        "max_open_age_sec": 300,
+                        "below_min_action": "CLAMP_MIN",
+                        "leverage_mode": "FIXED",
+                        "fixed_leverage": 10
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(strat_resp.status(), StatusCode::OK);
+
+    // 3. Inject isolated FakeBinance client for Alice.
+    let alice_bn = Arc::new(FakeBinance::new());
+    state
+        .user_runtimes
+        .register_test_binance_client(&alice_id, alice_bn.clone())
+        .await;
+
+    let alice_ct = state
+        .user_runtimes
+        .get_or_build_copytrade(&alice_id)
+        .await
+        .expect("alice copytrade runtime must exist");
+    let now_ms = Utc::now().timestamp_millis();
+
+    // OPEN
+    let open_ev = PositionEvent {
+        id: 1,
+        dedup_id: "mu_open_1".to_string(),
+        trader_id,
+        sub_pos_id: "bn_BTCUSDT_long".to_string(),
+        event_type: "OPEN".to_string(),
+        inst_id: "BTCUSDT".to_string(),
+        pos_side: "long".to_string(),
+        trigger_price: Decimal::from(60_000),
+        current_price: Some(Decimal::from(60_000)),
+        pos_size: Some(Decimal::from_str("0.5").unwrap()),
+        raw_data: Some(json!({ "pos": "0.5", "signal_time_ms": now_ms, "open_time_ms": now_ms })),
+        notify_status: "PENDING".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: Utc::now(),
+    };
+    alice_ct.process_event(&open_ev, trader_code, "AlphaLead").await;
+    assert_eq!(alice_bn.orders.lock().await.len(), 1, "Alice must place OPEN order");
+
+    // ADD
+    let add_ev = PositionEvent {
+        id: 2,
+        dedup_id: "mu_add_1".to_string(),
+        event_type: "ADD".to_string(),
+        raw_data: Some(json!({ "pos": "1.0", "prev_size": "0.5", "cur_size": "1.0", "signal_time_ms": now_ms })),
+        ..open_ev.clone()
+    };
+    alice_ct.process_event(&add_ev, trader_code, "AlphaLead").await;
+    assert_eq!(alice_bn.orders.lock().await.len(), 2, "Alice must place ADD order");
+
+    // CLOSE
+    let close_ev = PositionEvent {
+        id: 3,
+        dedup_id: "mu_close_1".to_string(),
+        event_type: "CLOSE".to_string(),
+        ..open_ev.clone()
+    };
+    alice_ct.process_event(&close_ev, trader_code, "AlphaLead").await;
+    assert_eq!(alice_bn.orders.lock().await.len(), 3, "Alice must place CLOSE order");
+
+    // DB rows strictly scoped to Alice (0 rows for Owner/'default')
+    let alice_pos_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_trade_positions WHERE user_id = ?1 AND status = 'closed'",
+    )
+    .bind(&alice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let owner_pos_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_trade_positions WHERE user_id IN ('owner', 'default')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let alice_ord_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM copy_trade_orders WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let owner_ord_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM copy_trade_orders WHERE user_id IN ('owner', 'default')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(alice_pos_cnt, 1);
+    assert_eq!(owner_pos_cnt, 0);
+    assert_eq!(alice_ord_cnt, 3);
+    assert_eq!(owner_ord_cnt, 0);
+
+    // Copytrade alerts go exclusively to Alice, never to Owner
+    let alice_alerts: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM app_notifications WHERE user_id = ?1")
+            .bind(&alice_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let owner_alerts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM app_notifications WHERE user_id IN ('owner', 'default')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(alice_alerts >= 3, "expected Alice copytrade alerts >= 3, got {alice_alerts}");
+    assert_eq!(owner_alerts, 0, "Owner must not receive Alice copytrade alerts");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_member_close_exempt_from_disable_and_pause_guards() {
+    let (_tmp, pool, state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+    let trader_code = "TRADER_EXEMPT_1";
+    let now_str = Utc::now().to_rfc3339();
+    let trader_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO monitored_traders (
+            user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval,
+            is_featured, created_at, updated_at, is_deleted
+        ) VALUES ('owner', 1, 'okx', ?1, 'ExemptTrader', 1, 10, 1, ?2, ?2, 0)
+        RETURNING id
+        "#,
+    )
+    .bind(trader_code)
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Seed an open position for Alice while her copytrade is enabled.
+    let strat_on = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/copytrade/strategy")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "target_trader_codes": [trader_code],
+                        "sizing_mode": "fixed_notional",
+                        "fixed_notional_usd": 50.0,
+                        "max_open_age_sec": 300
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(strat_on.status(), StatusCode::OK);
+
+    let alice_bn = Arc::new(FakeBinance::new());
+    state
+        .user_runtimes
+        .register_test_binance_client(&alice_id, alice_bn.clone())
+        .await;
+    let now_ms = Utc::now().timestamp_millis();
+    let open_ev = PositionEvent {
+        id: 1,
+        dedup_id: "ex_open_1".to_string(),
+        trader_id,
+        sub_pos_id: "okx_ETHUSDT_long".to_string(),
+        event_type: "OPEN".to_string(),
+        inst_id: "ETH-USDT-SWAP".to_string(),
+        pos_side: "long".to_string(),
+        trigger_price: Decimal::from(3_000),
+        current_price: Some(Decimal::from(3_000)),
+        pos_size: Some(Decimal::ONE),
+        raw_data: Some(json!({ "pos": "1", "signal_time_ms": now_ms })),
+        notify_status: "PENDING".to_string(),
+        notify_error: None,
+        sent_at: None,
+        created_at: Utc::now(),
+    };
+    state
+        .user_runtimes
+        .get_or_build_copytrade(&alice_id)
+        .await
+        .unwrap()
+        .process_event(&open_ev, trader_code, "ExemptTrader")
+        .await;
+    assert_eq!(alice_bn.orders.lock().await.len(), 1);
+
+    // Disable Alice's copytrade AND enable both manual pause and Global Pause.
+    let strat_off = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/copytrade/strategy")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "enabled": false, "target_trader_codes": [] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(strat_off.status(), StatusCode::OK);
+    let _ = state.risk.set_manual_paused_for(&alice_id, true).await;
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/admin/system/global-pause")
+                .header(header::AUTHORIZATION, format!("Bearer {owner_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "paused": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Safety-exempt CLOSE must still close Alice's open position!
+    let close_ev = PositionEvent {
+        id: 2,
+        dedup_id: "ex_close_1".to_string(),
+        event_type: "CLOSE".to_string(),
+        ..open_ev
+    };
+    state
+        .user_runtimes
+        .get_or_build_copytrade(&alice_id)
+        .await
+        .unwrap()
+        .process_event(&close_ev, trader_code, "ExemptTrader")
+        .await;
+    assert_eq!(alice_bn.orders.lock().await.len(), 2, "CLOSE must bypass disable/pause guards");
+    let st: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_positions WHERE user_id = ?1 AND sub_pos_id = 'okx_ETHUSDT_long'",
+    )
+    .bind(&alice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(st, "closed");
+
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_cross_tenant_risk_martingale_isolation_and_member_emergency_close() {
+    let (_tmp, pool, state, app, owner_tok) = setup_multi_user_app().await;
+    let (alice_id, alice_tok, _) = enroll_member(&app, &owner_tok, "Alice", json!({})).await;
+    let now_str = Utc::now().to_rfc3339();
+
+    // 1. Owner has an active Martingale slot on BTCUSDT AND a large BTCUSDT copy position + daily loss.
+    let trader_id: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO monitored_traders (
+            user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval,
+            is_featured, created_at, updated_at, is_deleted
+        ) VALUES ('owner', 1, 'binance_lead', 'SHARED_RISK_T', 'SharedT', 1, 10, 1, ?1, ?1, 0)
+        RETURNING id
+        "#,
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO martin_slots (
+            slot_id, user_id, symbol, config_json, paused, state, cycle_id,
+            initial_entry_price, last_tp_qty, last_tp_price, grid_placed, grid_filled_count,
+            created_at, updated_at
+        ) VALUES ('slot_owner_btc', 'owner', 'BTCUSDT', '{}', 0, 'ACTIVE', 1, '60000', '0', '0', 0, 0, ?1, ?1)
+        "#,
+    )
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side,
+            binance_qty, open_price, leverage, notional_usd, status,
+            created_at, updated_at, is_deleted
+        ) VALUES ('default', ?1, 'owner_big_btc', 'BTCUSDT', 'BTCUSDT', 'long', '1', '60000', 10, '60000', 'open', ?2, ?2, 0)
+        "#,
+    )
+    .bind(trader_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side,
+            binance_qty, open_price, close_price, leverage, notional_usd, status,
+            realized_pnl, closed_at, created_at, updated_at, is_deleted
+        ) VALUES ('default', ?1, 'owner_loss_today', 'BTCUSDT', 'BTCUSDT', 'long', '1', '60000', '50000', 10, '60000', 'closed', '-10000', ?2, ?2, ?2, 0)
+        "#,
+    )
+    .bind(trader_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Configure strict exposure & daily loss limits for Alice (100U / 50U).
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/plugins/risk.exposure_guard")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "enabled": true, "config": { "max_symbol_exposure_usd": 100.0, "max_total_exposure_usd": 100.0 } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/me/plugins/risk.daily_loss_guard")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "enabled": true, "config": { "max_daily_loss_usd": 50.0, "auto_trip_circuit": true } }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ctx = okx_sentinel_backend::plugins::RiskCheckContext {
+        trader_id,
+        binance_symbol: "BTCUSDT".to_string(),
+        pos_side: "short".to_string(),
+        order_side: "SELL".to_string(),
+        order_notional_usd: Decimal::from(50),
+        reduce_only: false,
+        event_type: "OPEN".to_string(),
+    };
+    assert_eq!(
+        state.risk.evaluate_pre_trade_ctx_for(&alice_id, &ctx).await,
+        RiskVerdict::Approve,
+        "Owner's Martingale slot, exposure, and daily loss must NOT block Alice"
+    );
+
+    // 2. Member emergency close closes ONLY Alice's live position via Alice's client.
+    let alice_bn = Arc::new(FakeBinance::new());
+    alice_bn
+        .live_positions
+        .lock()
+        .await
+        .insert("ETHUSDT".to_string(), Decimal::from(1));
+    state
+        .user_runtimes
+        .register_test_binance_client(&alice_id, alice_bn.clone())
+        .await;
+    sqlx::query(
+        r#"
+        INSERT INTO copy_trade_positions (
+            user_id, trader_id, sub_pos_id, inst_id, binance_symbol, side,
+            binance_qty, open_price, leverage, notional_usd, status,
+            created_at, updated_at, is_deleted
+        ) VALUES (?1, ?2, 'alice_emg_eth', 'ETHUSDT', 'ETHUSDT', 'long', '1', '3000', 10, '3000', 'open', ?3, ?3, 0)
+        "#,
+    )
+    .bind(&alice_id)
+    .bind(trader_id)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let emg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/copytrade/emergency-close")
+                .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(emg_resp.status(), StatusCode::OK);
+    let emg_json: Value =
+        serde_json::from_slice(&emg_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(emg_json["data"]["closed"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_bn.orders.lock().await.len(), 1);
+
+    // Owner's open position must remain completely untouched.
+    let owner_open: String = sqlx::query_scalar(
+        "SELECT status FROM copy_trade_positions WHERE user_id = 'default' AND sub_pos_id = 'owner_big_btc'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner_open, "open");
+
+    pool.close().await;
+}

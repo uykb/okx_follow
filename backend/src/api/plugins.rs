@@ -111,6 +111,7 @@ async fn update_plugin(
     if session.is_owner() && scope == "platform" {
         state.emit_state_delta("plugins", "updated", None);
     } else {
+        state.user_runtimes.invalidate_user(&session.user_id).await;
         state.emit_user_state_delta(&session.user_id, "plugins", "updated", None);
     }
 
@@ -142,10 +143,18 @@ async fn update_platform_plugin(
 
 async fn list_execution_venues(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    Ok(Json(ResponseEnvelope::ok(
-        state.execution_router.list_venues().await,
-    )))
+    let router = if session.is_owner() {
+        state.execution_router.clone()
+    } else {
+        state
+            .user_runtimes
+            .get_or_build_execution_router(&session.user_id)
+            .await
+            .unwrap_or_else(|| state.execution_router.clone())
+    };
+    Ok(Json(ResponseEnvelope::ok(router.list_venues().await)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,15 +176,23 @@ fn default_pos_side() -> String {
 
 async fn preview_execution_route(
     State(state): State<AppState>,
+    Extension(session): Extension<AuthSession>,
     Json(payload): Json<RoutePreviewDTO>,
 ) -> Result<Json<ResponseEnvelope<Value>>, AppError> {
-    let venue_id = state
-        .execution_router
+    let router = if session.is_owner() {
+        state.execution_router.clone()
+    } else {
+        state
+            .user_runtimes
+            .get_or_build_execution_router(&session.user_id)
+            .await
+            .unwrap_or_else(|| state.execution_router.clone())
+    };
+    let venue_id = router
         .resolve_venue_id(&payload.symbol, &payload.source_exchange)
         .await;
     let position_side = if venue_id == crate::services::execution_router::VENUE_BINANCE_FUTURES {
-        state
-            .execution_router
+        router
             .resolve_binance_position_side(&payload.pos_side)
             .await
     } else if payload.pos_side.eq_ignore_ascii_case("short") {

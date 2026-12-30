@@ -1150,6 +1150,9 @@ pub fn row_to_copy_order(row: &SqliteRow) -> CopyTradeOrder {
 pub fn row_to_pending_order(row: &SqliteRow) -> CopyTradePendingOrder {
     CopyTradePendingOrder {
         id: row.get("id"),
+        user_id: row
+            .try_get::<String, _>("user_id")
+            .unwrap_or_else(|_| "default".to_string()),
         trader_id: row.get("trader_id"),
         sub_pos_id: row.get("sub_pos_id"),
         inst_id: row.get("inst_id"),

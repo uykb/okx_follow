@@ -34,7 +34,10 @@ use crate::{
         },
         locks::SymbolLockRegistry,
         metrics::MetricsRegistry,
-        notifier::{NotifierBackend, StateDeltaEvent},
+        notifier::{
+            infer_severity_and_category, split_title_and_body, strip_html_tags, NotifierBackend,
+            StateDeltaEvent,
+        },
         outbox::OutboxWorker,
         pending::PendingOrderService,
         risk::{RiskEngine, RiskVerdict},
@@ -43,6 +46,7 @@ use crate::{
 };
 
 pub struct CopyTradeService {
+    user_id: String,
     pool: SqlitePool,
     config: Arc<crate::config_store::ConfigStore>,
     okx: Arc<OKXExchangeAdapter>,
@@ -110,6 +114,7 @@ impl CopyTradeService {
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
         Self {
+            user_id: crate::config_store::OWNER_USER_ID.to_string(),
             pool,
             config,
             okx,
@@ -153,10 +158,71 @@ impl CopyTradeService {
         self
     }
 
+    pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {
+        let uid = user_id.into();
+        self.user_id = if uid.trim().is_empty() || uid == "default" {
+            crate::config_store::OWNER_USER_ID.to_string()
+        } else {
+            uid
+        };
+        self
+    }
+
+    pub fn is_owner(&self) -> bool {
+        self.user_id == crate::config_store::OWNER_USER_ID
+    }
+
+    fn db_user_id(&self) -> &str {
+        if self.is_owner() {
+            "default"
+        } else {
+            &self.user_id
+        }
+    }
+
     fn emit_delta(&self, topic: &str, action: &str, symbol: Option<&str>) {
         if let Some(ref tx) = self.state_delta_tx {
-            let _ = tx.send(StateDeltaEvent::global(topic, action, symbol));
+            let _ = tx.send(StateDeltaEvent::for_user(&self.user_id, topic, action, symbol));
         }
+    }
+
+    async fn notify_html(&self, html_msg: &str) {
+        if self.is_owner() {
+            self.notifier.send_html_message(html_msg).await;
+            return;
+        }
+        let plain = strip_html_tags(html_msg);
+        let (severity, category) = infer_severity_and_category(&plain);
+        let (title, body) = split_title_and_body(&plain);
+        let _ = self
+            .notifier
+            .send_user_structured_alert(&self.user_id, category, severity, &title, &body)
+            .await;
+    }
+
+    async fn notify_structured(&self, category: &str, severity: &str, title: &str, body: &str) {
+        if self.is_owner() {
+            self.notifier
+                .send_structured_alert(category, severity, title, body)
+                .await;
+        } else {
+            let _ = self
+                .notifier
+                .send_user_structured_alert(&self.user_id, category, severity, title, body)
+                .await;
+        }
+    }
+
+    async fn has_open_copy_position_for_trader(&self, trader_id: i64) -> bool {
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))",
+        )
+        .bind(trader_id)
+        .bind(&self.user_id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap_or(0);
+        cnt > 0
     }
 
     async fn resolve_trader_source_exchange(&self, trader_id: i64) -> String {
@@ -217,7 +283,9 @@ impl CopyTradeService {
     }
 
     async fn get_symbol_lock(&self, binance_symbol: &str) -> Arc<Mutex<()>> {
-        self.symbol_locks.get(binance_symbol).await
+        self.symbol_locks
+            .get_for_user(&self.user_id, binance_symbol)
+            .await
     }
 
     fn is_transport_or_unknown_error(raw: &Value, err_msg: &str) -> bool {
@@ -694,7 +762,7 @@ impl CopyTradeService {
                 price, notional_usd, slippage_bps, status, error_message, raw_response,
                 created_at, updated_at, is_deleted
             ) VALUES (
-                'default', ?1, ?2, ?3, ?4,
+                ?17, ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?16, 0
@@ -717,6 +785,7 @@ impl CopyTradeService {
         .bind(error_message)
         .bind(raw_str)
         .bind(&now_str)
+        .bind(self.db_user_id())
         .execute(&self.pool)
         .await
         {
@@ -732,7 +801,10 @@ impl CopyTradeService {
         trader_name: &str,
     ) {
         if !self.is_trader_target(trader_unique_code) {
-            return;
+            let is_exit = matches!(event.event_type.as_str(), "CLOSE" | "REDUCE");
+            if !(is_exit && self.has_open_copy_position_for_trader(event.trader_id).await) {
+                return;
+            }
         }
         self.process_event_inner(event, trader_name).await;
     }
@@ -792,7 +864,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     event.inst_id
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             }
         }
@@ -803,9 +875,9 @@ impl CopyTradeService {
                     .await;
             }
             "CLOSE" | "REDUCE" => {
-                if self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
+                if self.is_owner() && self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
                     let open_cnt: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0",
+                        "SELECT COUNT(*) FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0 AND user_id IN ('owner', 'default')",
                     )
                     .bind(&binance_symbol)
                     .fetch_one(&self.pool)
@@ -870,7 +942,7 @@ impl CopyTradeService {
                          ━━━━━━━━━━━━━━━━━━━━",
                         event.event_type
                     );
-                    self.notifier.send_html_message(&msg).await;
+                    self.notify_html(&msg).await;
                     return;
                 }
             }
@@ -937,7 +1009,10 @@ impl CopyTradeService {
                 return;
             }
         };
-        let eff_rule = self.rules.resolve_for_trader(event.trader_id).await;
+        let eff_rule = self
+            .rules
+            .resolve_for_trader_user(&self.user_id, event.trader_id)
+            .await;
         let raw_side_lower = event.pos_side.to_lowercase();
         let base_side = if raw_side_lower == "short" || raw_side_lower == "net" {
             "short"
@@ -954,7 +1029,12 @@ impl CopyTradeService {
 
         if let RuleVerdict::Skip(reason) = self
             .rules
-            .evaluate_entry_for_trader(event.trader_id, binance_symbol, effective_pos_side)
+            .evaluate_entry_for_trader_user(
+                &self.user_id,
+                event.trader_id,
+                binance_symbol,
+                effective_pos_side,
+            )
             .await
         {
             tracing::warn!(symbol = %binance_symbol, reason = %reason, "Copy rule skipped open/add signal");
@@ -1080,7 +1160,7 @@ impl CopyTradeService {
         if event.event_type == "ADD" && !favorable {
             let _ = self
                 .pending_service
-                .cancel_for_sub_pos(event.trader_id, &event.sub_pos_id, None)
+                .cancel_for_sub_pos_for_user(&self.user_id, event.trader_id, &event.sub_pos_id, None)
                 .await;
         }
 
@@ -1089,10 +1169,12 @@ impl CopyTradeService {
             r#"
             SELECT * FROM copy_trade_positions
             WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0
+              AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
             "#,
         )
         .bind(event.trader_id)
         .bind(binance_symbol)
+        .bind(&self.user_id)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -1137,7 +1219,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     event.event_type
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             };
             let Some((trader_equity, eq_source)) = self
@@ -1175,7 +1257,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     event.event_type
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             };
             let invest_dec =
@@ -1233,7 +1315,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     event.event_type
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             };
             let ratio_dec =
@@ -1327,7 +1409,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     event.event_type
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             }
         }
@@ -1395,7 +1477,10 @@ impl CopyTradeService {
             code,
             reason,
             tripped_circuit,
-        } = self.risk.evaluate_pre_trade_ctx(&risk_ctx).await
+        } = self
+            .risk
+            .evaluate_pre_trade_ctx_for(&self.user_id, &risk_ctx)
+            .await
         {
             let full_reason = format!("[{code}] {reason}");
             tracing::warn!(symbol = %binance_symbol, code = %code, reason = %reason, "Pre-trade risk rejected order");
@@ -1446,11 +1531,10 @@ impl CopyTradeService {
                 } else {
                     "warning"
                 };
-                self.notifier
-                    .send_structured_alert("risk", severity, &format!("风控拦截 · {code}"), &reason)
+                self.notify_structured("risk", severity, &format!("风控拦截 · {code}"), &reason)
                     .await;
             } else {
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
             }
             return;
         }
@@ -1540,7 +1624,7 @@ impl CopyTradeService {
 
         let now_str = Utc::now().to_rfc3339();
         if order_res.success {
-            self.risk.record_order_success().await;
+            self.risk.record_order_success_for(&self.user_id).await;
             let avg_px = order_res
                 .data
                 .get("avgPrice")
@@ -1612,7 +1696,7 @@ impl CopyTradeService {
                         status, is_reversed, tp_pct, sl_pct, tp_price, sl_price,
                         created_at, updated_at, is_deleted
                     ) VALUES (
-                        'default', ?1, ?2, ?3, ?4,
+                        ?16, ?1, ?2, ?3, ?4,
                         ?5, ?6, ?7, ?8, ?9,
                         'open', ?10, ?11, ?12, ?13, ?14,
                         ?15, ?15, 0
@@ -1634,6 +1718,7 @@ impl CopyTradeService {
                 .bind(tp_px.map(|d| d.to_string()))
                 .bind(sl_px.map(|d| d.to_string()))
                 .bind(&now_str)
+                .bind(self.db_user_id())
                 .execute(&self.pool)
                 .await;
                 avg_px
@@ -1756,7 +1841,7 @@ impl CopyTradeService {
                             client_order_id, time_in_force, status, expire_at,
                             created_at, updated_at, is_deleted
                         ) VALUES (
-                            'default', ?1, ?2, ?3, ?4,
+                            ?17, ?1, ?2, ?3, ?4,
                             ?5, ?6, ?7, ?8, ?9,
                             ?10, ?11, '0', ?12,
                             ?13, ?14, 'PENDING', ?15,
@@ -1780,6 +1865,7 @@ impl CopyTradeService {
                     .bind(tif)
                     .bind(&expire_str)
                     .bind(&now_str)
+                    .bind(self.db_user_id())
                     .execute(&self.pool)
                     .await;
 
@@ -1789,6 +1875,7 @@ impl CopyTradeService {
                         SET pending_qty = ?1, pending_price = ?2, pending_order_id = ?3,
                             pending_status = 'PENDING', pending_expire_at = ?4, updated_at = ?5
                         WHERE trader_id = ?6 AND sub_pos_id = ?7 AND status = 'open' AND is_deleted = 0
+                          AND (user_id = ?8 OR (?8 = 'owner' AND user_id = 'default'))
                         "#,
                     )
                     .bind(rem_qty.to_string())
@@ -1798,6 +1885,7 @@ impl CopyTradeService {
                     .bind(&now_str)
                     .bind(event.trader_id)
                     .bind(&event.sub_pos_id)
+                    .bind(&self.user_id)
                     .execute(&self.pool)
                     .await;
 
@@ -1912,7 +2000,7 @@ impl CopyTradeService {
                 cfg.binance_margin_type,
                 crate::services::notifier::format_gmt8_now()
             );
-            self.notifier.send_html_message(&msg).await;
+            self.notify_html(&msg).await;
         } else {
             let err_msg = order_res
                 .error
@@ -1920,7 +2008,7 @@ impl CopyTradeService {
                 .unwrap_or_else(|| "Unknown error".to_string());
             let unknown_state = Self::is_transport_or_unknown_error(&order_res.raw, &err_msg);
             let log_status = if unknown_state { "UNKNOWN" } else { "FAILED" };
-            let tripped = self.risk.record_order_failure(&err_msg).await;
+            let tripped = self.risk.record_order_failure_for(&self.user_id, &err_msg).await;
             self.metrics.inc_order_failed();
 
             self.insert_order_log(
@@ -1942,7 +2030,8 @@ impl CopyTradeService {
 
             if unknown_state {
                 self.outbox
-                    .enqueue(
+                    .enqueue_for_user(
+                        &self.user_id,
                         &format!("qry_unk:{mkt_cid}"),
                         "QUERY_UNKNOWN_ORDER",
                         json!({
@@ -1968,7 +2057,7 @@ impl CopyTradeService {
                  🚨 错误原因: {err_msg}{circuit_line}\n\
                  ━━━━━━━━━━━━━━━━━━━━"
             );
-            self.notifier.send_html_message(&msg).await;
+            self.notify_html(&msg).await;
         }
     }
 
@@ -2131,7 +2220,12 @@ impl CopyTradeService {
         };
         let cancelled_pending = self
             .pending_service
-            .cancel_for_sub_pos(event.trader_id, &event.sub_pos_id, symbol_fallback)
+            .cancel_for_sub_pos_for_user(
+                &self.user_id,
+                event.trader_id,
+                &event.sub_pos_id,
+                symbol_fallback,
+            )
             .await;
         if cancelled_pending > 0 {
             tracing::info!(
@@ -2147,11 +2241,13 @@ impl CopyTradeService {
             r#"
             SELECT * FROM copy_trade_positions
             WHERE trader_id = ?1 AND sub_pos_id = ?2 AND status = 'open' AND is_deleted = 0
+              AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
             LIMIT 1
             "#,
         )
         .bind(event.trader_id)
         .bind(&event.sub_pos_id)
+        .bind(&self.user_id)
         .fetch_optional(&self.pool)
         .await
         .ok()
@@ -2163,11 +2259,13 @@ impl CopyTradeService {
                 r#"
                 SELECT * FROM copy_trade_positions
                 WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0
+                  AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))
                 LIMIT 1
                 "#,
             )
             .bind(event.trader_id)
             .bind(binance_symbol)
+            .bind(&self.user_id)
             .fetch_optional(&self.pool)
             .await
             .ok()
@@ -2431,7 +2529,7 @@ impl CopyTradeService {
                 let order_res = router.execute(&target_venue, &req).await;
                 let now_str = Utc::now().to_rfc3339();
                 if order_res.success {
-                    self.risk.record_order_success().await;
+                    self.risk.record_order_success_for(&self.user_id).await;
                     let close_px = order_res
                         .data
                         .get("avgPrice")
@@ -2518,7 +2616,7 @@ impl CopyTradeService {
                         &order_res.raw,
                     )
                     .await;
-                    let _ = self.risk.record_order_failure(&err_msg).await;
+                    let _ = self.risk.record_order_failure_for(&self.user_id, &err_msg).await;
                 }
                 return;
             }
@@ -2560,7 +2658,7 @@ impl CopyTradeService {
                      🛡 已保留本地持仓记录，等待对账兜底自动补平。\n\
                      ━━━━━━━━━━━━━━━━━━━━"
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 return;
             }
         };
@@ -2570,10 +2668,11 @@ impl CopyTradeService {
             let positions_to_close: Vec<CopyTradePosition> =
                 if event.event_type == "CLOSE" && sibling_okx_rows.is_empty() {
                     sqlx::query(
-                        "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                        "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default')) ORDER BY id ASC",
                     )
                     .bind(event.trader_id)
                     .bind(binance_symbol)
+                    .bind(&self.user_id)
                     .fetch_all(&self.pool)
                     .await
                     .unwrap_or_default()
@@ -2743,10 +2842,11 @@ impl CopyTradeService {
         } else if !sibling_okx_rows.is_empty() {
             // Trader closed one sub-position while other sub-positions for the same symbol remain open on OKX.
             let open_symbol_rows: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0",
+                "SELECT COUNT(*) FROM copy_trade_positions WHERE trader_id = ?1 AND binance_symbol = ?2 AND status = 'open' AND is_deleted = 0 AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))",
             )
             .bind(event.trader_id)
             .bind(binance_symbol)
+            .bind(&self.user_id)
             .fetch_one(&self.pool)
             .await
             .unwrap_or(0);
@@ -2806,7 +2906,7 @@ impl CopyTradeService {
             .await;
 
         if order_res.success {
-            self.risk.record_order_success().await;
+            self.risk.record_order_success_for(&self.user_id).await;
             let exec_qty_raw = Self::safe_decimal_val(order_res.data.get("executedQty"));
             let actual_close_qty = if exec_qty_raw > Decimal::ZERO {
                 exec_qty_raw
@@ -2894,6 +2994,7 @@ impl CopyTradeService {
                             UPDATE copy_trade_positions
                             SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2
                             WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0 AND id != ?5
+                              AND (user_id = ?6 OR (?6 = 'owner' AND user_id = 'default'))
                             "#,
                         )
                         .bind(close_px.to_string())
@@ -2901,6 +3002,7 @@ impl CopyTradeService {
                         .bind(event.trader_id)
                         .bind(binance_symbol)
                         .bind(pos.id)
+                        .bind(&self.user_id)
                         .execute(&self.pool)
                         .await;
                     }
@@ -2950,7 +3052,7 @@ impl CopyTradeService {
                         notional_usd, status, realized_pnl, closed_at,
                         created_at, updated_at, is_deleted
                     ) VALUES (
-                        'default', ?1, ?2, ?3, ?4,
+                        ?14, ?1, ?2, ?3, ?4,
                         ?5, ?6, ?7, ?8, 20,
                         ?9, ?10, ?11, ?12,
                         ?13, ?13, 0
@@ -2970,6 +3072,7 @@ impl CopyTradeService {
                 .bind(pnl.to_string())
                 .bind(closed_at_opt)
                 .bind(&now_str)
+                .bind(self.db_user_id())
                 .execute(&self.pool)
                 .await;
             }
@@ -3035,7 +3138,7 @@ impl CopyTradeService {
                  ━━━━━━━━━━━━━━━━━━━━",
                 crate::services::notifier::format_gmt8_now()
             );
-            self.notifier.send_html_message(&msg).await;
+            self.notify_html(&msg).await;
         } else {
             let err_msg = order_res
                 .error
@@ -3043,7 +3146,7 @@ impl CopyTradeService {
                 .unwrap_or_else(|| "Unknown error".to_string());
             let unknown_state = Self::is_transport_or_unknown_error(&order_res.raw, &err_msg);
             let log_status = if unknown_state { "UNKNOWN" } else { "FAILED" };
-            let tripped = self.risk.record_order_failure(&err_msg).await;
+            let tripped = self.risk.record_order_failure_for(&self.user_id, &err_msg).await;
             self.metrics.inc_order_failed();
 
             self.insert_order_log(
@@ -3065,7 +3168,8 @@ impl CopyTradeService {
 
             if unknown_state {
                 self.outbox
-                    .enqueue(
+                    .enqueue_for_user(
+                        &self.user_id,
                         &format!("qry_unk:{close_cid}"),
                         "QUERY_UNKNOWN_ORDER",
                         json!({
@@ -3080,7 +3184,8 @@ impl CopyTradeService {
                     .await;
             } else if event.event_type == "CLOSE" && !err_msg.contains("-2022") {
                 self.outbox
-                    .enqueue(
+                    .enqueue_for_user(
+                        &self.user_id,
                         &format!("retry_close:{}:{}:{binance_symbol}", event.trader_id, event.sub_pos_id),
                         "RETRY_CLOSE",
                         json!({
@@ -3105,7 +3210,7 @@ impl CopyTradeService {
                  🛡 已加入持久化补偿队列自动重试。\n\
                  ━━━━━━━━━━━━━━━━━━━━"
             );
-            self.notifier.send_html_message(&msg).await;
+            self.notify_html(&msg).await;
         }
     }
 
@@ -3126,8 +3231,9 @@ impl CopyTradeService {
         }
 
         let rows = sqlx::query(
-            "SELECT * FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND trader_id > 0 ORDER BY id DESC",
+            "SELECT * FROM copy_trade_positions WHERE status = 'open' AND is_deleted = 0 AND trader_id > 0 AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default')) ORDER BY id DESC",
         )
+        .bind(&self.user_id)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -3150,7 +3256,7 @@ impl CopyTradeService {
         let needed_strikes = required_strikes.max(1);
 
         for ((trader_id, binance_symbol), group) in grouped {
-            if self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
+            if self.is_owner() && self.risk.is_strategy_reserved_symbol(&binance_symbol).await {
                 continue;
             }
             let key = (trader_id, binance_symbol.clone());
@@ -3270,7 +3376,12 @@ impl CopyTradeService {
             let primary = &group[0];
             let _ = self
                 .pending_service
-                .cancel_for_sub_pos(trader_id, &primary.sub_pos_id, Some(&binance_symbol))
+                .cancel_for_sub_pos_for_user(
+                    &self.user_id,
+                    trader_id,
+                    &primary.sub_pos_id,
+                    Some(&binance_symbol),
+                )
                 .await;
 
             let live_pos = match self.fetch_live_position_with_retry(&binance_symbol).await {
@@ -3377,6 +3488,7 @@ impl CopyTradeService {
                     UPDATE copy_trade_positions
                     SET status = 'closed', close_price = COALESCE(close_price, ?1), closed_at = COALESCE(closed_at, ?2), updated_at = ?2
                     WHERE trader_id = ?3 AND binance_symbol = ?4 AND status = 'open' AND is_deleted = 0 AND id != ?5
+                      AND (user_id = ?6 OR (?6 = 'owner' AND user_id = 'default'))
                     "#,
                 )
                 .bind(close_px.to_string())
@@ -3384,6 +3496,7 @@ impl CopyTradeService {
                 .bind(trader_id)
                 .bind(&binance_symbol)
                 .bind(primary.id)
+                .bind(&self.user_id)
                 .execute(&self.pool)
                 .await;
 
@@ -3436,7 +3549,7 @@ impl CopyTradeService {
                      ━━━━━━━━━━━━━━━━━━━━",
                     crate::services::notifier::format_gmt8_now()
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
                 self.orphan_strikes.lock().await.remove(&key);
                 closed_count += 1;
             } else {
@@ -3469,7 +3582,7 @@ impl CopyTradeService {
                      🚨 错误原因: {err_msg}\n\
                      ━━━━━━━━━━━━━━━━━━━━"
                 );
-                self.notifier.send_html_message(&msg).await;
+                self.notify_html(&msg).await;
             }
         }
 
@@ -3530,7 +3643,7 @@ impl CopyTradeService {
                 if &sym != f {
                     continue;
                 }
-            } else if self.risk.is_strategy_reserved_symbol(&sym).await {
+            } else if self.is_owner() && self.risk.is_strategy_reserved_symbol(&sym).await {
                 continue;
             }
 
@@ -3539,16 +3652,17 @@ impl CopyTradeService {
 
             // Cancel all active pending orders for this symbol across any trader first
             let pending_tids: Vec<i64> = sqlx::query_scalar(
-                "SELECT DISTINCT trader_id FROM copy_trade_pending_orders WHERE binance_symbol = ?1 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0",
+                "SELECT DISTINCT trader_id FROM copy_trade_pending_orders WHERE binance_symbol = ?1 AND status IN ('PENDING', 'PARTIAL') AND is_deleted = 0 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default'))",
             )
             .bind(&sym)
+            .bind(&self.user_id)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
             for tid in pending_tids {
                 let _ = self
                     .pending_service
-                    .cancel_for_sub_pos(tid, "__emergency__", Some(&sym))
+                    .cancel_for_sub_pos_for_user(&self.user_id, tid, "__emergency__", Some(&sym))
                     .await;
             }
 
@@ -3599,9 +3713,10 @@ impl CopyTradeService {
                 }
                 let px_opt = (avg_px > Decimal::ZERO).then_some(avg_px);
                 let open_rows: Vec<CopyTradePosition> = sqlx::query(
-                    "SELECT * FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                    "SELECT * FROM copy_trade_positions WHERE binance_symbol = ?1 AND status = 'open' AND is_deleted = 0 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default')) ORDER BY id ASC",
                 )
                 .bind(&sym)
+                .bind(&self.user_id)
                 .fetch_all(&self.pool)
                 .await
                 .unwrap_or_default()
@@ -3679,7 +3794,7 @@ impl CopyTradeService {
             closed_symbols.len(),
             failed_symbols.len()
         );
-        self.notifier.send_html_message(&msg).await;
+        self.notify_html(&msg).await;
 
         Ok(json!({
             "closed": closed_symbols,
@@ -3696,9 +3811,11 @@ impl CopyTradeService {
                 SELECT * FROM copy_trade_positions
                 WHERE status = 'open' AND is_deleted = 0
                   AND (tp_price IS NOT NULL OR sl_price IS NOT NULL)
+                  AND (user_id = ?1 OR (?1 = 'owner' AND user_id = 'default'))
                 ORDER BY id ASC
                 "#,
             )
+            .bind(&self.user_id)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
@@ -3731,7 +3848,12 @@ impl CopyTradeService {
                 // Cancel pending legs first
                 let _ = self
                     .pending_service
-                    .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+                    .cancel_for_sub_pos_for_user(
+                        &self.user_id,
+                        pos.trader_id,
+                        &pos.sub_pos_id,
+                        None,
+                    )
                     .await;
 
                 let step_size = self
@@ -3828,8 +3950,7 @@ impl CopyTradeService {
                     "{} {} @ {:.4} | PnL {:.2}U",
                     pos.binance_symbol, close_side, fill_px, pnl
                 );
-                self.notifier
-                    .send_structured_alert(
+                self.notify_structured(
                         "copytrade",
                         if hit_tp { "info" } else { "warning" },
                         title,
@@ -3852,10 +3973,12 @@ impl CopyTradeService {
             FROM trader_copy_rules r
             JOIN monitored_traders t ON t.id = r.trader_id
             WHERE r.enabled = 1
+              AND r.user_id = ?1
               AND r.trader_stop_loss_usd IS NOT NULL
               AND t.is_deleted = 0
             "#,
         )
+        .bind(&self.user_id)
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
@@ -3881,9 +4004,10 @@ impl CopyTradeService {
             let source_exchange: String = rr.try_get("exchange").unwrap_or_else(|_| "okx".to_string());
 
             let open_rows = sqlx::query(
-                "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0 ORDER BY id ASC",
+                "SELECT * FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'open' AND is_deleted = 0 AND (user_id = ?2 OR (?2 = 'owner' AND user_id = 'default')) ORDER BY id ASC",
             )
             .bind(trader_id)
+            .bind(&self.user_id)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
@@ -3926,10 +4050,11 @@ impl CopyTradeService {
             }
 
             let closed_pnl_rows = sqlx::query(
-                "SELECT CAST(realized_pnl AS TEXT) AS pnl FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL AND closed_at >= ?2",
+                "SELECT CAST(realized_pnl AS TEXT) AS pnl FROM copy_trade_positions WHERE trader_id = ?1 AND status = 'closed' AND is_deleted = 0 AND realized_pnl IS NOT NULL AND closed_at >= ?2 AND (user_id = ?3 OR (?3 = 'owner' AND user_id = 'default'))",
             )
             .bind(trader_id)
             .bind(&rule_updated_at)
+            .bind(&self.user_id)
             .fetch_all(&self.pool)
             .await
             .unwrap_or_default();
@@ -3954,7 +4079,12 @@ impl CopyTradeService {
                 let _guard = lock.lock().await;
                 let _ = self
                     .pending_service
-                    .cancel_for_sub_pos(pos.trader_id, &pos.sub_pos_id, None)
+                    .cancel_for_sub_pos_for_user(
+                        &self.user_id,
+                        pos.trader_id,
+                        &pos.sub_pos_id,
+                        None,
+                    )
                     .await;
                 let is_short = pos.side.eq_ignore_ascii_case("short");
                 let close_side = if is_short { "BUY" } else { "SELL" };
@@ -4088,9 +4218,10 @@ impl CopyTradeService {
 
             // Disable copying for this trader so subsequent signals cannot re-open
             let _ = sqlx::query(
-                "UPDATE trader_subscriptions SET copy_enabled = 0, updated_at = ?1 WHERE trader_id = ?2",
+                "UPDATE trader_subscriptions SET copy_enabled = 0, updated_at = ?1 WHERE user_id = ?2 AND trader_id = ?3",
             )
             .bind(&now_str)
+            .bind(&self.user_id)
             .bind(trader_id)
             .execute(&self.pool)
             .await;
@@ -4104,32 +4235,39 @@ impl CopyTradeService {
                 .retain(|c| !c.trim().eq_ignore_ascii_case(unique_code.trim()));
             if strat.target_trader_codes.len() != before_len {
                 let norm = strat.normalized();
-                let _ = crate::config_store::upsert_pretty_config(
-                    &self.pool,
-                    crate::config_store::KEY_COPYTRADE_STRATEGY,
-                    &norm,
-                    false,
-                    "smart_sl",
-                )
-                .await;
                 if let Ok(raw) = serde_json::to_string_pretty(&norm) {
                     let _ = sqlx::query(
                         r#"
                         INSERT INTO user_configs (user_id, key, value_json, is_encrypted, version, updated_at)
-                        VALUES ('owner', ?1, ?2, 0, 1, ?3)
+                        VALUES (?1, ?2, ?3, 0, 1, ?4)
                         ON CONFLICT(user_id, key) DO UPDATE SET
                             value_json = excluded.value_json,
                             version = user_configs.version + 1,
                             updated_at = excluded.updated_at
                         "#,
                     )
+                    .bind(&self.user_id)
                     .bind(crate::config_store::KEY_COPYTRADE_STRATEGY)
                     .bind(&raw)
                     .bind(&now_str)
                     .execute(&self.pool)
                     .await;
                 }
-                let _ = self.config.reload_from_db(&self.pool).await;
+                if self.is_owner() {
+                    let _ = crate::config_store::upsert_pretty_config(
+                        &self.pool,
+                        crate::config_store::KEY_COPYTRADE_STRATEGY,
+                        &norm,
+                        false,
+                        "smart_sl",
+                    )
+                    .await;
+                    let _ = self.config.reload_from_db(&self.pool).await;
+                } else {
+                    let mut next_settings = (*self.config.snapshot()).clone();
+                    norm.apply_to(&mut next_settings);
+                    self.config.apply_settings_snapshot(next_settings);
+                }
             }
 
             let title = format!("智能跟单总止损触发 · {nick_name}");
@@ -4137,8 +4275,7 @@ impl CopyTradeService {
                 "累计亏损 {:.2} U 已触及止损线 {:.2} U，已平仓 {closed_cnt} 笔并停跟",
                 net_loss, stop_loss_dec
             );
-            self.notifier
-                .send_structured_alert("risk", "critical", &title, &body)
+            self.notify_structured("risk", "critical", &title, &body)
                 .await;
             self.emit_delta("copytrade", "smart_sl", None);
             triggered += closed_cnt.max(1);

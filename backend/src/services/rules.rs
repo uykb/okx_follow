@@ -589,13 +589,14 @@ impl CopyRuleEngine {
         )
     }
 
-    pub async fn evaluate_entry_for_trader(
+    pub async fn evaluate_entry_for_trader_user(
         &self,
+        user_id: &str,
         trader_id: i64,
         binance_symbol: &str,
         effective_pos_side: &str,
     ) -> RuleVerdict {
-        let eff = self.resolve_for_trader(trader_id).await;
+        let eff = self.resolve_for_trader_user(user_id, trader_id).await;
         Self::evaluate_against(
             &eff.direction_filter,
             &eff.symbol_whitelist,
@@ -603,5 +604,15 @@ impl CopyRuleEngine {
             binance_symbol,
             effective_pos_side,
         )
+    }
+
+    pub async fn evaluate_entry_for_trader(
+        &self,
+        trader_id: i64,
+        binance_symbol: &str,
+        effective_pos_side: &str,
+    ) -> RuleVerdict {
+        self.evaluate_entry_for_trader_user(OWNER_USER_ID, trader_id, binance_symbol, effective_pos_side)
+            .await
     }
 }

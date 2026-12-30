@@ -411,6 +411,34 @@ async fn main() {
                             continue;
                         }
                         let _ = tpsl_state.copytrade.check_local_tp_sl_triggers().await;
+                        let member_ids: Vec<String> = sqlx::query_scalar(
+                            r#"
+                            SELECT DISTINCT u.id
+                            FROM users u
+                            WHERE u.status = 'active' AND u.role != 'owner'
+                              AND (
+                                EXISTS (
+                                    SELECT 1 FROM copy_trade_positions p
+                                    WHERE p.user_id = u.id AND p.status = 'open' AND p.is_deleted = 0
+                                      AND (p.tp_price IS NOT NULL OR p.sl_price IS NOT NULL)
+                                )
+                                OR EXISTS (
+                                    SELECT 1 FROM trader_copy_rules r
+                                    WHERE r.user_id = u.id AND r.enabled = 1 AND r.trader_stop_loss_usd IS NOT NULL
+                                )
+                              )
+                            "#,
+                        )
+                        .fetch_all(&tpsl_state.pool)
+                        .await
+                        .unwrap_or_default();
+                        for uid in member_ids {
+                            if let Some(member_ct) =
+                                tpsl_state.user_runtimes.get_or_build_copytrade(&uid).await
+                            {
+                                let _ = member_ct.check_local_tp_sl_triggers().await;
+                            }
+                        }
                     }
                 }
             }
@@ -467,6 +495,46 @@ async fn main() {
                             let swept = bg_state.pending_service.sweep_orphan_open_orders(&syms).await;
                             if swept > 0 {
                                 tracing::info!(swept, "Swept orphan okx_ open orders on Binance");
+                            }
+                        }
+                        let active_members: Vec<String> = sqlx::query_scalar(
+                            r#"
+                            SELECT DISTINCT u.id
+                            FROM users u
+                            WHERE u.status = 'active' AND u.role != 'owner'
+                              AND (
+                                EXISTS (
+                                    SELECT 1 FROM copy_trade_positions p
+                                    WHERE p.user_id = u.id AND p.status = 'open' AND p.is_deleted = 0
+                                )
+                                OR EXISTS (
+                                    SELECT 1 FROM copy_trade_pending_orders o
+                                    WHERE o.user_id = u.id AND o.status IN ('PENDING', 'PARTIAL') AND o.is_deleted = 0
+                                )
+                              )
+                            "#,
+                        )
+                        .fetch_all(&bg_state.pool)
+                        .await
+                        .unwrap_or_default();
+                        for uid in active_members {
+                            if let Some(member_ct) =
+                                bg_state.user_runtimes.get_or_build_copytrade(&uid).await
+                            {
+                                let closed_m = member_ct.reconcile_orphan_positions().await;
+                                if closed_m > 0 {
+                                    tracing::info!(user_id = %uid, closed = closed_m, "Member orphan position safety-net closed stale positions");
+                                }
+                                if ticks.is_multiple_of(2) {
+                                    let syms = member_ct.get_active_target_symbols().await;
+                                    let swept_m = bg_state
+                                        .pending_service
+                                        .sweep_orphan_open_orders_for_user(&uid, &syms)
+                                        .await;
+                                    if swept_m > 0 {
+                                        tracing::info!(user_id = %uid, swept = swept_m, "Swept orphan okx_ open orders for member");
+                                    }
+                                }
                             }
                         }
                         if ticks.is_multiple_of(20) {

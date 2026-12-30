@@ -5,7 +5,13 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     api::copytrade::LiveBinanceSnapshot,
-    collectors::binance::BinanceFuturesClient,
+    collectors::{
+        binance::{BinanceApi, BinanceFuturesClient},
+        binance_lead::BinanceLeadAdapter,
+        hyperliquid::HyperliquidAdapter,
+        okx::OKXExchangeAdapter,
+        okx_ws::OkxWsClient,
+    },
     config::Settings,
     config_store::{
         ConfigStore, CopyTradeStrategyConfig, DefaultQuotasConfig, ExchangeBinanceConfig,
@@ -13,31 +19,74 @@ use crate::{
         KEY_EXCHANGE_BINANCE, KEY_EXCHANGE_HYPERLIQUID, KEY_EXCHANGE_OKX, OWNER_USER_ID,
     },
     crypto::MasterKey,
+    plugins::PluginRegistry,
+    services::{
+        copytrade::CopyTradeService,
+        execution_router::ExecutionRouter,
+        locks::SymbolLockRegistry,
+        metrics::MetricsRegistry,
+        notifier::{NotifierBackend, StateDeltaEvent},
+        outbox::OutboxWorker,
+        pending::PendingOrderService,
+        risk::RiskEngine,
+        rules::CopyRuleEngine,
+    },
 };
+
+pub struct CopyTradeRuntimeDeps {
+    pub okx_ws: Arc<OkxWsClient>,
+    pub hyperliquid: Arc<HyperliquidAdapter>,
+    pub binance_lead: Arc<BinanceLeadAdapter>,
+    pub plugins: Arc<PluginRegistry>,
+    pub notifier: Arc<dyn NotifierBackend>,
+    pub pending_service: Arc<PendingOrderService>,
+    pub symbol_locks: Arc<SymbolLockRegistry>,
+    pub risk: Arc<RiskEngine>,
+    pub outbox: Arc<OutboxWorker>,
+    pub rules: Arc<CopyRuleEngine>,
+    pub metrics: Arc<MetricsRegistry>,
+    pub state_delta_tx: tokio::sync::broadcast::Sender<StateDeltaEvent>,
+    pub owner_copytrade: Arc<CopyTradeService>,
+    pub owner_execution_router: Arc<ExecutionRouter>,
+}
 
 pub struct UserRuntimeEntry {
     pub binance_client: Option<Arc<BinanceFuturesClient>>,
+    pub binance_api: Option<Arc<dyn BinanceApi>>,
     pub has_binance_creds: bool,
+    pub execution_router: Option<Arc<ExecutionRouter>>,
+    pub copytrade: Option<Arc<CopyTradeService>>,
     pub live_cache: Arc<RwLock<(i64, LiveBinanceSnapshot)>>,
     pub sync_lock: Arc<Mutex<()>>,
 }
 
 impl UserRuntimeEntry {
-    fn new(binance_client: Option<Arc<BinanceFuturesClient>>, has_binance_creds: bool) -> Self {
+    fn new(
+        binance_client: Option<Arc<BinanceFuturesClient>>,
+        binance_api: Option<Arc<dyn BinanceApi>>,
+        has_binance_creds: bool,
+        execution_router: Option<Arc<ExecutionRouter>>,
+        copytrade: Option<Arc<CopyTradeService>>,
+    ) -> Self {
         Self {
             binance_client,
+            binance_api,
             has_binance_creds,
+            execution_router,
+            copytrade,
             live_cache: Arc::new(RwLock::new((0, LiveBinanceSnapshot::default()))),
             sync_lock: Arc::new(Mutex::new(())),
         }
     }
 }
 
-/// Manages per-user isolated runtime resources (exchange clients, live account caches, sync locks).
+/// Manages per-user isolated runtime resources (exchange clients, live account caches, sync locks, copytrade engines).
 pub struct UserRuntimeManager {
     pool: SqlitePool,
     config: Arc<ConfigStore>,
+    deps: Option<Arc<CopyTradeRuntimeDeps>>,
     entries: RwLock<HashMap<String, Arc<UserRuntimeEntry>>>,
+    test_binance_overrides: RwLock<HashMap<String, Arc<dyn BinanceApi>>>,
 }
 
 impl UserRuntimeManager {
@@ -45,8 +94,23 @@ impl UserRuntimeManager {
         Self {
             pool,
             config,
+            deps: None,
             entries: RwLock::new(HashMap::new()),
+            test_binance_overrides: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn with_copytrade_deps(mut self, deps: CopyTradeRuntimeDeps) -> Self {
+        self.deps = Some(Arc::new(deps));
+        self
+    }
+
+    pub async fn register_test_binance_client(&self, user_id: &str, client: Arc<dyn BinanceApi>) {
+        self.test_binance_overrides
+            .write()
+            .await
+            .insert(user_id.to_string(), client);
+        self.invalidate_user(user_id).await;
     }
 
     pub async fn invalidate_user(&self, user_id: &str) {
@@ -206,22 +270,104 @@ impl UserRuntimeManager {
         if let Some(existing) = self.entries.read().await.get(user_id).cloned() {
             return existing;
         }
-        let entry = match self.load_user_binance_plain(user_id).await {
-            Ok(bn) if !bn.api_key.trim().is_empty() && !bn.secret_key.trim().is_empty() => {
-                let mut temp = (*self.config.snapshot()).clone();
-                temp.binance_api_key = bn.api_key;
-                temp.binance_secret_key = bn.secret_key;
-                if !bn.futures_base_url.trim().is_empty() {
-                    temp.binance_futures_base_url = bn.futures_base_url;
-                }
-                let cfg_store = Arc::new(ConfigStore::from_settings(temp));
-                Arc::new(UserRuntimeEntry::new(
-                    Some(Arc::new(BinanceFuturesClient::with_config(cfg_store))),
-                    true,
-                ))
+
+        // Start from platform settings, then zero out ALL owner credentials & copytrade flags/targets
+        // so member runtimes can NEVER inherit or leak owner keys or copytrade selections.
+        let mut temp = (*self.config.snapshot()).clone();
+        temp.binance_api_key.clear();
+        temp.binance_secret_key.clear();
+        temp.okx_api_key.clear();
+        temp.okx_secret_key.clear();
+        temp.okx_passphrase.clear();
+        temp.hyperliquid_wallet_address.clear();
+        temp.hyperliquid_private_key.clear();
+        temp.hyperliquid_vault_address.clear();
+        temp.binance_copy_trade_enabled = false;
+        temp.binance_target_trader_codes.clear();
+
+        let mut has_bn_creds = false;
+        if let Ok(bn) = self.load_user_binance_plain(user_id).await {
+            has_bn_creds = !bn.api_key.trim().is_empty() && !bn.secret_key.trim().is_empty();
+            temp.binance_api_key = bn.api_key;
+            temp.binance_secret_key = bn.secret_key;
+            if !bn.futures_base_url.trim().is_empty() {
+                temp.binance_futures_base_url = bn.futures_base_url;
             }
-            _ => Arc::new(UserRuntimeEntry::new(None, false)),
+        }
+        if let Ok(okx) = self.load_user_okx_plain(user_id).await {
+            temp.okx_api_key = okx.api_key;
+            temp.okx_secret_key = okx.secret_key;
+            temp.okx_passphrase = okx.passphrase;
+            if !okx.base_url.trim().is_empty() {
+                temp.okx_base_url = okx.base_url;
+            }
+        }
+        if let Ok(hl) = self.load_user_hyperliquid_plain(user_id).await {
+            temp.hyperliquid_wallet_address = hl.wallet_address;
+            temp.hyperliquid_private_key = hl.private_key;
+            temp.hyperliquid_vault_address = hl.vault_address;
+            if !hl.info_url.trim().is_empty() {
+                temp.hyperliquid_info_url = hl.info_url;
+            }
+            if !hl.exchange_url.trim().is_empty() {
+                temp.hyperliquid_exchange_url = hl.exchange_url;
+            }
+        }
+        let strat = self.load_user_copytrade_strategy(user_id).await;
+        strat.apply_to(&mut temp);
+
+        let member_cfg = Arc::new(ConfigStore::from_settings(temp));
+        let real_bn_client = Arc::new(BinanceFuturesClient::with_config(member_cfg.clone()));
+        let binance_client = has_bn_creds.then(|| real_bn_client.clone());
+
+        let test_override = self.test_binance_overrides.read().await.get(user_id).cloned();
+        let has_override = test_override.is_some();
+        let member_bn_api: Arc<dyn BinanceApi> =
+            test_override.unwrap_or_else(|| real_bn_client as Arc<dyn BinanceApi>);
+        let binance_api = (has_bn_creds || has_override).then(|| member_bn_api.clone());
+
+        let (execution_router, copytrade) = if let Some(ref deps) = self.deps {
+            let member_okx = Arc::new(OKXExchangeAdapter::with_config(member_cfg.clone()));
+            let member_router = ExecutionRouter::new_for_user(
+                user_id,
+                deps.plugins.clone(),
+                member_cfg.clone(),
+                member_bn_api.clone(),
+                member_okx.clone(),
+                deps.hyperliquid.clone(),
+            );
+            let member_ct = Arc::new(
+                CopyTradeService::with_config(
+                    self.pool.clone(),
+                    member_cfg,
+                    member_okx,
+                    deps.okx_ws.clone(),
+                    member_bn_api,
+                    deps.notifier.clone(),
+                    deps.pending_service.clone(),
+                    deps.symbol_locks.clone(),
+                    deps.risk.clone(),
+                    deps.outbox.clone(),
+                    deps.rules.clone(),
+                    deps.metrics.clone(),
+                )
+                .with_user_id(user_id)
+                .with_execution_router(member_router.clone())
+                .with_signal_sources(deps.hyperliquid.clone(), deps.binance_lead.clone())
+                .with_state_delta_tx(deps.state_delta_tx.clone()),
+            );
+            (Some(member_router), Some(member_ct))
+        } else {
+            (None, None)
         };
+
+        let entry = Arc::new(UserRuntimeEntry::new(
+            binance_client,
+            binance_api,
+            has_bn_creds || has_override,
+            execution_router,
+            copytrade,
+        ));
         let mut guard = self.entries.write().await;
         let stored = guard
             .entry(user_id.to_string())
@@ -236,6 +382,30 @@ impl UserRuntimeManager {
         self.get_or_build_entry(user_id)
             .await
             .binance_client
+            .clone()
+    }
+
+    pub async fn load_user_binance_api(&self, user_id: &str) -> Option<Arc<dyn BinanceApi>> {
+        self.get_or_build_entry(user_id).await.binance_api.clone()
+    }
+
+    pub async fn get_or_build_copytrade(&self, user_id: &str) -> Option<Arc<CopyTradeService>> {
+        if user_id == OWNER_USER_ID || user_id == "default" {
+            return self.deps.as_ref().map(|d| d.owner_copytrade.clone());
+        }
+        self.get_or_build_entry(user_id).await.copytrade.clone()
+    }
+
+    pub async fn get_or_build_execution_router(
+        &self,
+        user_id: &str,
+    ) -> Option<Arc<ExecutionRouter>> {
+        if user_id == OWNER_USER_ID || user_id == "default" {
+            return self.deps.as_ref().map(|d| d.owner_execution_router.clone());
+        }
+        self.get_or_build_entry(user_id)
+            .await
+            .execution_router
             .clone()
     }
 
