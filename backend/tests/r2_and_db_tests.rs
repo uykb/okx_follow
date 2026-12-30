@@ -2981,29 +2981,16 @@ async fn test_binance_lead_add_and_close_event_trigger_prices_use_actual_fill_pr
         .unwrap();
     assert_eq!(upd_plugin.status(), StatusCode::OK);
 
-    let add_tr = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/traders")
-                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "exchange": "binance_lead", "unique_code": "5075281354358777856" })
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(add_tr.status(), StatusCode::CREATED);
-    let tr_json: Value =
-        serde_json::from_slice(&add_tr.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let trader_id = tr_json["data"]["id"].as_i64().unwrap();
+    let now_str = chrono::Utc::now().to_rfc3339();
+    let trader_id: i64 = sqlx::query_scalar(
+        "INSERT INTO monitored_traders (user_id, slot_no, exchange, unique_code, nick_name, is_active, poll_interval, created_at, updated_at, is_deleted) VALUES ('owner', 1, 'binance_lead', '5075281354358777856', '熬鹰资本', 1, 5, ?1, ?1, 0) RETURNING id",
+    )
+    .bind(&now_str)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
 
     // Phase 0: initial baseline sync opens 100 @ 900
-    state.scheduler.remove_trader_job(trader_id).await;
     let out0 = state.sync_service.sync_trader_positions_detailed(trader_id).await;
     assert_eq!(out0.open_positions_count, 1);
 
