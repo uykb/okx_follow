@@ -24,6 +24,62 @@ pub struct ChangeEventItem {
 
 pub struct ChangeDetector;
 
+fn parse_raw_price(raw: &Value, keys: &[&str]) -> Option<Decimal> {
+    for k in keys {
+        let Some(v) = raw.get(*k) else {
+            continue;
+        };
+        let dec = if let Some(s) = v.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Decimal::from_str(trimmed).ok()
+            }
+        } else if let Some(i) = v.as_i64() {
+            Some(Decimal::from(i))
+        } else if let Some(u) = v.as_u64() {
+            Some(Decimal::from(u))
+        } else if v.is_number() {
+            Decimal::from_str(&v.to_string()).ok()
+        } else {
+            None
+        };
+        if let Some(d) = dec.filter(|&d| d > Decimal::ZERO) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn derive_marginal_add_price(
+    prev_size: Decimal,
+    prev_px: Decimal,
+    cur_size: Decimal,
+    cur_px: Decimal,
+    mark_px: Option<Decimal>,
+) -> Option<Decimal> {
+    if cur_size <= prev_size
+        || prev_size <= Decimal::ZERO
+        || prev_px <= Decimal::ZERO
+        || cur_px <= Decimal::ZERO
+    {
+        return None;
+    }
+    let delta_qty = cur_size - prev_size;
+    let implied = ((cur_size * cur_px) - (prev_size * prev_px)) / delta_qty;
+    if implied <= Decimal::ZERO {
+        return None;
+    }
+    let ref_px = mark_px.filter(|&p| p > Decimal::ZERO).unwrap_or(cur_px);
+    let min_ok = ref_px * Decimal::from_str("0.5").unwrap();
+    let max_ok = ref_px * Decimal::from(2);
+    if implied < min_ok || implied > max_ok {
+        return None;
+    }
+    Some(implied.round_dp(6).normalize())
+}
+
 impl ChangeDetector {
     pub fn generate_dedup_id(
         trader_id: i64,
@@ -142,12 +198,58 @@ impl ChangeDetector {
                         None
                     };
 
+                    let (trigger_price, trigger_price_source) = match ev_type {
+                        "ADD" => {
+                            if let Some(lfp) = parse_raw_price(&cur_pos.raw_data, &["lastFillPx"]) {
+                                (lfp, "last_fill")
+                            } else if let Some(mpx) = derive_marginal_add_price(
+                                prev_size,
+                                prev_px,
+                                cur_size,
+                                cur_px,
+                                cur_pos.mark_px,
+                            ) {
+                                (mpx, "marginal_avg")
+                            } else if let Some(mk) = cur_pos.mark_px.filter(|&p| p > Decimal::ZERO)
+                            {
+                                (mk, "mark_px")
+                            } else {
+                                (cur_pos.open_avg_px, "open_avg_fallback")
+                            }
+                        }
+                        "REDUCE" => {
+                            if let Some(lfp) = parse_raw_price(&cur_pos.raw_data, &["lastFillPx"]) {
+                                (lfp, "last_fill")
+                            } else if let Some(mk) = cur_pos
+                                .mark_px
+                                .filter(|&p| p > Decimal::ZERO)
+                                .or_else(|| {
+                                    parse_raw_price(&cur_pos.raw_data, &["markPx", "last"])
+                                })
+                            {
+                                (mk, "mark_px")
+                            } else {
+                                (cur_pos.open_avg_px, "open_avg_fallback")
+                            }
+                        }
+                        _ => (cur_pos.open_avg_px, "open_avg"),
+                    };
+                    let clean_trigger = trigger_price.round_dp(6).normalize();
+                    event_raw.insert(
+                        "open_avg_px".to_string(),
+                        json!(cur_pos.open_avg_px.normalize().to_string()),
+                    );
+                    event_raw.insert(
+                        "trigger_price_source".to_string(),
+                        json!(trigger_price_source),
+                    );
+
                     events.push(ChangeEventItem {
                         event_type: ev_type.to_string(),
                         sub_pos_id: cur_pos.sub_pos_id.clone(),
                         inst_id: cur_pos.inst_id.clone(),
                         pos_side: cur_pos.pos_side.clone(),
-                        trigger_price: cur_pos.open_avg_px,
+                        trigger_price: clean_trigger,
                         current_price: cur_pos.mark_px.filter(|&p| p > Decimal::ZERO),
                         open_time: cur_pos.open_time,
                         dedup_id,
@@ -235,18 +337,40 @@ impl ChangeDetector {
                     "CLOSE",
                     &close_cycle_key,
                 );
+                let (trigger_price, current_price, trigger_price_source) =
+                    if let Some(px) = parse_raw_price(
+                        &prev_pos.raw_data,
+                        &["closePx", "avgClosePrice", "markPx", "last"],
+                    ) {
+                        let clean = px.round_dp(6).normalize();
+                        (clean, Some(clean), "last_mark")
+                    } else {
+                        (prev_pos.open_avg_px, None, "open_avg_fallback")
+                    };
+                let mut close_raw = match prev_pos.raw_data.clone() {
+                    Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                close_raw.insert(
+                    "open_avg_px".to_string(),
+                    json!(prev_pos.open_avg_px.normalize().to_string()),
+                );
+                close_raw.insert(
+                    "trigger_price_source".to_string(),
+                    json!(trigger_price_source),
+                );
                 events.push(ChangeEventItem {
                     event_type: "CLOSE".to_string(),
                     sub_pos_id: sub_pos_id.clone(),
                     inst_id: prev_pos.inst_id.clone(),
                     pos_side: prev_pos.pos_side.clone(),
-                    trigger_price: prev_pos.open_avg_px,
-                    current_price: None,
+                    trigger_price,
+                    current_price,
                     open_time: prev_pos.open_time,
                     dedup_id,
                     pos_size: Some(prev_size),
                     delta_size: Some(prev_size),
-                    raw_data: prev_pos.raw_data.clone(),
+                    raw_data: Value::Object(close_raw),
                 });
                 closed_sub_pos_ids.push(sub_pos_id.clone());
             }
@@ -313,5 +437,85 @@ mod tests {
         let (evs_add, _) = ChangeDetector::detect_changes(1, &prev, &[cur_real_add]);
         assert_eq!(evs_add.len(), 1);
         assert_eq!(evs_add[0].event_type, "ADD");
+    }
+
+    #[test]
+    fn test_trigger_prices_for_add_reduce_and_close() {
+        // 1. ADD with lastFillPx prefers exact last fill price
+        let mut prev = HashMap::new();
+        prev.insert("bn_BTCUSDT_short".to_string(), make_prev("2", "95000"));
+        let mut cur_with_fill = make_cur("4", "96000");
+        cur_with_fill.raw_data = json!({ "pos": "4", "lastFillPx": "97000" });
+        let (evs, _) = ChangeDetector::detect_changes(1, &prev, &[cur_with_fill]);
+        assert_eq!(evs[0].event_type, "ADD");
+        assert_eq!(evs[0].trigger_price, Decimal::from(97000));
+        assert_eq!(evs[0].raw_data["trigger_price_source"], "last_fill");
+        assert_eq!(evs[0].raw_data["open_avg_px"], "96000");
+
+        // 2. ADD without lastFillPx derives marginal add price (real ZECUSDT sample ~952.37)
+        let mut prev_zec = HashMap::new();
+        let mut pzec = make_prev("2107.521", "915.234182");
+        pzec.sub_pos_id = "bn_ZECUSDT_long".to_string();
+        pzec.inst_id = "ZECUSDT".to_string();
+        pzec.pos_side = "long".to_string();
+        prev_zec.insert("bn_ZECUSDT_long".to_string(), pzec);
+        let mut czec = make_cur("2142.833", "915.8462");
+        czec.sub_pos_id = "bn_ZECUSDT_long".to_string();
+        czec.inst_id = "ZECUSDT".to_string();
+        czec.pos_side = "long".to_string();
+        let (evs_zec, _) = ChangeDetector::detect_changes(1, &prev_zec, &[czec]);
+        assert_eq!(evs_zec[0].event_type, "ADD");
+        assert_eq!(evs_zec[0].raw_data["trigger_price_source"], "marginal_avg");
+        assert!(
+            (evs_zec[0].trigger_price - Decimal::from_str("952.37").unwrap()).abs()
+                < Decimal::from_str("0.1").unwrap(),
+            "got {}",
+            evs_zec[0].trigger_price
+        );
+
+        // 3. ADD with extreme rounding spike falls back safely to mark_px / open_avg_px
+        let mut prev_spike = HashMap::new();
+        prev_spike.insert("bn_BTCUSDT_short".to_string(), make_prev("100", "50000"));
+        let mut cur_spike = make_cur("100.01", "50020");
+        cur_spike.mark_px = Some(Decimal::from(50100));
+        let (evs_spike, _) = ChangeDetector::detect_changes(1, &prev_spike, &[cur_spike]);
+        assert_eq!(evs_spike[0].trigger_price, Decimal::from(50100));
+        assert_eq!(evs_spike[0].raw_data["trigger_price_source"], "mark_px");
+
+        // 4. REDUCE prefers lastFillPx, then mark_px, then open_avg_fallback
+        let mut red_fill = make_cur("1", "95000");
+        red_fill.raw_data = json!({ "pos": "1", "lastFillPx": "94000" });
+        let (evs_rf, _) = ChangeDetector::detect_changes(1, &prev, &[red_fill]);
+        assert_eq!(evs_rf[0].event_type, "REDUCE");
+        assert_eq!(evs_rf[0].trigger_price, Decimal::from(94000));
+        assert_eq!(evs_rf[0].raw_data["trigger_price_source"], "last_fill");
+
+        let mut red_mk = make_cur("1", "95000");
+        red_mk.mark_px = Some(Decimal::from(93500));
+        let (evs_rm, _) = ChangeDetector::detect_changes(1, &prev, &[red_mk]);
+        assert_eq!(evs_rm[0].trigger_price, Decimal::from(93500));
+        assert_eq!(evs_rm[0].raw_data["trigger_price_source"], "mark_px");
+
+        let red_fb = make_cur("1", "95000");
+        let (evs_rfb, _) = ChangeDetector::detect_changes(1, &prev, &[red_fb]);
+        assert_eq!(evs_rfb[0].trigger_price, Decimal::from(95000));
+        assert_eq!(
+            evs_rfb[0].raw_data["trigger_price_source"],
+            "open_avg_fallback"
+        );
+
+        // 5. CLOSE prefers closePx/markPx over open_avg_px
+        let mut prev_close = HashMap::new();
+        let mut pc = make_prev("297.217", "49702.0462");
+        pc.raw_data = json!({ "pos": "297.217", "markPx": "48245.5" });
+        prev_close.insert("bn_BTCUSDT_short".to_string(), pc);
+        let (evs_c, _) = ChangeDetector::detect_changes(1, &prev_close, &[]);
+        assert_eq!(evs_c[0].event_type, "CLOSE");
+        assert_eq!(
+            evs_c[0].trigger_price,
+            Decimal::from_str("48245.5").unwrap()
+        );
+        assert_eq!(evs_c[0].raw_data["trigger_price_source"], "last_mark");
+        assert_eq!(evs_c[0].raw_data["open_avg_px"], "49702.0462");
     }
 }

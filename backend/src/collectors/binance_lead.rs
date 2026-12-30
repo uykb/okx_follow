@@ -174,6 +174,8 @@ pub struct ShadowPosition {
     pub avg_price: Decimal,
     #[serde(default = "default_leverage_one")]
     pub leverage: Decimal,
+    #[serde(default)]
+    pub last_fill_price: Option<Decimal>,
     pub open_time: i64,
     pub last_update_time: i64,
 }
@@ -553,6 +555,8 @@ pub fn apply_shadow_reconciliation(
 
     let over_close_tolerance = Decimal::from_str("1.02").unwrap_or(Decimal::ONE);
     let dust_ratio = Decimal::from_str("0.0001").unwrap_or(Decimal::ZERO);
+    let mut batch_add: HashMap<String, (Decimal, Decimal)> = HashMap::new();
+    let mut batch_reduce: HashMap<String, (Decimal, Decimal)> = HashMap::new();
 
     for order in &sorted {
         let fp = order.fingerprint();
@@ -579,6 +583,13 @@ pub fn apply_shadow_reconciliation(
         }
 
         if is_increase {
+            if order.avg_price > Decimal::ZERO && order.executed_qty > Decimal::ZERO {
+                let acc = batch_add
+                    .entry(key.clone())
+                    .or_insert((Decimal::ZERO, Decimal::ZERO));
+                acc.0 += order.avg_price * order.executed_qty;
+                acc.1 += order.executed_qty;
+            }
             if let Some(pos) = state.positions.get_mut(&key) {
                 let total_qty = pos.qty + order.executed_qty;
                 let new_avg = if total_qty > Decimal::ZERO && order.avg_price > Decimal::ZERO {
@@ -610,6 +621,8 @@ pub fn apply_shadow_reconciliation(
                         qty: order.executed_qty,
                         avg_price: order.avg_price,
                         leverage: lev,
+                        last_fill_price: (order.avg_price > Decimal::ZERO)
+                            .then(|| order.avg_price.round_dp(6).normalize()),
                         open_time: order.order_time,
                         last_update_time: order.order_time,
                     },
@@ -633,6 +646,13 @@ pub fn apply_shadow_reconciliation(
                 if rem <= existing.qty * dust_ratio || rem <= Decimal::ZERO {
                     state.positions.remove(&key);
                 } else if let Some(pos) = state.positions.get_mut(&key) {
+                    if order.avg_price > Decimal::ZERO && order.executed_qty > Decimal::ZERO {
+                        let acc = batch_reduce
+                            .entry(key.clone())
+                            .or_insert((Decimal::ZERO, Decimal::ZERO));
+                        acc.0 += order.avg_price * order.executed_qty;
+                        acc.1 += order.executed_qty;
+                    }
                     pos.qty = rem;
                     if order.order_time > pos.last_update_time {
                         pos.last_update_time = order.order_time;
@@ -673,14 +693,27 @@ pub fn apply_shadow_reconciliation(
         }
     }
 
-    // Backfill latest known symbol leverage & normalize precision onto all open shadow positions
-    for pos in state.positions.values_mut() {
+    // Backfill latest known symbol leverage, batch fill price & normalize precision onto all open shadow positions
+    for (key, pos) in state.positions.iter_mut() {
         pos.qty = pos.qty.round_dp(8).normalize();
         pos.avg_price = pos.avg_price.round_dp(6).normalize();
         if let Some(&lev) = symbol_leverage.get(&pos.symbol) {
             if lev > Decimal::ZERO {
                 pos.leverage = lev;
             }
+        }
+        let (add_notional, add_qty) = batch_add
+            .get(key)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        let (red_notional, red_qty) = batch_reduce
+            .get(key)
+            .copied()
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+        if add_qty > Decimal::ZERO && add_qty >= red_qty {
+            pos.last_fill_price = Some((add_notional / add_qty).round_dp(6).normalize());
+        } else if red_qty > Decimal::ZERO {
+            pos.last_fill_price = Some((red_notional / red_qty).round_dp(6).normalize());
         }
     }
 
@@ -716,16 +749,27 @@ pub fn shadow_positions_to_dtos(state: &ShadowLedgerState) -> Vec<StandardPositi
                 mark_px: None,
                 unrealized_pnl: None,
                 pos_size: Some(clean_qty),
-                raw_data: json!({
-                    "pos": clean_qty.to_string(),
-                    "uTime": p.last_update_time.to_string(),
-                    "source": "binance_lead",
-                    "mode": "shadow_ledger",
-                    "symbol": p.symbol,
-                    "positionSide": p.pos_side.to_uppercase(),
-                    "entryPrice": clean_avg.to_string(),
-                    "leverage": p.leverage.normalize().to_string(),
-                }),
+                raw_data: {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("pos".to_string(), json!(clean_qty.to_string()));
+                    obj.insert("uTime".to_string(), json!(p.last_update_time.to_string()));
+                    obj.insert("source".to_string(), json!("binance_lead"));
+                    obj.insert("mode".to_string(), json!("shadow_ledger"));
+                    obj.insert("symbol".to_string(), json!(p.symbol));
+                    obj.insert("positionSide".to_string(), json!(p.pos_side.to_uppercase()));
+                    obj.insert("entryPrice".to_string(), json!(clean_avg.to_string()));
+                    obj.insert(
+                        "leverage".to_string(),
+                        json!(p.leverage.normalize().to_string()),
+                    );
+                    if let Some(lfp) = p.last_fill_price.filter(|&d| d > Decimal::ZERO) {
+                        obj.insert(
+                            "lastFillPx".to_string(),
+                            json!(lfp.round_dp(6).normalize().to_string()),
+                        );
+                    }
+                    Value::Object(obj)
+                },
             }
         })
         .collect()
@@ -1652,6 +1696,7 @@ mod tests {
         let pos = st.positions.get("BTCUSDT_short").unwrap();
         assert_eq!(pos.qty, Decimal::from(4));
         assert_eq!(pos.avg_price, Decimal::from(96000));
+        assert_eq!(pos.last_fill_price, Some(Decimal::from(96000)));
 
         // Partial reduce
         let reduce = vec![LeadOrderItem {
@@ -1667,6 +1712,10 @@ mod tests {
         apply_shadow_reconciliation(&mut st, &reduce, &closed);
         assert!(!st.drift_flag);
         assert_eq!(st.positions.get("BTCUSDT_short").unwrap().qty, Decimal::from(3));
+        assert_eq!(
+            st.positions.get("BTCUSDT_short").unwrap().last_fill_price,
+            Some(Decimal::from(94000))
+        );
 
         // Existing open position with stale leverage=1 gets backfilled when position-history updates
         st.positions.get_mut("BTCUSDT_short").unwrap().leverage = Decimal::ONE;
@@ -1975,5 +2024,57 @@ mod tests {
         let matched_t2 =
             match_closed_position(&tier2_pos, &parsed).expect("tier2 must match by updated_at");
         assert_eq!(matched_t2.closed_ms, 1798607252274i64);
+    }
+
+    #[test]
+    fn test_shadow_ledger_last_fill_price_on_separate_add_and_reduce() {
+        let mut st = ShadowLedgerState::default();
+        let open = vec![LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from(2),
+            avg_price: Decimal::from(95000),
+            total_pnl: Decimal::ZERO,
+            order_time: 20_000,
+            order_update_time: 20_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &open, &[]);
+        let dtos1 = shadow_positions_to_dtos(&st);
+        assert_eq!(dtos1[0].raw_data["lastFillPx"], "95000");
+
+        let add = vec![LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "SELL".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from(2),
+            avg_price: Decimal::from(97000),
+            total_pnl: Decimal::ZERO,
+            order_time: 30_000,
+            order_update_time: 30_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &add, &[]);
+        let pos = st.positions.get("BTCUSDT_short").unwrap();
+        assert_eq!(pos.avg_price, Decimal::from(96000));
+        assert_eq!(pos.last_fill_price, Some(Decimal::from(97000)));
+        let dtos2 = shadow_positions_to_dtos(&st);
+        assert_eq!(dtos2[0].raw_data["lastFillPx"], "97000");
+
+        let reduce = vec![LeadOrderItem {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            position_side: "SHORT".to_string(),
+            executed_qty: Decimal::from(1),
+            avg_price: Decimal::from(94000),
+            total_pnl: Decimal::from(2000),
+            order_time: 40_000,
+            order_update_time: 40_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &reduce, &[]);
+        let pos_after = st.positions.get("BTCUSDT_short").unwrap();
+        assert_eq!(pos_after.avg_price, Decimal::from(96000));
+        assert_eq!(pos_after.last_fill_price, Some(Decimal::from(94000)));
+        let dtos3 = shadow_positions_to_dtos(&st);
+        assert_eq!(dtos3[0].raw_data["lastFillPx"], "94000");
     }
 }

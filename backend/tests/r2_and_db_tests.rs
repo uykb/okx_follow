@@ -2829,3 +2829,225 @@ async fn test_binance_lead_closed_position_history_backfills_and_persists_pnl() 
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn test_binance_lead_add_and_close_event_trigger_prices_use_actual_fill_prices() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use axum::{
+        extract::State as AxumState,
+        routing::{get, post},
+        Json as AxumJson, Router,
+    };
+
+    #[derive(Clone)]
+    struct MockFillState {
+        base_ms: i64,
+        phase: Arc<AtomicU32>,
+    }
+
+    async fn mock_detail(AxumState(st): AxumState<MockFillState>) -> AxumJson<Value> {
+        let phase = st.phase.load(Ordering::SeqCst);
+        AxumJson(json!({
+            "code": "000000",
+            "data": {
+                "nickname": "熬鹰资本",
+                "positionShow": false,
+                "lastTradeTime": st.base_ms + (phase as i64) * 60_000
+            }
+        }))
+    }
+
+    async fn mock_positions() -> AxumJson<Value> {
+        AxumJson(json!({ "code": "000000", "data": [] }))
+    }
+
+    async fn mock_order_history(AxumState(st): AxumState<MockFillState>) -> AxumJson<Value> {
+        let phase = st.phase.load(Ordering::SeqCst);
+        let mut list = vec![json!({
+            "symbol": "ZECUSDT",
+            "side": "BUY",
+            "positionSide": "LONG",
+            "executedQty": "100",
+            "avgPrice": "900",
+            "totalPnl": "0",
+            "orderTime": st.base_ms - 120_000,
+            "orderUpdateTime": st.base_ms - 120_000
+        })];
+        if phase >= 1 {
+            list.push(json!({
+                "symbol": "ZECUSDT",
+                "side": "BUY",
+                "positionSide": "LONG",
+                "executedQty": "10",
+                "avgPrice": "952.37",
+                "totalPnl": "0",
+                "orderTime": st.base_ms + 60_000,
+                "orderUpdateTime": st.base_ms + 60_000
+            }));
+        }
+        if phase >= 2 {
+            list.push(json!({
+                "symbol": "ZECUSDT",
+                "side": "SELL",
+                "positionSide": "LONG",
+                "executedQty": "110",
+                "avgPrice": "960.5",
+                "totalPnl": "6131.3",
+                "orderTime": st.base_ms + 120_000,
+                "orderUpdateTime": st.base_ms + 120_000
+            }));
+        }
+        AxumJson(json!({
+            "code": "000000",
+            "data": { "total": list.len(), "list": list }
+        }))
+    }
+
+    async fn mock_position_history(AxumState(st): AxumState<MockFillState>) -> AxumJson<Value> {
+        let phase = st.phase.load(Ordering::SeqCst);
+        let list = if phase >= 2 {
+            vec![json!({
+                "symbol": "ZECUSDT",
+                "side": "Long",
+                "opened": st.base_ms - 120_000,
+                "closed": st.base_ms + 120_000,
+                "avgCost": "904.760909",
+                "avgClosePrice": "960.5",
+                "closingPnl": "6131.3",
+                "closedVolume": "110",
+                "status": "All Closed",
+                "leverage": "5",
+                "roi": "0.308"
+            })]
+        } else {
+            vec![]
+        };
+        AxumJson(json!({
+            "code": "000000",
+            "data": { "total": list.len(), "list": list }
+        }))
+    }
+
+    let mock_st = MockFillState {
+        base_ms: chrono::Utc::now().timestamp_millis() - 300_000,
+        phase: Arc::new(AtomicU32::new(0)),
+    };
+    let bapi_app = Router::new()
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail", get(mock_detail))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions", get(mock_positions))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history", post(mock_order_history))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history", post(mock_position_history))
+        .with_state(mock_st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, bapi_app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite://{}",
+        tmp_dir.path().join("bn_trigger_px.db").to_string_lossy()
+    );
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
+
+    let upd_plugin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": {
+                            "base_url": format!("http://{addr}"),
+                            "mode": "auto",
+                            "fail_closed_on_drift": true,
+                            "min_poll_interval_sec": 0
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_plugin.status(), StatusCode::OK);
+
+    let add_tr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "binance_lead", "unique_code": "5075281354358777856" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_tr.status(), StatusCode::CREATED);
+    let tr_json: Value =
+        serde_json::from_slice(&add_tr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let trader_id = tr_json["data"]["id"].as_i64().unwrap();
+
+    // Phase 0: initial baseline sync opens 100 @ 900
+    state.scheduler.remove_trader_job(trader_id).await;
+    let out0 = state.sync_service.sync_trader_positions_detailed(trader_id).await;
+    assert_eq!(out0.open_positions_count, 1);
+
+    // Phase 1: add 10 @ 952.37 -> ADD event trigger_price must be 952.37 (NOT cumulative avg 904.760909)
+    mock_st.phase.store(1, Ordering::SeqCst);
+    state.binance_lead.invalidate_poll_cache("5075281354358777856").await;
+    let out1 = state.sync_service.sync_trader_positions_detailed(trader_id).await;
+    assert_eq!(out1.events.len(), 1);
+    assert_eq!(out1.events[0].event_type, "ADD");
+    assert_eq!(
+        out1.events[0].trigger_price,
+        Decimal::from_str("952.37").unwrap()
+    );
+
+    // Phase 2: close 110 @ 960.5 -> CLOSE event trigger_price must be 960.5 (NOT open_avg_px)
+    mock_st.phase.store(2, Ordering::SeqCst);
+    state.binance_lead.invalidate_poll_cache("5075281354358777856").await;
+    let out2 = state.sync_service.sync_trader_positions_detailed(trader_id).await;
+    assert_eq!(out2.events.len(), 1);
+    assert_eq!(out2.events[0].event_type, "CLOSE");
+    assert_eq!(
+        out2.events[0].trigger_price,
+        Decimal::from_str("960.5").unwrap()
+    );
+
+    // Verify persisted in position_events
+    let persisted: Vec<(String, String)> = sqlx::query_as(
+        "SELECT event_type, CAST(trigger_price AS TEXT) FROM position_events WHERE trader_id = ?1 ORDER BY id ASC",
+    )
+    .bind(trader_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(persisted.len(), 2);
+    assert_eq!(persisted[0].0, "ADD");
+    assert_eq!(
+        Decimal::from_str(&persisted[0].1).unwrap(),
+        Decimal::from_str("952.37").unwrap()
+    );
+    assert_eq!(persisted[1].0, "CLOSE");
+    assert_eq!(
+        Decimal::from_str(&persisted[1].1).unwrap(),
+        Decimal::from_str("960.5").unwrap()
+    );
+
+    pool.close().await;
+}

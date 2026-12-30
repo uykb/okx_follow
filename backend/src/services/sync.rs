@@ -568,6 +568,9 @@ impl SyncService {
         let now_ms = now_dt.timestamp_millis();
 
         let mut closed_enrichments: HashMap<String, (String, String)> = HashMap::new();
+        let mut closed_exit_prices: HashMap<String, (rust_decimal::Decimal, &'static str)> =
+            HashMap::new();
+        let mut closed_raw_snapshots: HashMap<String, serde_json::Value> = HashMap::new();
         if !closed_sub_pos_ids.is_empty() {
             let bn_closed_history = if exchange_lc == "binance_lead" {
                 match &self.binance_lead {
@@ -600,6 +603,15 @@ impl SyncService {
                     crate::collectors::binance_lead::apply_closed_history_to_position(
                         &mut prev, matched,
                     );
+                    if matched.avg_close_price > rust_decimal::Decimal::ZERO {
+                        closed_exit_prices.insert(
+                            closed_id.clone(),
+                            (
+                                matched.avg_close_price.round_dp(6).normalize(),
+                                "position_history",
+                            ),
+                        );
+                    }
                 } else {
                     if exchange_lc == "hyperliquid" {
                         crate::collectors::hyperliquid::normalize_hl_raw_data(&mut prev.raw_data);
@@ -613,15 +625,15 @@ impl SyncService {
                             })
                             .unwrap_or(false)
                     });
+                    let okx_inst =
+                        crate::services::sentinels::symbol_to_okx_inst_id(&prev.inst_id);
+                    let live_px_opt = self
+                        .okx_ws
+                        .get_price(&okx_inst)
+                        .await
+                        .filter(|p| *p > rust_decimal::Decimal::ZERO);
                     if !has_pnl {
-                        let okx_inst =
-                            crate::services::sentinels::symbol_to_okx_inst_id(&prev.inst_id);
-                        if let Some(px) = self
-                            .okx_ws
-                            .get_price(&okx_inst)
-                            .await
-                            .filter(|p| *p > rust_decimal::Decimal::ZERO)
-                        {
+                        if let Some(px) = live_px_opt {
                             use std::str::FromStr;
                             let qty = prev
                                 .raw_data
@@ -667,8 +679,10 @@ impl SyncService {
                             } else {
                                 rust_decimal::Decimal::ZERO
                             };
+                            let clean_px = px.round_dp(6).normalize();
+                            closed_exit_prices.insert(closed_id.clone(), (clean_px, "ws_live"));
                             if let Some(obj) = prev.raw_data.as_object_mut() {
-                                let px_str = px.round_dp(6).normalize().to_string();
+                                let px_str = clean_px.to_string();
                                 let upl_str = upl.round_dp(4).normalize().to_string();
                                 obj.insert("closePx".to_string(), serde_json::json!(px_str));
                                 obj.insert("markPx".to_string(), serde_json::json!(px_str));
@@ -707,20 +721,108 @@ impl SyncService {
                             })
                             .unwrap_or(false);
                         if !has_close_px {
-                            if let Some(fallback_px) =
+                            if let Some(live_px) = live_px_opt {
+                                let clean_px = live_px.round_dp(6).normalize();
+                                obj.insert(
+                                    "closePx".to_string(),
+                                    serde_json::json!(clean_px.to_string()),
+                                );
+                                closed_exit_prices
+                                    .insert(closed_id.clone(), (clean_px, "ws_live"));
+                            } else if let Some(fallback_px) =
                                 obj.get("markPx").or_else(|| obj.get("last")).cloned()
                             {
-                                obj.insert("closePx".to_string(), fallback_px);
+                                obj.insert("closePx".to_string(), fallback_px.clone());
+                                use std::str::FromStr;
+                                let parsed_px = fallback_px
+                                    .as_str()
+                                    .and_then(|s| rust_decimal::Decimal::from_str(s.trim()).ok())
+                                    .or_else(|| {
+                                        fallback_px.is_number().then(|| {
+                                            rust_decimal::Decimal::from_str(
+                                                &fallback_px.to_string(),
+                                            )
+                                            .ok()
+                                        })?
+                                    });
+                                if let Some(px) =
+                                    parsed_px.filter(|&d| d > rust_decimal::Decimal::ZERO)
+                                {
+                                    closed_exit_prices.insert(
+                                        closed_id.clone(),
+                                        (px.round_dp(6).normalize(), "last_mark"),
+                                    );
+                                }
                             }
                         }
                     }
                 }
 
+                closed_raw_snapshots.insert(closed_id.clone(), prev.raw_data.clone());
                 if prev.raw_data != orig.raw_data || prev.leverage != orig.leverage {
                     closed_enrichments.insert(
                         closed_id.clone(),
                         (prev.raw_data.to_string(), prev.leverage.to_string()),
                     );
+                }
+            }
+        }
+
+        // Refine CLOSE / REDUCE / fallback-ADD trigger_price using real exit or live WS price
+        for item in &mut change_events {
+            if item.event_type == "CLOSE" {
+                if let Some(&(exit_px, src)) = closed_exit_prices.get(&item.sub_pos_id) {
+                    if exit_px > rust_decimal::Decimal::ZERO {
+                        item.trigger_price = exit_px;
+                        item.current_price = Some(exit_px);
+                        if !item.raw_data.is_object() {
+                            item.raw_data = serde_json::json!({});
+                        }
+                        if let Some(obj) = item.raw_data.as_object_mut() {
+                            obj.insert(
+                                "closePx".to_string(),
+                                serde_json::json!(exit_px.to_string()),
+                            );
+                            obj.insert(
+                                "trigger_price_source".to_string(),
+                                serde_json::json!(src),
+                            );
+                            if let Some(snap) = closed_raw_snapshots.get(&item.sub_pos_id) {
+                                for k in ["upl", "pnl", "uplRatio"] {
+                                    if let Some(v) = snap.get(k) {
+                                        obj.insert(k.to_string(), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let is_fallback_add = item.event_type == "ADD"
+                    && item
+                        .raw_data
+                        .get("trigger_price_source")
+                        .and_then(|v| v.as_str())
+                        == Some("open_avg_fallback");
+                if item.event_type == "REDUCE" || is_fallback_add {
+                    let okx_inst =
+                        crate::services::sentinels::symbol_to_okx_inst_id(&item.inst_id);
+                    if let Some(live_px) = self
+                        .okx_ws
+                        .get_price(&okx_inst)
+                        .await
+                        .filter(|p| *p > rust_decimal::Decimal::ZERO)
+                    {
+                        let clean = live_px.round_dp(6).normalize();
+                        item.trigger_price = clean;
+                        item.current_price = Some(clean);
+                        if let Some(obj) = item.raw_data.as_object_mut() {
+                            obj.insert(
+                                "trigger_price_source".to_string(),
+                                serde_json::json!("ws_live"),
+                            );
+                        }
+                    }
                 }
             }
         }
