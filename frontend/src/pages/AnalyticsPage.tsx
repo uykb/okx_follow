@@ -134,7 +134,9 @@ export function AnalyticsPage() {
               onClick={() => setDays(d)}
               className={`relative z-10 px-3 py-1 rounded-lg font-mono font-semibold transition-colors ${
                 days === d
-                  ? "text-white dark:text-black"
+                  ? daysSpring.ready
+                    ? "text-white dark:text-black"
+                    : "bg-black text-white dark:bg-white dark:text-black shadow-sm"
                   : "text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white"
               }`}
             >

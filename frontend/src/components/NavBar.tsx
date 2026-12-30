@@ -132,7 +132,7 @@ export function NavBar() {
       ...(showMartin ? [{ href: "/martin", matchPaths: ["/martin"] }] : []),
     ].find((item) => item.matchPaths.includes(location.pathname))?.href ?? "";
 
-  const navLayoutKey = showMartin ? 4 : 3;
+  const navLayoutKey = `${showMartin ? 4 : 3}:${keyboardOpen ? 0 : 1}:${isLogin ? 0 : 1}`;
   const desktopSpring = useSpringIndicator<HTMLElement>(activeNavHref, navLayoutKey);
   const mobileSpring = useSpringIndicator<HTMLElement>(activeNavHref, navLayoutKey);
 
@@ -348,7 +348,9 @@ export function NavBar() {
                     to={item.href}
                     className={`relative z-10 flex items-center space-x-2 px-3 py-1.5 rounded-lg text-sm transition-colors ${
                       isActive
-                        ? "text-white dark:text-black font-semibold"
+                        ? desktopSpring.ready
+                          ? "text-white dark:text-black font-semibold"
+                          : "bg-black text-white dark:bg-white dark:text-black font-semibold shadow-sm"
                         : "text-gray-600 dark:text-gray-400 hover:text-black dark:hover:text-white hover:bg-surface-hover/60 font-medium"
                     }`}
                   >
@@ -473,7 +475,9 @@ export function NavBar() {
                 aria-current={isActive ? "page" : undefined}
                 className={`relative z-10 flex flex-col items-center justify-center py-1.5 px-1 rounded-xl transition-colors duration-200 select-none active:scale-95 ${
                   isActive
-                    ? "text-white dark:text-black"
+                    ? mobileSpring.ready
+                      ? "text-white dark:text-black"
+                      : "bg-black text-white dark:bg-white dark:text-black shadow-sm"
                     : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-200"
                 }`}
               >

@@ -551,7 +551,7 @@ pub fn apply_shadow_reconciliation(
 
     let mut seen: HashSet<String> = state.seen_fingerprints.iter().cloned().collect();
     let mut sorted = orders.to_vec();
-    sorted.sort_by_key(|o| (o.order_time, o.order_update_time));
+    sorted.sort_by_key(|o| (o.order_update_time.max(o.order_time), o.order_time));
 
     let over_close_tolerance = Decimal::from_str("1.02").unwrap_or(Decimal::ONE);
     let dust_ratio = Decimal::from_str("0.0001").unwrap_or(Decimal::ZERO);
@@ -574,7 +574,7 @@ pub fn apply_shadow_reconciliation(
         // Skip history that precedes a confirmed closed position for this key
         if !was_initialized {
             if let Some(&closed_ms) = latest_closed.get(&key) {
-                if order.order_time <= closed_ms + 2_000 {
+                if ord_ts <= closed_ms + 2_000 {
                     seen.insert(fp.clone());
                     state.seen_fingerprints.push(fp);
                     continue;
@@ -604,8 +604,8 @@ pub fn apply_shadow_reconciliation(
                         pos.leverage = lev;
                     }
                 }
-                if order.order_time > pos.last_update_time {
-                    pos.last_update_time = order.order_time;
+                if ord_ts > pos.last_update_time {
+                    pos.last_update_time = ord_ts;
                 }
             } else {
                 let lev = symbol_leverage
@@ -623,8 +623,8 @@ pub fn apply_shadow_reconciliation(
                         leverage: lev,
                         last_fill_price: (order.avg_price > Decimal::ZERO)
                             .then(|| order.avg_price.round_dp(6).normalize()),
-                        open_time: order.order_time,
-                        last_update_time: order.order_time,
+                        open_time: ord_ts,
+                        last_update_time: ord_ts,
                     },
                 );
             }
@@ -654,8 +654,8 @@ pub fn apply_shadow_reconciliation(
                         acc.1 += order.executed_qty;
                     }
                     pos.qty = rem;
-                    if order.order_time > pos.last_update_time {
-                        pos.last_update_time = order.order_time;
+                    if ord_ts > pos.last_update_time {
+                        pos.last_update_time = ord_ts;
                     }
                 }
             }
@@ -664,7 +664,7 @@ pub fn apply_shadow_reconciliation(
             // safety sweep pruned it before close fills arrived), absorb the fills safely.
             let covered_by_confirmed_close = latest_closed
                 .get(&key)
-                .map(|&closed_ms| order.order_time <= closed_ms + 2_000)
+                .map(|&closed_ms| ord_ts <= closed_ms + 2_000)
                 .unwrap_or(false);
             if !covered_by_confirmed_close {
                 // Incremental mode saw a reduce/close for an untracked position -> missed open -> drift!
@@ -2076,5 +2076,52 @@ mod tests {
         assert_eq!(pos_after.last_fill_price, Some(Decimal::from(94000)));
         let dtos3 = shadow_positions_to_dtos(&st);
         assert_eq!(dtos3[0].raw_data["lastFillPx"], "94000");
+    }
+
+    #[test]
+    fn test_shadow_ledger_uses_order_update_time_for_resting_limit_fills() {
+        let mut st = ShadowLedgerState::default();
+        // Resting LIMIT placed before closed_ms (1_798_607_200_000) but filled after -> must NOT be skipped
+        let closed = vec![LeadClosedPositionItem {
+            symbol: "ZECUSDT".to_string(),
+            pos_side: "long".to_string(),
+            closed_ms: 1_798_607_200_000,
+            leverage: Decimal::from(5),
+            ..Default::default()
+        }];
+        let open = vec![LeadOrderItem {
+            symbol: "ZECUSDT".to_string(),
+            side: "BUY".to_string(),
+            position_side: "LONG".to_string(),
+            executed_qty: Decimal::from(10),
+            avg_price: Decimal::from(900),
+            total_pnl: Decimal::ZERO,
+            order_time: 1_798_607_000_000,
+            order_update_time: 1_798_607_500_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &open, &closed);
+        let pos = st
+            .positions
+            .get("ZECUSDT_long")
+            .expect("limit filled after closed_ms must be kept");
+        assert_eq!(pos.open_time, 1_798_607_500_000);
+        assert_eq!(pos.last_update_time, 1_798_607_500_000);
+
+        // Real resting LIMIT add sample: placed 16:04:34, filled 16:24:51 (~20 min later)
+        let add = vec![LeadOrderItem {
+            symbol: "ZECUSDT".to_string(),
+            side: "BUY".to_string(),
+            position_side: "LONG".to_string(),
+            executed_qty: Decimal::from_str("35.312").unwrap(),
+            avg_price: Decimal::from_str("952.37445").unwrap(),
+            total_pnl: Decimal::ZERO,
+            order_time: 1_798_617_874_837,
+            order_update_time: 1_798_619_091_042,
+        }];
+        apply_shadow_reconciliation(&mut st, &add, &closed);
+        let pos2 = st.positions.get("ZECUSDT_long").unwrap();
+        assert_eq!(pos2.last_update_time, 1_798_619_091_042);
+        let dtos = shadow_positions_to_dtos(&st);
+        assert_eq!(dtos[0].raw_data["uTime"], "1798619091042");
     }
 }

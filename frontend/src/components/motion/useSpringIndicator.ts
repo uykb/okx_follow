@@ -1,47 +1,98 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
-interface IndicatorMetrics {
+export interface IndicatorMetrics {
   left: number;
   top: number;
   width: number;
   height: number;
 }
 
+export function readIndicatorMetrics(
+  el: HTMLElement | null | undefined
+): IndicatorMetrics | null {
+  if (!el || el.offsetWidth <= 0 || el.offsetHeight <= 0) {
+    return null;
+  }
+  return {
+    left: el.offsetLeft,
+    top: el.offsetTop,
+    width: el.offsetWidth,
+    height: el.offsetHeight,
+  };
+}
+
 export function useSpringIndicator<T extends HTMLElement>(
   activeKey: string | number,
   layoutKey?: string | number
 ) {
-  const containerRef = useRef<T | null>(null);
+  const containerNodeRef = useRef<T | null>(null);
   const itemRefs = useRef<Map<string | number, HTMLElement>>(new Map());
+  const itemCallbacksRef = useRef<Map<string | number, (el: HTMLElement | null) => void>>(
+    new Map()
+  );
+  const activeKeyRef = useRef(activeKey);
+  activeKeyRef.current = activeKey;
   const hasMeasuredRef = useRef(false);
+  const animateRafRef = useRef<number | null>(null);
 
+  const [containerVersion, setContainerVersion] = useState(0);
   const [metrics, setMetrics] = useState<IndicatorMetrics | null>(null);
   const [animate, setAnimate] = useState(false);
 
-  const registerItem = useCallback(
-    (key: string | number) => (el: HTMLElement | null) => {
+  const cancelAnimateRaf = useCallback(() => {
+    if (animateRafRef.current !== null) {
+      cancelAnimationFrame(animateRafRef.current);
+      animateRafRef.current = null;
+    }
+  }, []);
+
+  const containerRef = useCallback(
+    (node: T | null) => {
+      if (containerNodeRef.current === node) {
+        return;
+      }
+      containerNodeRef.current = node;
+      if (node) {
+        setContainerVersion((v) => v + 1);
+      } else {
+        cancelAnimateRaf();
+        hasMeasuredRef.current = false;
+        setAnimate(false);
+        setMetrics(null);
+      }
+    },
+    [cancelAnimateRaf]
+  );
+
+  const registerItem = useCallback((key: string | number) => {
+    const existing = itemCallbacksRef.current.get(key);
+    if (existing) {
+      return existing;
+    }
+    const cb = (el: HTMLElement | null) => {
+      const prevEl = itemRefs.current.get(key);
       if (el) {
         itemRefs.current.set(key, el);
+        if (prevEl !== el && key === activeKeyRef.current) {
+          setContainerVersion((v) => v + 1);
+        }
       } else {
         itemRefs.current.delete(key);
       }
-    },
-    []
-  );
+    };
+    itemCallbacksRef.current.set(key, cb);
+    return cb;
+  }, []);
 
   const measure = useCallback(() => {
-    const activeEl = itemRefs.current.get(activeKey);
-    if (!activeEl) {
+    const next = readIndicatorMetrics(itemRefs.current.get(activeKey));
+    if (!next) {
+      cancelAnimateRaf();
+      hasMeasuredRef.current = false;
+      setAnimate(false);
       setMetrics(null);
       return;
     }
-
-    const next: IndicatorMetrics = {
-      left: activeEl.offsetLeft,
-      top: activeEl.offsetTop,
-      width: activeEl.offsetWidth,
-      height: activeEl.offsetHeight,
-    };
 
     setMetrics((prev) => {
       if (
@@ -58,26 +109,33 @@ export function useSpringIndicator<T extends HTMLElement>(
 
     if (!hasMeasuredRef.current) {
       hasMeasuredRef.current = true;
-      requestAnimationFrame(() => setAnimate(true));
+      cancelAnimateRaf();
+      animateRafRef.current = requestAnimationFrame(() => {
+        animateRafRef.current = null;
+        setAnimate(true);
+      });
     }
-  }, [activeKey, layoutKey]);
+  }, [activeKey, layoutKey, cancelAnimateRaf]);
 
   useLayoutEffect(() => {
     measure();
 
-    const container = containerRef.current;
+    const container = containerNodeRef.current;
     let ro: ResizeObserver | null = null;
     if (container && typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(() => measure());
       ro.observe(container);
     }
+    const settleRaf = requestAnimationFrame(() => measure());
     window.addEventListener("resize", measure);
 
     return () => {
+      cancelAnimationFrame(settleRaf);
+      cancelAnimateRaf();
       ro?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [measure]);
+  }, [measure, containerVersion, cancelAnimateRaf]);
 
   const indicatorStyle: React.CSSProperties = metrics
     ? {

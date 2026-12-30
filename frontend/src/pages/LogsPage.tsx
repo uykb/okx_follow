@@ -150,7 +150,9 @@ export function LogsPage() {
               onClick={() => setStatusFilter(chip.key)}
               className={`relative z-10 px-2.5 py-1 rounded-lg font-semibold transition-colors ${
                 statusFilter === chip.key
-                  ? "text-white dark:text-black"
+                  ? filterSpring.ready
+                    ? "text-white dark:text-black"
+                    : "bg-black text-white dark:bg-white dark:text-black shadow-sm"
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
               }`}
             >

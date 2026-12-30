@@ -66,7 +66,9 @@ export function SignalsShell({ children }: { children?: React.ReactNode }) {
                 aria-selected={isActive}
                 className={`relative z-10 flex-1 sm:flex-none inline-flex items-center justify-center gap-1 sm:gap-1.5 px-1.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm whitespace-nowrap min-w-0 transition-colors ${
                   isActive
-                    ? "text-white dark:text-black font-semibold"
+                    ? tabSpring.ready
+                      ? "text-white dark:text-black font-semibold"
+                      : "bg-black text-white dark:bg-white dark:text-black font-semibold shadow-sm"
                     : "text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white hover:bg-surface-hover/50 font-medium"
                 }`}
               >
