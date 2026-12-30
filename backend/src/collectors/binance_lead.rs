@@ -23,6 +23,9 @@ pub const PLUGIN_BINANCE_LEAD: &str = "source.binance_lead";
 const MAX_SEEN_FINGERPRINTS: usize = 500;
 const COLD_START_LOOKBACK_MS: i64 = 7 * 24 * 3600 * 1000;
 const INCREMENTAL_OVERLAP_MS: i64 = 60 * 1000;
+const DETAIL_REFRESH_INTERVAL_SECS: u64 = 300;
+const POSITION_HISTORY_SAFETY_INTERVAL_SECS: u64 = 300;
+const ORDER_END_CLOCK_SKEW_MS: i64 = 60 * 1000;
 
 fn parse_dec(v: Option<&Value>) -> Decimal {
     v.and_then(|x| {
@@ -453,13 +456,21 @@ pub fn apply_shadow_reconciliation(
                 }
             }
         } else if was_initialized {
-            // Incremental mode saw a reduce/close for an untracked position -> missed open -> drift!
-            state.drift_flag = true;
-            state.drift_reason = Some(format!(
-                "Untracked reduce/close on {} {pos_side} qty={}",
-                order.symbol,
-                order.executed_qty.normalize()
-            ));
+            // If position-history already confirmed this position closed (e.g. an earlier
+            // safety sweep pruned it before close fills arrived), absorb the fills safely.
+            let covered_by_confirmed_close = latest_closed
+                .get(&key)
+                .map(|&closed_ms| order.order_time <= closed_ms + 2_000)
+                .unwrap_or(false);
+            if !covered_by_confirmed_close {
+                // Incremental mode saw a reduce/close for an untracked position -> missed open -> drift!
+                state.drift_flag = true;
+                state.drift_reason = Some(format!(
+                    "Untracked reduce/close on {} {pos_side} qty={}",
+                    order.symbol,
+                    order.executed_qty.normalize()
+                ));
+            }
         }
 
         seen.insert(fp.clone());
@@ -539,7 +550,7 @@ pub fn shadow_positions_to_dtos(state: &ShadowLedgerState) -> Vec<StandardPositi
 struct PortfolioPollCache {
     last_fetch_at: Instant,
     last_full_reconcile_at: Instant,
-    last_detail_trade_time: i64,
+    last_detail_fetch_at: Instant,
     last_positions: Vec<StandardPositionDTO>,
     backoff_until: Option<Instant>,
     consecutive_429: u32,
@@ -657,7 +668,7 @@ impl BinanceLeadAdapter {
                 .or_insert_with(|| PortfolioPollCache {
                     last_fetch_at: Instant::now() - Duration::from_secs(600),
                     last_full_reconcile_at: Instant::now() - Duration::from_secs(600),
-                    last_detail_trade_time: 0,
+                    last_detail_fetch_at: Instant::now() - Duration::from_secs(600),
                     last_positions: Vec::new(),
                     backoff_until: None,
                     consecutive_429: 0,
@@ -973,34 +984,63 @@ impl BinanceLeadAdapter {
             }
         }
 
-        let detail = match self
-            .get_bapi_json(
-                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail",
-                &[("portfolioId", &portfolio_id)],
-            )
-            .await
-        {
-            Ok(d) => d,
-            Err(err) => {
-                if min_poll_sec > 0 && is_rate_limit_error(&err) {
-                    if let Some(cached) = self.apply_rate_limit_backoff(&portfolio_id, &err).await {
-                        return Ok(BinanceLeadFetchResult {
-                            positions: cached,
-                            recalibrated: false,
-                        });
-                    }
-                }
-                return Err(err);
+        let mut ledger = self.load_ledger(&portfolio_id).await;
+        let (cached_detail_fresh, should_full_reconcile) = {
+            let guard = self.poll_cache.lock().await;
+            if let Some(c) = guard.get(&portfolio_id) {
+                (
+                    c.last_detail_fetch_at.elapsed()
+                        < Duration::from_secs(DETAIL_REFRESH_INTERVAL_SECS),
+                    c.last_full_reconcile_at.elapsed()
+                        >= Duration::from_secs(POSITION_HISTORY_SAFETY_INTERVAL_SECS),
+                )
+            } else {
+                (false, true)
             }
         };
-        let position_show = detail
-            .get("positionShow")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if let Some(eq) = parse_lead_margin_balance(&detail) {
-            self.seed_equity_cache(&portfolio_id, eq).await;
-        }
-        let last_trade_ms = parse_i64(detail.get("lastTradeTime"));
+
+        let can_skip_detail = min_poll_sec > 0
+            && mode != "positions"
+            && ledger.initialized
+            && !ledger.position_show
+            && !ledger.drift_flag
+            && cached_detail_fresh;
+
+        let (position_show, last_trade_ms, detail_fetched_now) = if can_skip_detail {
+            (false, 0, false)
+        } else {
+            let detail = match self
+                .get_bapi_json(
+                    "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail",
+                    &[("portfolioId", &portfolio_id)],
+                )
+                .await
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    if min_poll_sec > 0 && is_rate_limit_error(&err) {
+                        if let Some(cached) =
+                            self.apply_rate_limit_backoff(&portfolio_id, &err).await
+                        {
+                            return Ok(BinanceLeadFetchResult {
+                                positions: cached,
+                                recalibrated: false,
+                            });
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+            let pos_show = detail
+                .get("positionShow")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if let Some(eq) = parse_lead_margin_balance(&detail) {
+                self.seed_equity_cache(&portfolio_id, eq).await;
+            }
+            let ltm = parse_i64(detail.get("lastTradeTime"));
+            (pos_show, ltm, true)
+        };
 
         let use_shadow = match mode {
             "shadow_ledger" => true,
@@ -1059,7 +1099,7 @@ impl BinanceLeadAdapter {
                 PortfolioPollCache {
                     last_fetch_at: now,
                     last_full_reconcile_at: now,
-                    last_detail_trade_time: last_trade_ms,
+                    last_detail_fetch_at: now,
                     last_positions: result.clone(),
                     backoff_until: None,
                     consecutive_429: 0,
@@ -1071,8 +1111,8 @@ impl BinanceLeadAdapter {
             });
         }
 
-        // Hidden-position path: self-heal legacy v1 float-noise fingerprints and skip order-history when lastTradeTime unchanged
-        let mut ledger = self.load_ledger(&portfolio_id).await;
+        // Hidden-position path: always poll order-history directly because Binance's
+        // detail.lastTradeTime can lag/freeze for days even after new opens & closes.
         ledger.position_show = false;
 
         let recalibrated = is_legacy_v1_shadow_ledger(&ledger);
@@ -1086,113 +1126,19 @@ impl BinanceLeadAdapter {
                 position_show: false,
                 ..Default::default()
             };
-        } else if min_poll_sec > 0 && ledger.initialized && !ledger.drift_flag {
-            if last_trade_ms > 0 && last_trade_ms <= ledger.last_order_time {
-                let should_check_pos_hist = {
-                    let guard = self.poll_cache.lock().await;
-                    guard
-                        .get(&portfolio_id)
-                        .map(|c| c.last_full_reconcile_at.elapsed() >= Duration::from_secs(300))
-                        .unwrap_or(false)
-                };
-                if !should_check_pos_hist {
-                    let dtos = shadow_positions_to_dtos(&ledger);
-                    let now = Instant::now();
-                    let mut guard = self.poll_cache.lock().await;
-                    let entry = guard
-                        .entry(portfolio_id)
-                        .or_insert_with(|| PortfolioPollCache {
-                            last_fetch_at: now,
-                            last_full_reconcile_at: now,
-                            last_detail_trade_time: last_trade_ms,
-                            last_positions: dtos.clone(),
-                            backoff_until: None,
-                            consecutive_429: 0,
-                        });
-                    entry.last_fetch_at = now;
-                    entry.last_detail_trade_time = last_trade_ms;
-                    entry.last_positions = dtos.clone();
-                    entry.backoff_until = None;
-                    entry.consecutive_429 = 0;
-                    return Ok(BinanceLeadFetchResult {
-                        positions: dtos,
-                        recalibrated: false,
-                    });
-                }
-
-                // Periodic 5-minute safety check: refresh position-history only (no order-history POST)
-                let pos_hist_data = match self
-                    .post_bapi_json(
-                        "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
-                        json!({
-                            "portfolioId": portfolio_id,
-                            "pageNumber": 1,
-                            "pageSize": 20
-                        }),
-                    )
-                    .await
-                {
-                    Ok(d) => d,
-                    Err(err) => {
-                        if is_rate_limit_error(&err) {
-                            if let Some(cached) =
-                                self.apply_rate_limit_backoff(&portfolio_id, &err).await
-                            {
-                                return Ok(BinanceLeadFetchResult {
-                                    positions: cached,
-                                    recalibrated: false,
-                                });
-                            }
-                        }
-                        return Err(err);
-                    }
-                };
-                let closed = parse_position_history(&pos_hist_data);
-                apply_shadow_reconciliation(&mut ledger, &[], &closed);
-                self.save_ledger(&portfolio_id, &ledger).await;
-                let dtos = shadow_positions_to_dtos(&ledger);
-                let now = Instant::now();
-                self.poll_cache.lock().await.insert(
-                    portfolio_id,
-                    PortfolioPollCache {
-                        last_fetch_at: now,
-                        last_full_reconcile_at: now,
-                        last_detail_trade_time: last_trade_ms,
-                        last_positions: dtos.clone(),
-                        backoff_until: None,
-                        consecutive_429: 0,
-                    },
-                );
-                return Ok(BinanceLeadFetchResult {
-                    positions: dtos,
-                    recalibrated: false,
-                });
-            } else if last_trade_ms <= 0 {
-                let mut guard = self.poll_cache.lock().await;
-                if let Some(cached) = guard.get_mut(&portfolio_id) {
-                    if cached.last_detail_trade_time == last_trade_ms
-                        && cached.last_full_reconcile_at.elapsed() < Duration::from_secs(60)
-                    {
-                        let dtos = shadow_positions_to_dtos(&ledger);
-                        cached.last_fetch_at = Instant::now();
-                        cached.last_positions = dtos.clone();
-                        cached.backoff_until = None;
-                        cached.consecutive_429 = 0;
-                        return Ok(BinanceLeadFetchResult {
-                            positions: dtos,
-                            recalibrated: false,
-                        });
-                    }
-                }
-            }
         }
 
         let now_ms = Utc::now().timestamp_millis();
+        let lookback_floor_ms = now_ms.saturating_sub(COLD_START_LOOKBACK_MS);
         let start_ms = if ledger.initialized && ledger.last_order_time > 0 {
-            ledger.last_order_time.saturating_sub(INCREMENTAL_OVERLAP_MS)
+            ledger
+                .last_order_time
+                .saturating_sub(INCREMENTAL_OVERLAP_MS)
+                .max(lookback_floor_ms)
         } else {
-            now_ms.saturating_sub(COLD_START_LOOKBACK_MS)
+            lookback_floor_ms
         };
+        let end_ms = now_ms + ORDER_END_CLOCK_SKEW_MS;
 
         let order_data = match self
             .post_bapi_json(
@@ -1200,7 +1146,7 @@ impl BinanceLeadAdapter {
                 json!({
                     "portfolioId": portfolio_id,
                     "startTime": start_ms,
-                    "endTime": now_ms,
+                    "endTime": end_ms,
                     "pageSize": 50
                 }),
             )
@@ -1219,6 +1165,51 @@ impl BinanceLeadAdapter {
                 return Err(err);
             }
         };
+
+        let orders = parse_order_history(&order_data);
+        let seen_set: HashSet<&str> = ledger
+            .seen_fingerprints
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let has_unseen_orders = orders
+            .iter()
+            .any(|o| !seen_set.contains(o.fingerprint().as_str()));
+
+        let need_position_history = !ledger.initialized
+            || recalibrated
+            || ledger.drift_flag
+            || min_poll_sec == 0
+            || has_unseen_orders
+            || should_full_reconcile;
+
+        if !need_position_history {
+            let dtos = shadow_positions_to_dtos(&ledger);
+            let now = Instant::now();
+            let mut guard = self.poll_cache.lock().await;
+            let entry = guard
+                .entry(portfolio_id)
+                .or_insert_with(|| PortfolioPollCache {
+                    last_fetch_at: now,
+                    last_full_reconcile_at: now,
+                    last_detail_fetch_at: now,
+                    last_positions: dtos.clone(),
+                    backoff_until: None,
+                    consecutive_429: 0,
+                });
+            entry.last_fetch_at = now;
+            if detail_fetched_now {
+                entry.last_detail_fetch_at = now;
+            }
+            entry.last_positions = dtos.clone();
+            entry.backoff_until = None;
+            entry.consecutive_429 = 0;
+            return Ok(BinanceLeadFetchResult {
+                positions: dtos,
+                recalibrated: false,
+            });
+        }
+
         let pos_hist_data = match self
             .post_bapi_json(
                 "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
@@ -1244,27 +1235,37 @@ impl BinanceLeadAdapter {
             }
         };
 
-        let orders = parse_order_history(&order_data);
         let closed = parse_position_history(&pos_hist_data);
         apply_shadow_reconciliation(&mut ledger, &orders, &closed);
-        if last_trade_ms > ledger.last_order_time {
-            ledger.last_order_time = last_trade_ms;
-        }
         self.save_ledger(&portfolio_id, &ledger).await;
 
         let dtos = shadow_positions_to_dtos(&ledger);
         let now = Instant::now();
-        self.poll_cache.lock().await.insert(
-            portfolio_id,
-            PortfolioPollCache {
-                last_fetch_at: now,
-                last_full_reconcile_at: now,
-                last_detail_trade_time: last_trade_ms,
-                last_positions: dtos.clone(),
-                backoff_until: None,
-                consecutive_429: 0,
-            },
-        );
+        {
+            let mut guard = self.poll_cache.lock().await;
+            if let Some(entry) = guard.get_mut(&portfolio_id) {
+                entry.last_fetch_at = now;
+                entry.last_full_reconcile_at = now;
+                if detail_fetched_now {
+                    entry.last_detail_fetch_at = now;
+                }
+                entry.last_positions = dtos.clone();
+                entry.backoff_until = None;
+                entry.consecutive_429 = 0;
+            } else {
+                guard.insert(
+                    portfolio_id,
+                    PortfolioPollCache {
+                        last_fetch_at: now,
+                        last_full_reconcile_at: now,
+                        last_detail_fetch_at: now,
+                        last_positions: dtos.clone(),
+                        backoff_until: None,
+                        consecutive_429: 0,
+                    },
+                );
+            }
+        }
 
         if ledger.drift_flag && fail_closed {
             return Err(AppError::upstream(
@@ -1506,5 +1507,117 @@ mod tests {
             st.positions.get("BTCUSDT_short").unwrap().qty,
             Decimal::from_str("142.883").unwrap()
         );
+    }
+
+    #[test]
+    fn test_shadow_ledger_absorbs_confirmed_close_fills_after_position_history_pruned() {
+        let mut st = ShadowLedgerState {
+            position_show: false,
+            initialized: true,
+            last_order_time: 1_798_374_345_990,
+            seen_fingerprints: vec!["v2|BTCUSDT|SELL|SHORT|1798374345987|71.179|49761.90644".to_string()],
+            positions: HashMap::new(), // Simulates BTCUSDT_short already pruned by position-history
+            drift_flag: false,
+            drift_reason: None,
+        };
+        let closed = vec![LeadClosedPositionItem {
+            symbol: "BTCUSDT".to_string(),
+            pos_side: "short".to_string(),
+            closed_ms: 1_798_607_252_274,
+            leverage: Decimal::from(10),
+        }];
+        let orders = vec![
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from_str("60").unwrap(),
+                avg_price: Decimal::from_str("48231.0816").unwrap(),
+                total_pnl: Decimal::from_str("88257.87605027").unwrap(),
+                order_time: 1_798_607_252_266,
+                order_update_time: 1_798_607_252_268,
+            },
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from_str("60").unwrap(),
+                avg_price: Decimal::from_str("48244.56838").unwrap(),
+                total_pnl: Decimal::from_str("87448.66905044").unwrap(),
+                order_time: 1_798_607_252_267,
+                order_update_time: 1_798_607_252_269,
+            },
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from_str("60").unwrap(),
+                avg_price: Decimal::from_str("48249.89293").unwrap(),
+                total_pnl: Decimal::from_str("87129.19645157").unwrap(),
+                order_time: 1_798_607_252_270,
+                order_update_time: 1_798_607_252_272,
+            },
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from_str("57.217").unwrap(),
+                avg_price: Decimal::from_str("48249.67562").unwrap(),
+                total_pnl: Decimal::from_str("83100.28736031").unwrap(),
+                order_time: 1_798_607_252_273,
+                order_update_time: 1_798_607_252_273,
+            },
+            LeadOrderItem {
+                symbol: "BTCUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "SHORT".to_string(),
+                executed_qty: Decimal::from_str("60").unwrap(),
+                avg_price: Decimal::from_str("48249.97089").unwrap(),
+                total_pnl: Decimal::from_str("87124.51875157").unwrap(),
+                order_time: 1_798_607_252_274,
+                order_update_time: 1_798_607_252_274,
+            },
+            LeadOrderItem {
+                symbol: "ZECUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "LONG".to_string(),
+                executed_qty: Decimal::from_str("558.659").unwrap(),
+                avg_price: Decimal::from_str("894.76399").unwrap(),
+                total_pnl: Decimal::ZERO,
+                order_time: 1_798_607_372_453,
+                order_update_time: 1_798_607_372_460,
+            },
+            LeadOrderItem {
+                symbol: "ZECUSDT".to_string(),
+                side: "BUY".to_string(),
+                position_side: "LONG".to_string(),
+                executed_qty: Decimal::from_str("488.986").unwrap(),
+                avg_price: Decimal::from_str("907.38649").unwrap(),
+                total_pnl: Decimal::ZERO,
+                order_time: 1_798_607_580_873,
+                order_update_time: 1_798_607_580_874,
+            },
+        ];
+
+        apply_shadow_reconciliation(&mut st, &orders, &closed);
+        assert!(!st.drift_flag, "confirmed close fills should not trigger drift: {:?}", st.drift_reason);
+        assert_eq!(st.positions.len(), 1);
+        let zec = st.positions.get("ZECUSDT_long").expect("ZECUSDT_long must be opened");
+        assert_eq!(zec.qty, Decimal::from_str("1047.645").unwrap());
+        assert_eq!(st.last_order_time, 1_798_607_580_874);
+
+        // An untracked reduce/close WITHOUT matching position-history close must still fail closed.
+        let unclosed_reduce = vec![LeadOrderItem {
+            symbol: "ETHUSDT".to_string(),
+            side: "SELL".to_string(),
+            position_side: "LONG".to_string(),
+            executed_qty: Decimal::from_str("10").unwrap(),
+            avg_price: Decimal::from_str("3000").unwrap(),
+            total_pnl: Decimal::from_str("200").unwrap(),
+            order_time: 1_798_607_600_000,
+            order_update_time: 1_798_607_600_000,
+        }];
+        apply_shadow_reconciliation(&mut st, &unclosed_reduce, &closed);
+        assert!(st.drift_flag);
     }
 }

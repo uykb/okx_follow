@@ -1995,6 +1995,196 @@ async fn test_binance_lead_public_and_hidden_shadow_ledger() {
 }
 
 #[tokio::test]
+async fn test_binance_lead_hidden_detects_new_open_when_detail_last_trade_time_is_stale() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use axum::{
+        extract::State as AxumState,
+        routing::{get, post},
+        Json as AxumJson, Router,
+    };
+
+    #[derive(Clone)]
+    struct StaleDetailBapi {
+        base_ms: i64,
+        phase2: Arc<AtomicBool>,
+        detail_calls: Arc<AtomicUsize>,
+        order_history_calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_detail(AxumState(st): AxumState<StaleDetailBapi>) -> AxumJson<Value> {
+        st.detail_calls.fetch_add(1, Ordering::SeqCst);
+        // Intentionally return a stale lastTradeTime older than initial orders.
+        AxumJson(json!({
+            "code": "000000",
+            "data": {
+                "nickname": "熬鹰资本",
+                "positionShow": false,
+                "lastTradeTime": st.base_ms - 3_600_000
+            }
+        }))
+    }
+
+    async fn mock_order_history(AxumState(st): AxumState<StaleDetailBapi>) -> AxumJson<Value> {
+        st.order_history_calls.fetch_add(1, Ordering::SeqCst);
+        let base = st.base_ms;
+        let mut list = vec![json!({
+            "symbol": "BTCUSDT", "side": "SELL", "positionSide": "SHORT",
+            "executedQty": "2.0", "avgPrice": "49700", "totalPnl": "0",
+            "orderTime": base - 300_000, "orderUpdateTime": base - 300_000
+        })];
+        if st.phase2.load(Ordering::SeqCst) {
+            list.push(json!({
+                "symbol": "BTCUSDT", "side": "BUY", "positionSide": "SHORT",
+                "executedQty": "2.0", "avgPrice": "48250", "totalPnl": "2900",
+                "orderTime": base - 20_000, "orderUpdateTime": base - 20_000
+            }));
+            list.push(json!({
+                "symbol": "ZECUSDT", "side": "BUY", "positionSide": "LONG",
+                "executedQty": "558.659", "avgPrice": "894.76", "totalPnl": "0",
+                "orderTime": base - 10_000, "orderUpdateTime": base - 10_000
+            }));
+        }
+        AxumJson(json!({
+            "code": "000000",
+            "data": { "total": list.len(), "list": list }
+        }))
+    }
+
+    async fn mock_position_history(AxumState(st): AxumState<StaleDetailBapi>) -> AxumJson<Value> {
+        let base = st.base_ms;
+        let list = if st.phase2.load(Ordering::SeqCst) {
+            vec![json!({
+                "symbol": "BTCUSDT", "side": "Short", "closed": base - 20_000,
+                "status": "All Closed", "leverage": 10
+            })]
+        } else {
+            vec![json!({
+                "symbol": "BTCUSDT", "side": "Short", "closed": base - 900_000,
+                "status": "All Closed", "leverage": 10
+            })]
+        };
+        AxumJson(json!({
+            "code": "000000",
+            "data": { "total": list.len(), "list": list }
+        }))
+    }
+
+    let mock_st = StaleDetailBapi {
+        base_ms: chrono::Utc::now().timestamp_millis(),
+        phase2: Arc::new(AtomicBool::new(false)),
+        detail_calls: Arc::new(AtomicUsize::new(0)),
+        order_history_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let bapi_app = Router::new()
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail", get(mock_detail))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history", post(mock_order_history))
+        .route("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history", post(mock_position_history))
+        .with_state(mock_st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, bapi_app).await;
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_url = format!("sqlite://{}", tmp_dir.path().join("bn_stale.db").to_string_lossy());
+    let pool = create_pool(&db_url).await.unwrap();
+    let settings = test_settings(&db_url);
+    let state = AppState::build(pool.clone(), settings);
+    let app = build_router(state.clone());
+    let admin_tok = login_bearer_device(&app, &state).await;
+
+    let cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/plugins/source.binance_lead")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "config": {
+                            "base_url": format!("http://{addr}"),
+                            "mode": "auto",
+                            "fail_closed_on_drift": true,
+                            "min_poll_interval_sec": 1
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+
+    let add_hid = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/traders")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "exchange": "binance_lead", "unique_code": "5075281354358777856" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_hid.status(), StatusCode::CREATED);
+    let hid_json: Value =
+        serde_json::from_slice(&add_hid.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let hid_id = hid_json["data"]["id"].as_i64().unwrap();
+
+    // Tick 1: baseline sync sees BTCUSDT short open (suppressed).
+    let base_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+    assert_eq!(base_out.open_positions_count, 1);
+    assert!(base_out.events.is_empty());
+
+    let detail_after_t1 = mock_st.detail_calls.load(Ordering::SeqCst);
+    let orders_after_t1 = mock_st.order_history_calls.load(Ordering::SeqCst);
+
+    // Tick 2: BTCUSDT closes and ZECUSDT opens while detail.lastTradeTime stays frozen.
+    mock_st.phase2.store(true, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let tick2_out = state.sync_service.sync_trader_positions_detailed(hid_id).await;
+
+    assert_eq!(tick2_out.open_positions_count, 1);
+    assert!(
+        tick2_out
+            .events
+            .iter()
+            .any(|e| e.event_type == "CLOSE" && e.inst_id == "BTCUSDT"),
+        "expected CLOSE event for BTCUSDT, got: {:?}",
+        tick2_out.events
+    );
+    assert!(
+        tick2_out
+            .events
+            .iter()
+            .any(|e| e.event_type == "OPEN" && e.inst_id == "ZECUSDT"),
+        "expected OPEN event for ZECUSDT, got: {:?}",
+        tick2_out.events
+    );
+    assert_eq!(
+        mock_st.detail_calls.load(Ordering::SeqCst),
+        detail_after_t1,
+        "detail endpoint should be cached within 5-minute TTL"
+    );
+    assert!(
+        mock_st.order_history_calls.load(Ordering::SeqCst) > orders_after_t1,
+        "order-history must be polled even when detail.lastTradeTime is stale"
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn test_r2_rolling_deploy_boot_overlap_recovers_while_external_412_still_halts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use axum::{
