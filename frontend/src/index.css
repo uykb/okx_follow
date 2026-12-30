@@ -411,6 +411,27 @@ html.dark .glass-login-grid {
   will-change: transform;
 }
 
+@keyframes settingsPageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.motion-settings-enter {
+  animation: settingsPageEnter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.motion-nav-morph {
+  transition:
+    transform 240ms cubic-bezier(0.34, 1.38, 0.64, 1),
+    opacity 180ms ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .motion-shimmer-pill,
   .motion-shimmer-pill-neutral,
@@ -418,7 +439,8 @@ html.dark .glass-login-grid {
   .martin-cyber-scan,
   .martin-flame-tip,
   .martin-spark,
-  .animate-progress-indeterminate {
+  .animate-progress-indeterminate,
+  .motion-settings-enter {
     animation: none !important;
   }
   .animate-fade-in,
@@ -434,7 +456,8 @@ html.dark .glass-login-grid {
   .motion-toggle-thumb,
   .motion-digit-roller,
   .motion-accordion,
-  .motion-slide-thumb {
+  .motion-slide-thumb,
+  .motion-nav-morph {
     transition-duration: 0.01ms !important;
   }
 }

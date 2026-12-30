@@ -1,30 +1,51 @@
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { canAccessMartin } from "@/lib/role";
 import { useSseAwareInterval } from "@/lib/useStateDeltaSync";
 import { useTheme } from "@/lib/theme";
+import { triggerHapticImpact } from "@/lib/native";
+import {
+  getHistoryIdx,
+  getRouteLabel,
+  getSettingsReturnTarget,
+  isSettingsPath,
+  rememberNonSettingsRoute,
+  resolveSettingsExitAction,
+  restoreReturnScrollY,
+  saveReturnScrollY,
+} from "@/lib/settingsNav";
 import { emitIsland } from "@/components/motion/DynamicIsland";
 import { useSpringIndicator } from "@/components/motion/useSpringIndicator";
 import appIconUrl from "@/assets/app-icon.png";
 import {
   Activity,
+  ArrowLeft,
   Bell,
   Bot,
   Grid3x3,
   LayoutDashboard,
   Moon,
   RefreshCw,
+  Settings,
   Sun,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export function NavBar() {
   const location = useLocation();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { theme, toggleTheme } = useTheme();
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const exitPendingRef = useRef(false);
+
+  const isSettings = isSettingsPath(location.pathname);
+
+  useEffect(() => {
+    exitPendingRef.current = false;
+  }, [location.pathname]);
 
   useEffect(() => {
     const vv = window.visualViewport;
@@ -197,30 +218,111 @@ export function NavBar() {
     emitIsland({ message: nextLabel, tone: "info", durationMs: 1500 });
   };
 
+  const returnTarget = getSettingsReturnTarget(location.state);
+  const returnLabel = getRouteLabel(returnTarget);
+
+  const prefetchSettings = () => {
+    if (!isSettings) {
+      void import("@/pages/SettingsPage");
+    }
+  };
+
+  const handleBrandOrBackClick = () => {
+    void triggerHapticImpact("light");
+    if (isSettings) {
+      if (exitPendingRef.current) return;
+      exitPendingRef.current = true;
+      const action = resolveSettingsExitAction({
+        locationState: location.state,
+        historyIdx: getHistoryIdx(),
+      });
+      if (action.type === "pop") {
+        navigate(-1);
+      } else {
+        navigate(action.to, { replace: true });
+      }
+      restoreReturnScrollY();
+      return;
+    }
+
+    const currentRoute = `${location.pathname}${location.search}`;
+    rememberNonSettingsRoute(location.pathname, location.search);
+    saveReturnScrollY(window.scrollY);
+    navigate("/settings", {
+      state: { from: currentRoute, fromSettingsToggle: true },
+    });
+  };
+
   return (
     <>
       <header className="border-b border-surface-border bg-surface/85 backdrop-blur-xl sticky top-0 z-50 shadow-sm transition-colors">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between">
-          <div className="flex items-center space-x-4 sm:space-x-8">
-            <Link
-              to="/settings"
-              aria-label="打开设置中心"
-              title="设置中心"
-              className="flex items-center space-x-2.5 sm:space-x-3 group"
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center space-x-4 sm:space-x-8 min-w-0">
+            <button
+              type="button"
+              onClick={handleBrandOrBackClick}
+              onMouseEnter={prefetchSettings}
+              onTouchStart={prefetchSettings}
+              aria-label={isSettings ? `返回${returnLabel}` : "打开设置中心"}
+              title={isSettings ? `返回${returnLabel}` : "设置中心"}
+              className="-ml-1.5 px-1.5 py-1 rounded-xl flex items-center gap-2.5 sm:gap-3 min-w-0 group hover:bg-surface-hover/80 active:scale-[0.97] transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-black/20 dark:focus-visible:ring-white/25"
             >
-              <img
-                src={appIconUrl}
-                alt="CoinSent"
-                className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg object-cover shadow group-hover:scale-105 transition-all ${
-                  location.pathname === "/settings"
-                    ? "ring-2 ring-black dark:ring-white"
-                    : "ring-1 ring-black/10 dark:ring-white/15"
-                }`}
-              />
-              <span className="font-extrabold text-gray-900 dark:text-white tracking-tight text-sm sm:text-base block">
-                CoinSent
+              <span className="relative w-7 h-7 sm:w-8 sm:h-8 shrink-0">
+                <img
+                  src={appIconUrl}
+                  alt="CoinSent"
+                  className={`absolute inset-0 w-full h-full rounded-lg object-cover shadow ring-1 ring-black/10 dark:ring-white/15 motion-nav-morph ${
+                    !isSettings
+                      ? "opacity-100 scale-100 rotate-0 group-hover:scale-105"
+                      : "opacity-0 scale-75 -rotate-12 pointer-events-none"
+                  }`}
+                />
+                <span
+                  aria-hidden={!isSettings}
+                  className={`absolute inset-0 w-full h-full rounded-lg border border-surface-border bg-surface-subtle text-gray-900 dark:text-white shadow-2xs flex items-center justify-center motion-nav-morph group-hover:bg-black group-hover:text-white group-hover:border-black dark:group-hover:bg-white dark:group-hover:text-black dark:group-hover:border-white ${
+                    isSettings
+                      ? "opacity-100 scale-100 translate-x-0"
+                      : "opacity-0 scale-75 translate-x-1.5 pointer-events-none"
+                  }`}
+                >
+                  <ArrowLeft
+                    className="w-4 h-4 transition-transform duration-150 group-hover:-translate-x-0.5"
+                    strokeWidth={2.25}
+                  />
+                </span>
               </span>
-            </Link>
+
+              <span className="grid items-center min-w-0">
+                <span
+                  aria-hidden={isSettings}
+                  className={`col-start-1 row-start-1 flex items-center gap-1.5 min-w-0 motion-nav-morph ${
+                    !isSettings
+                      ? "opacity-100 translate-x-0"
+                      : "opacity-0 -translate-x-2 pointer-events-none select-none"
+                  }`}
+                >
+                  <span className="font-extrabold text-gray-900 dark:text-white tracking-tight text-sm sm:text-base truncate">
+                    CoinSent
+                  </span>
+                  <Settings className="w-3.5 h-3.5 text-gray-400 dark:text-gray-500 group-hover:text-gray-700 dark:group-hover:text-gray-200 group-hover:rotate-45 transition-all duration-300 shrink-0" />
+                </span>
+                <span
+                  aria-hidden={!isSettings}
+                  className={`col-start-1 row-start-1 flex items-center gap-1.5 min-w-0 motion-nav-morph ${
+                    isSettings
+                      ? "opacity-100 translate-x-0"
+                      : "opacity-0 translate-x-2 pointer-events-none select-none"
+                  }`}
+                >
+                  <span className="font-bold text-gray-900 dark:text-white tracking-tight text-sm sm:text-base shrink-0">
+                    返回
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-md bg-surface-subtle border border-surface-border text-[11px] font-semibold text-gray-500 dark:text-gray-400 leading-none truncate max-w-[68px] sm:max-w-[96px]">
+                    {returnLabel}
+                  </span>
+                </span>
+              </span>
+            </button>
 
             <nav
               ref={desktopSpring.containerRef}
@@ -269,7 +371,7 @@ export function NavBar() {
             </nav>
           </div>
 
-          <div className="flex items-center space-x-2 text-xs">
+          <div className="flex items-center space-x-2 text-xs shrink-0">
             <div
               className={`flex items-center space-x-1.5 px-2.5 py-1 rounded-full border text-[11px] font-mono font-bold ${
                 isSuccess
@@ -337,13 +439,18 @@ export function NavBar() {
       </header>
 
       {!keyboardOpen && (
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 pointer-events-none px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2">
+      <div
+        aria-hidden={isSettings}
+        className={`md:hidden fixed bottom-0 left-0 right-0 z-50 pointer-events-none px-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isSettings ? "translate-y-24 opacity-0" : "translate-y-0 opacity-100"
+        }`}
+      >
         <nav
           ref={mobileSpring.containerRef}
           aria-label="主导航"
-          className={`relative pointer-events-auto mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid ${
+          className={`relative mx-auto max-w-md bg-surface/90 dark:bg-[#14171c]/90 backdrop-blur-xl border border-surface-border/90 dark:border-white/10 rounded-2xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] dark:shadow-[0_10px_36px_rgba(0,0,0,0.48)] p-1.5 grid ${
             showMartin ? "grid-cols-4" : "grid-cols-3"
-          } gap-0.5`}
+          } gap-0.5 ${isSettings ? "pointer-events-none" : "pointer-events-auto"}`}
         >
           {mobileSpring.ready && (
             <span
@@ -362,6 +469,7 @@ export function NavBar() {
                 key={item.href}
                 ref={mobileSpring.registerItem(item.href)}
                 to={item.href}
+                tabIndex={isSettings ? -1 : undefined}
                 aria-current={isActive ? "page" : undefined}
                 className={`relative z-10 flex flex-col items-center justify-center py-1.5 px-1 rounded-xl transition-colors duration-200 select-none active:scale-95 ${
                   isActive

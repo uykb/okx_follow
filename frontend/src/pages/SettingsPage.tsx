@@ -99,6 +99,10 @@ export function SettingsPage() {
   const isOwner = isOwnerUser(meData);
   const globalPaused = Boolean(meData?.global_pause?.paused);
 
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, []);
+
   const handleToggleGlobalPause = async () => {
     setTogglingGlobalPause(true);
     try {
@@ -561,7 +565,7 @@ export function SettingsPage() {
   ) : undefined;
 
   return (
-    <div className="space-y-4 max-w-3xl mx-auto">
+    <div className="space-y-4 max-w-3xl mx-auto motion-settings-enter">
       {/* Group 1: Connection & Account */}
       <SettingsGroup title="连接与账户">
         <SettingsRow

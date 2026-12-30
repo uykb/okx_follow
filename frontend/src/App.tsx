@@ -19,6 +19,13 @@ import {
   shouldShowPairingBanner,
 } from "@/lib/role";
 import { handleBackStack } from "@/lib/backStack";
+import {
+  getHistoryIdx,
+  isSettingsPath,
+  rememberNonSettingsRoute,
+  resolveSettingsExitAction,
+  restoreReturnScrollY,
+} from "@/lib/settingsNav";
 import { useStateDeltaSync } from "@/lib/useStateDeltaSync";
 import { formatGMT8Time } from "@/lib/date";
 import {
@@ -309,6 +316,12 @@ function NativeLifecycleBridge() {
   const bgTimestampRef = useRef<number | null>(null);
   const locationPathRef = useRef(location.pathname);
   locationPathRef.current = location.pathname;
+  const locationStateRef = useRef(location.state);
+  locationStateRef.current = location.state;
+
+  useEffect(() => {
+    rememberNonSettingsRoute(location.pathname, location.search);
+  }, [location.pathname, location.search]);
 
   const [locked, setLocked] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
@@ -475,6 +488,17 @@ function NativeLifecycleBridge() {
           lastBackPressRef.current = now;
           emitIsland({ message: "再按一次返回键退出应用", tone: "info", durationMs: 1800 });
         }
+      } else if (isSettingsPath(path)) {
+        const action = resolveSettingsExitAction({
+          locationState: locationStateRef.current,
+          historyIdx: getHistoryIdx(),
+        });
+        if (action.type === "pop") {
+          navigate(-1);
+        } else {
+          navigate(action.to, { replace: true });
+        }
+        restoreReturnScrollY();
       } else if (
         [
           "/positions",
@@ -483,7 +507,6 @@ function NativeLifecycleBridge() {
           "/analytics",
           "/copytrade",
           "/martin",
-          "/settings",
           "/alerts",
         ].includes(path)
       ) {
@@ -568,6 +591,7 @@ function OwnerOnlyGuard() {
 function AppRoutesShell() {
   const location = useLocation();
   const isLogin = location.pathname === "/login";
+  const isSettings = isSettingsPath(location.pathname);
 
   if (isLogin) {
     return (
@@ -581,7 +605,11 @@ function AppRoutesShell() {
   }
 
   return (
-    <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 pb-28 md:pb-12">
+    <main
+      className={`max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-4 sm:pt-8 ${
+        isSettings ? "pb-10 md:pb-12" : "pb-28 md:pb-12"
+      }`}
+    >
       <PullToRefresh
         onRefresh={() => queryClient.invalidateQueries({ refetchType: "active" })}
       >
