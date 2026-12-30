@@ -255,7 +255,7 @@ export function NavBar() {
 
   return (
     <>
-      <header className="border-b border-surface-border bg-surface/85 backdrop-blur-xl sticky top-0 z-50 shadow-sm transition-colors">
+      <header className="border-b border-surface-border bg-surface/85 backdrop-blur-xl sticky top-0 z-50 shadow-sm transition-colors pt-[env(safe-area-inset-top)]">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
           <div className="flex items-center space-x-4 sm:space-x-8 min-w-0">
             <button

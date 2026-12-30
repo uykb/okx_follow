@@ -194,7 +194,7 @@ export function LoginPage() {
       <button
         onClick={toggleTheme}
         type="button"
-        className="glass-surface fixed top-4 right-4 p-2 rounded-xl hover:bg-surface-hover text-gray-600 dark:text-gray-300 transition-all active:scale-95 flex items-center justify-center"
+        className="glass-surface fixed top-[calc(1rem+env(safe-area-inset-top))] right-4 p-2 rounded-xl hover:bg-surface-hover text-gray-600 dark:text-gray-300 transition-all active:scale-95 flex items-center justify-center"
         title={theme === "dark" ? "切换为浅色风格" : "切换为深色风格"}
         aria-label="切换主题风格"
       >
