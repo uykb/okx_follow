@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown } from "lucide-react";
 import { api, buildApiUrl } from "@/lib/api";
+import { canAccessMartin } from "@/lib/role";
 import { ExchangeTestResponse } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { CopyActionButton } from "@/components/motion/CopyActionButton";
@@ -45,6 +46,14 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
     enabled: open,
     retry: false,
   });
+  const { data: meData } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+    enabled: open,
+    retry: false,
+  });
+  const showMartin = canAccessMartin(meData);
   const binanceVenuePlugin = pluginsList.find((p) => p.id === "venue.binance_futures");
   const okxVenuePlugin = pluginsList.find((p) => p.id === "venue.okx_swap");
   const hlVenuePlugin = pluginsList.find((p) => p.id === "venue.hyperliquid");
@@ -337,7 +346,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
               placeholder="Binance Secret Key（留空保持原值）"
               className="w-full px-3 py-2 rounded-lg bg-surface border border-surface-border text-xs font-mono text-gray-900 dark:text-white"
             />
-            {binanceVenuePlugin && (
+            {showMartin && binanceVenuePlugin && (
               <div className="pt-2 border-t border-surface-border">
                 <PluginSchemaForm plugin={binanceVenuePlugin} />
               </div>

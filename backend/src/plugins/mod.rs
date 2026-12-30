@@ -203,6 +203,8 @@ pub struct PluginRegistry {
     validators: RwLock<HashMap<String, ConfigValidator>>,
     risk_guards: RwLock<Vec<Arc<dyn RiskGuardPlugin>>>,
     strategy_providers: RwLock<Vec<Arc<dyn StrategyPositionProvider>>>,
+    owner_execution_router:
+        RwLock<Option<std::sync::Weak<crate::services::execution_router::ExecutionRouter>>>,
 }
 
 fn validate_hyperliquid_config(cfg: &Value) -> Result<(), String> {
@@ -507,6 +509,7 @@ impl PluginRegistry {
             validators: RwLock::new(HashMap::new()),
             risk_guards: RwLock::new(Vec::new()),
             strategy_providers: RwLock::new(Vec::new()),
+            owner_execution_router: RwLock::new(None),
         });
 
         // Register built-in 3D risk guards
@@ -806,6 +809,27 @@ impl PluginRegistry {
         let mut providers = self.strategy_providers.write().unwrap();
         providers.retain(|p| p.strategy_id() != sid);
         providers.push(provider);
+    }
+
+    pub fn bind_owner_execution_router(
+        &self,
+        router: &Arc<crate::services::execution_router::ExecutionRouter>,
+    ) {
+        *self.owner_execution_router.write().unwrap() = Some(Arc::downgrade(router));
+    }
+
+    pub async fn is_owner_binance_hedge_mode(&self) -> bool {
+        let router_opt = self
+            .owner_execution_router
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade());
+        if let Some(router) = router_opt {
+            router.resolve_binance_position_side("long").await == "LONG"
+        } else {
+            false
+        }
     }
 
     /// Read-only load from SQLite `runtime_configs` (never writes on boot to preserve R2 fingerprint).

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import { api } from "@/lib/api";
+import { canAccessMartin } from "@/lib/role";
 import {
   BelowMinAction,
   CopyRuleConfig,
@@ -76,6 +77,14 @@ export function CopyStrategySheet({
     queryFn: api.getMyPlugins,
     enabled: open && tab === "venues",
   });
+
+  const { data: meData } = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.checkAuth,
+    staleTime: 60_000,
+    enabled: open && tab === "venues",
+  });
+  const showMartin = canAccessMartin(meData);
 
   useEffect(() => {
     if (!myStrategy) return;
@@ -622,7 +631,9 @@ export function CopyStrategySheet({
               </div>
             )}
             {venuePlugins.map((p) => {
-              const isEditing = editingVenuePlugin === p.id;
+              const hasUserConfigurableFields =
+                p.id !== "venue.binance_futures" || showMartin;
+              const isEditing = hasUserConfigurableFields && editingVenuePlugin === p.id;
               return (
                 <div
                   key={p.id}
@@ -633,17 +644,19 @@ export function CopyStrategySheet({
                       {p.name}
                     </span>
                     <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setEditingVenuePlugin(isEditing ? null : p.id)}
-                        className={`p-1.5 rounded-lg border ${
-                          isEditing
-                            ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
-                            : "border-surface-border bg-surface text-gray-600 dark:text-gray-300"
-                        }`}
-                      >
-                        <SlidersHorizontal className="w-3.5 h-3.5" />
-                      </button>
+                      {hasUserConfigurableFields && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingVenuePlugin(isEditing ? null : p.id)}
+                          className={`p-1.5 rounded-lg border ${
+                            isEditing
+                              ? "border-black bg-black text-white dark:border-white dark:bg-white dark:text-black"
+                              : "border-surface-border bg-surface text-gray-600 dark:text-gray-300"
+                          }`}
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {!p.core && (
                         <MachinedToggle
                           size="sm"

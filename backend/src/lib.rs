@@ -227,6 +227,7 @@ impl AppState {
         )
         .with_state_delta_tx(state_delta_tx.clone());
         plugins.register_strategy_provider(martin_manager.clone());
+        plugins.bind_owner_execution_router(&execution_router);
         let user_runtimes = Arc::new(
             UserRuntimeManager::new(pool.clone(), config.clone()).with_copytrade_deps(
                 CopyTradeRuntimeDeps {

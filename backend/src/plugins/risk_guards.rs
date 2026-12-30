@@ -119,19 +119,33 @@ impl RiskGuardPlugin for MartinConflictGuard {
                 })
                 .unwrap_or_default();
 
-            let hedge_coexist = if let Some(reg) = self.registry.upgrade() {
-                let vcfg = reg
-                    .get_config_for_user(user_id, "venue.binance_futures")
-                    .await;
-                let pm = vcfg
-                    .get("position_mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("one_way");
-                let allow = vcfg
-                    .get("allow_hedge_coexistence")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                pm == "hedge" && allow && mode == "opposite_only"
+            let hedge_coexist = if is_owner && mode == "opposite_only" {
+                if let Some(reg) = self.registry.upgrade() {
+                    let vcfg = reg
+                        .get_config_for_user(user_id, "venue.binance_futures")
+                        .await;
+                    let allow = vcfg
+                        .get("allow_hedge_coexistence")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if allow {
+                        let pm = vcfg
+                            .get("position_mode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("auto");
+                        if pm == "hedge" {
+                            true
+                        } else if pm == "auto" {
+                            reg.is_owner_binance_hedge_mode().await
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             } else {
                 false
             };
