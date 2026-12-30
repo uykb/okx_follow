@@ -7,7 +7,33 @@ import UserNotifications
 import Capacitor
 
 @objc(AlertBridgePlugin)
-public class AlertBridgePlugin: CAPPlugin {
+public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "AlertBridgePlugin"
+    public let jsName = "AlertBridge"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "setSystemBarTheme", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "saveSecureToken", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getSecureToken", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "clearSecureToken", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getDevicePublicKey", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "signDeviceChallenge", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "deleteDeviceKey", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "startAlertService", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "stopAlertService", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getAlertStatus", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setPrivacyScreen", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getSecurityPrefs", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setBiometricLock", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "authenticateBiometric", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getAppInfo", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openBatterySettings", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "consumePendingRoute", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getDiagnosticsSummary", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "exportDiagnostics", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "downloadAndInstallApk", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openExternalUrl", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readClipboard", returnType: CAPPluginReturnPromise),
+    ]
     private static let tokenService = "com.uykb.okxsentinel.auth"
     private static let tokenAccount = "auth_token"
     private static let deviceKeyService = "com.uykb.okxsentinel.devicekey"
