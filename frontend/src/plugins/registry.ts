@@ -162,9 +162,9 @@ export const PLUGIN_FIELD_SCHEMAS: Record<string, PluginFieldSchema[]> = {
       label: "持仓模式",
       type: "select",
       options: [
+        { value: "auto", label: "自动" },
         { value: "one_way", label: "单向" },
         { value: "hedge", label: "双向" },
-        { value: "auto", label: "自动" },
       ],
     },
     {

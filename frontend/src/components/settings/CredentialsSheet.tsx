@@ -97,12 +97,15 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
     mutationFn: api.testMyExchange,
     onSuccess: (res) => {
       setExchangeTestResult(res);
-      if (res.binance?.dual_position_mode) {
-        emitIsland({ message: "警告：币安当前为双向持仓模式", tone: "warning", durationMs: 3600 });
-      } else if (res.hyperliquid?.agent_authorized === false) {
+      if (res.hyperliquid?.agent_authorized === false) {
         emitIsland({ message: "警告：Hyperliquid API 私钥未授权", tone: "warning", durationMs: 3600 });
       } else if (res.okx?.ok || res.binance?.ok || res.hyperliquid?.ok) {
-        emitIsland({ message: "交易所连通性检测完成", tone: "success" });
+        const modeHint = res.binance?.ok
+          ? res.binance.dual_position_mode
+            ? "（币安：双向持仓）"
+            : "（币安：单向持仓）"
+          : "";
+        emitIsland({ message: `交易所连通性检测完成${modeHint}`, tone: "success", durationMs: 2600 });
       } else {
         emitIsland({ message: "检测完成，请查看结果提示", tone: "warning" });
       }
@@ -426,9 +429,7 @@ export function CredentialsSheet({ open, onClose }: CredentialsSheetProps) {
             </div>
             <div
               className={
-                exchangeTestResult.binance?.dual_position_mode
-                  ? "text-amber-600 dark:text-amber-400 font-bold"
-                  : exchangeTestResult.binance?.ok
+                exchangeTestResult.binance?.ok
                   ? "text-[#008a52] dark:text-[#00c076]"
                   : "text-gray-500 dark:text-gray-400"
               }

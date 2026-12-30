@@ -622,7 +622,7 @@ impl PluginRegistry {
                 ui_scope: PluginUiScope::ExchangeVenue,
             },
             default_config: json!({
-                "position_mode": "one_way",
+                "position_mode": "auto",
                 "allow_hedge_coexistence": true,
             }),
             validator: Some(validate_binance_venue_config),

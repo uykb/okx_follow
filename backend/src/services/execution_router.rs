@@ -71,11 +71,11 @@ impl BinanceFuturesVenue {
         let mode = cfg
             .get("position_mode")
             .and_then(|v| v.as_str())
-            .unwrap_or("one_way");
+            .unwrap_or("auto");
         let is_hedge = match mode {
             "hedge" => true,
-            "auto" => self.is_dual_position_cached().await,
-            _ => false,
+            "one_way" => false,
+            _ => self.is_dual_position_cached().await,
         };
         if !is_hedge {
             return "BOTH";
@@ -96,14 +96,21 @@ impl BinanceFuturesVenue {
                 }
             }
         }
-        let fetched = self
-            .binance
-            .check_position_mode_dual()
-            .await
-            .unwrap_or(false);
-        let mut guard = self.dual_cache.write().await;
-        *guard = Some((Instant::now(), fetched));
-        fetched
+        match self.binance.check_position_mode_dual().await {
+            Ok(fetched) => {
+                let mut guard = self.dual_cache.write().await;
+                *guard = Some((Instant::now(), fetched));
+                fetched
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to query Binance dualSidePosition mode");
+                self.dual_cache
+                    .read()
+                    .await
+                    .map(|(_, val)| val)
+                    .unwrap_or(false)
+            }
+        }
     }
 }
 

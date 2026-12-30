@@ -450,21 +450,21 @@ async fn main() {
         .get_config("venue.binance_futures")
         .get("position_mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("one_way")
+        .unwrap_or("auto")
         .to_string();
     if config_store.boot_mode() == BootMode::Ready
         && state.binance.has_credentials()
         && binance_pos_mode == "one_way"
     {
         if let Ok(true) = state.binance.check_position_mode_dual().await {
-            tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but engine uses BOTH one-way mode!");
+            tracing::error!("Binance account is in Hedge Mode (dualSidePosition=true), but venue.binance_futures is pinned to one_way!");
             state
                 .notifier
                 .send_structured_alert(
                     "risk",
                     "critical",
                     "系统启动风险警告",
-                    "检测到币安账户处于双向持仓模式 (Hedge Mode)，而当前跟单引擎采用单向持仓 (BOTH)，可能导致下单被拒，请及时切换为单向持仓。",
+                    "检测到币安账户处于双向持仓模式 (Hedge Mode)，但当前通道配置固定为单向 (one_way)，可能导致下单被拒。请在「跟单配置 → 通道 → 币安合约」切换为「自动」或「双向」。",
                 )
                 .await;
         }
