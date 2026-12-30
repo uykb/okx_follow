@@ -323,7 +323,7 @@ impl UserRuntimeManager {
         let test_override = self.test_binance_overrides.read().await.get(user_id).cloned();
         let has_override = test_override.is_some();
         let member_bn_api: Arc<dyn BinanceApi> =
-            test_override.unwrap_or_else(|| real_bn_client as Arc<dyn BinanceApi>);
+            test_override.unwrap_or(real_bn_client as Arc<dyn BinanceApi>);
         let binance_api = (has_bn_creds || has_override).then(|| member_bn_api.clone());
 
         let (execution_router, copytrade) = if let Some(ref deps) = self.deps {
