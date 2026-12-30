@@ -7,12 +7,15 @@ on:
         description: "Default backend API URL baked into the IPA (optional, e.g. https://your-app.koyeb.app)"
         required: false
         type: string
+      runner:
+        description: "GitHub macOS runner pool"
+        required: false
+        type: choice
+        default: "macos-15-intel"
+        options:
+          - "macos-15-intel"
+          - "macos-latest"
   push:
-    branches:
-      - main
-    paths:
-      - "frontend/**"
-      - ".github/workflows/ios-ipa.yml"
     tags:
       - "v*"
 
@@ -25,7 +28,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
