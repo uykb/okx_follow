@@ -446,6 +446,10 @@ export interface AppUpdateInfo {
   asset_name: string | null;
   asset_size_bytes: number;
   apk_url: string | null;
+  ipa_name?: string | null;
+  ipa_size_bytes?: number;
+  ipa_url?: string | null;
+  ipa_sha256?: string | null;
   proxy_download_path: string | null;
   sha256: string | null;
   release_url: string;

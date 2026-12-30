@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BatteryWarning, Bell } from "lucide-react";
 import { api } from "@/lib/api";
-import { AlertServiceStatus } from "@/lib/native";
+import { AlertServiceStatus, getNativePlatform } from "@/lib/native";
 import { AlertPreferences } from "@/types";
 import { BottomSheet } from "@/components/BottomSheet";
 import { emitIsland } from "@/components/motion/DynamicIsland";
@@ -100,6 +100,8 @@ export function AlertsConfigSheet({
     });
   };
 
+  const isIos = getNativePlatform() === "ios";
+
   return (
     <BottomSheet
       open={open}
@@ -188,6 +190,7 @@ export function AlertsConfigSheet({
                   {alertStatus.lastHttpCode || "-"}
                 </span>
               </div>
+              {!isIos && (
               <div className="rounded-xl bg-surface-subtle border border-surface-border p-2.5 col-span-2 sm:col-span-4 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] text-gray-400">电池优化白名单</span>
@@ -221,6 +224,7 @@ export function AlertsConfigSheet({
                   </button>
                 </div>
               </div>
+              )}
             </div>
           )}
 

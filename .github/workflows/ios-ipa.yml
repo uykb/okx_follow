@@ -1,0 +1,131 @@
+name: Build iOS TrollStore IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_base:
+        description: "Default backend API URL baked into the IPA (optional, e.g. https://your-app.koyeb.app)"
+        required: false
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - "frontend/**"
+      - ".github/workflows/ios-ipa.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Compute iOS version metadata
+        id: version
+        run: |
+          IOS_VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            IOS_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            PKG_VER="$(node -p "require('./frontend/package.json').version")"
+            IOS_VERSION_NAME="${PKG_VER}"
+          fi
+          echo "IOS_VERSION_CODE=${IOS_VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "IOS_VERSION_NAME=${IOS_VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "code=${IOS_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${IOS_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Using CFBundleVersion=${IOS_VERSION_CODE}, CFBundleShortVersionString=${IOS_VERSION_NAME}"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build offline web bundle
+        working-directory: frontend
+        env:
+          VITE_API_BASE: ${{ inputs.api_base || vars.API_BASE || '' }}
+          VITE_APP_VERSION: ${{ steps.version.outputs.name }}
+        run: npm run build
+
+      - name: Sync Capacitor iOS project
+        working-directory: frontend
+        run: npx cap sync ios
+
+      - name: Install CocoaPods dependencies
+        working-directory: frontend/ios/App
+        run: pod install
+
+      - name: Build unsigned iOS app archive
+        working-directory: frontend/ios/App
+        run: |
+          xcodebuild \
+            -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION="$IOS_VERSION_NAME" \
+            CURRENT_PROJECT_VERSION="$IOS_VERSION_CODE" \
+            archive
+
+      - name: Package TrollStore IPA and SHA-256
+        id: ipa
+        env:
+          VER: ${{ steps.version.outputs.name }}
+        run: |
+          APP_PATH="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Missing archived App.app at $APP_PATH"
+            exit 1
+          fi
+          STAGE_DIR="$RUNNER_TEMP/ipa-stage"
+          OUT_DIR="dist-ipa"
+          rm -rf "$STAGE_DIR" "$OUT_DIR"
+          mkdir -p "$STAGE_DIR/Payload" "$OUT_DIR"
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/App.app"
+          IPA_NAME="coinsent-v${VER}-trollstore.ipa"
+          (cd "$STAGE_DIR" && zip -qry "$GITHUB_WORKSPACE/$OUT_DIR/$IPA_NAME" Payload)
+          (cd "$OUT_DIR" && shasum -a 256 "$IPA_NAME" > "${IPA_NAME}.sha256")
+          echo "ipa_path=${OUT_DIR}/${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${OUT_DIR}/${IPA_NAME}.sha256" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/${IPA_NAME}.sha256"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coinsent-ios-trollstore-ipa
+          path: |
+            ${{ steps.ipa.outputs.ipa_path }}
+            ${{ steps.ipa.outputs.sha_path }}
+          retention-days: 30
+
+      - name: Publish IPA to GitHub Release on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ steps.ipa.outputs.ipa_path }}
+            ${{ steps.ipa.outputs.sha_path }}

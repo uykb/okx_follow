@@ -13,6 +13,7 @@
     "@capacitor/app": "^7.1.2",
     "@capacitor/core": "^7.6.11",
     "@capacitor/haptics": "^7.0.5",
+    "@capacitor/ios": "^7.6.11",
     "@capacitor/preferences": "^7.0.4",
     "@tanstack/react-query": "^5.60.0",
     "klinecharts": "^9.8.12",

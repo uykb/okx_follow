@@ -1510,6 +1510,57 @@ pub fn select_best_apk_asset(assets: &[Value]) -> Option<(String, String, u64, O
     Some((apk_name, apk_url, apk_size, sha_url))
 }
 
+fn select_best_ipa_asset(assets: &[Value]) -> Option<(String, String, u64, Option<String>)> {
+    let mut best_trollstore: Option<(String, String, u64)> = None;
+    let mut first_ipa: Option<(String, String, u64)> = None;
+
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let size = asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        if name.is_empty() || url.is_empty() || !name.to_ascii_lowercase().ends_with(".ipa") {
+            continue;
+        }
+        if !is_allowed_github_download_url(&url) {
+            continue;
+        }
+        if first_ipa.is_none() {
+            first_ipa = Some((name.clone(), url.clone(), size));
+        }
+        if name.to_ascii_lowercase().contains("trollstore") && best_trollstore.is_none() {
+            best_trollstore = Some((name, url, size));
+        }
+    }
+
+    let (ipa_name, ipa_url, ipa_size) = best_trollstore.or(first_ipa)?;
+    let expected_sha_name = format!("{ipa_name}.sha256");
+    let sha_url = assets.iter().find_map(|a| {
+        let n = a.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let u = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if n.eq_ignore_ascii_case(&expected_sha_name) && is_allowed_github_download_url(u) {
+            Some(u.to_string())
+        } else {
+            None
+        }
+    });
+
+    Some((ipa_name, ipa_url, ipa_size, sha_url))
+}
+
 fn extract_sha256_hex(text: &str) -> Option<String> {
     text.split_whitespace().find_map(|tok| {
         let cleaned = tok.trim().to_ascii_lowercase();
@@ -1833,6 +1884,28 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
         }
     }
 
+    let (ipa_name, ipa_url, ipa_size_bytes, ipa_sha256) =
+        if let Some((name, url, size, sha_url_opt)) = select_best_ipa_asset(assets) {
+            let mut sha_val: Option<String> = None;
+            if let Some(sha_url) = sha_url_opt {
+                if let Ok(r) = client
+                    .get(&sha_url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(txt) = r.text().await {
+                            sha_val = extract_sha256_hex(&txt);
+                        }
+                    }
+                }
+            }
+            (Some(name), Some(url), size, sha_val)
+        } else {
+            (None, None, 0u64, None)
+        };
+
     let result = json!({
         "source": "github_release",
         "tag_name": tag_name,
@@ -1840,6 +1913,10 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
         "asset_name": asset_name,
         "asset_size_bytes": asset_size_bytes,
         "apk_url": apk_url,
+        "ipa_name": ipa_name,
+        "ipa_size_bytes": ipa_size_bytes,
+        "ipa_url": ipa_url,
+        "ipa_sha256": ipa_sha256,
         "proxy_download_path": if apk_url.is_some() { json!("/api/v1/system/app-update/download") } else { Value::Null },
         "sha256": sha256,
         "release_url": html_url,

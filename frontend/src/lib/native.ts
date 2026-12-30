@@ -176,9 +176,24 @@ export function getOrCreateDeviceId(): string {
   return generated;
 }
 
+export function getNativePlatform(): "ios" | "android" | "web" {
+  if (!isNativeApp()) return "web";
+  try {
+    const p = Capacitor.getPlatform();
+    if (p === "ios") return "ios";
+    if (p === "android") return "android";
+    return "android";
+  } catch {
+    return "android";
+  }
+}
+
 export function getDeviceName(): string {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
   if (isNativeApp()) {
+    if (getNativePlatform() === "ios") {
+      return /iPad/i.test(ua) ? "iPad (App)" : "iPhone (App)";
+    }
     const androidModelMatch = ua.match(/Android\s+[\d.]+;\s*([^;)]+?)(?:\s+Build\/|\))/i);
     if (androidModelMatch?.[1]) {
       const model = androidModelMatch[1].replace(/[^\x20-\x7E]/g, "").trim();
@@ -709,6 +724,24 @@ export function onNativeAuthExpired(cb: () => void): () => void {
       listenerHandle = null;
     }
   };
+}
+
+export async function openTrollStoreInstall(ipaUrl: string): Promise<boolean> {
+  const trimmed = ipaUrl.trim();
+  if (!trimmed) return false;
+  const trollUrl = trimmed.startsWith("apple-magnifier://")
+    ? trimmed
+    : `apple-magnifier://install?url=${encodeURIComponent(trimmed)}`;
+  if (isNativeApp()) {
+    try {
+      const res = await AlertBridge.openExternalUrl({ url: trollUrl });
+      return Boolean(res?.opened);
+    } catch {
+      return false;
+    }
+  }
+  window.open(trollUrl, "_blank", "noopener,noreferrer");
+  return true;
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

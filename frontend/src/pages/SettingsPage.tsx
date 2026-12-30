@@ -52,6 +52,7 @@ import {
   getAutoCheckUpdateEnabled,
   getDiagnosticsSummary,
   getNativeAlertsEnabled,
+  getNativePlatform,
   getSecurityPrefs,
   getStoredApiBase,
   getStoredAuthToken,
@@ -60,6 +61,7 @@ import {
   onApkDownloadProgress,
   openBatterySettings,
   openExternalUrl,
+  openTrollStoreInstall,
   SecurityPrefs,
   setAutoCheckUpdateEnabled,
   setBiometricLock,
@@ -87,6 +89,7 @@ type SettingsSheetKey =
 export function SettingsPage() {
   const queryClient = useQueryClient();
   const native = isNativeApp();
+  const isIos = getNativePlatform() === "ios";
   const appActive = useAppActive();
   const [activeSheet, setActiveSheet] = useState<SettingsSheetKey>(null);
   const [togglingGlobalPause, setTogglingGlobalPause] = useState(false);
@@ -395,6 +398,27 @@ export function SettingsPage() {
 
   const handleAppUpdate = async (releaseUrl: string) => {
     let info = appUpdateInfo;
+    if (native && isIos) {
+      if (!info?.ipa_url) {
+        try {
+          const fresh = await api.checkAppUpdate(true);
+          queryClient.setQueryData(["appUpdate"], fresh);
+          info = fresh;
+        } catch {
+          // fallback to release page below
+        }
+      }
+      if (info?.ipa_url) {
+        const opened = await openTrollStoreInstall(info.ipa_url);
+        if (opened) {
+          setUpdateStatusText("已呼起巨魔 (TrollStore) 安装更新包。");
+          emitIsland({ message: "已呼起巨魔安装更新", tone: "success" });
+          return;
+        }
+      }
+      void openExternalUrl(info?.ipa_url || releaseUrl);
+      return;
+    }
     if (native) {
       const hasDirectMeta = Boolean(
         info?.proxy_download_path || (info?.apk_url && /\.apk(\?.*)?$/i.test(info.apk_url))
@@ -510,14 +534,19 @@ export function SettingsPage() {
     "";
   const hasUpdate = Boolean(latestAppVersion && compareSemver(latestAppVersion, localVersion) > 0);
   const forceUpdate = Boolean(minAppVersion && compareSemver(minAppVersion, localVersion) > 0);
+  const effectiveSizeBytes = isIos
+    ? appUpdateInfo?.ipa_size_bytes || appUpdateInfo?.asset_size_bytes || 0
+    : appUpdateInfo?.asset_size_bytes || 0;
   const canInAppDownload = Boolean(
     native &&
-      (appUpdateInfo?.proxy_download_path ||
-        (appUpdateInfo?.apk_url && /\.apk(\?.*)?$/i.test(appUpdateInfo.apk_url)))
+      (isIos
+        ? Boolean(appUpdateInfo?.ipa_url)
+        : appUpdateInfo?.proxy_download_path ||
+          (appUpdateInfo?.apk_url && /\.apk(\?.*)?$/i.test(appUpdateInfo.apk_url)))
   );
   const assetSizeMiB =
-    appUpdateInfo?.asset_size_bytes && appUpdateInfo.asset_size_bytes > 0
-      ? `${(appUpdateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB`
+    effectiveSizeBytes > 0
+      ? `${(effectiveSizeBytes / (1024 * 1024)).toFixed(1)} MiB`
       : null;
   const isCheckingUpdate = checkingUpdate || manualCheckingUpdate;
   const canDownloadAction = Boolean(releaseUrl || canInAppDownload);
@@ -550,14 +579,14 @@ export function SettingsPage() {
     <span
       className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
         alertStatus?.running
-          ? alertStatus.ignoringBatteryOptimizations
+          ? isIos || alertStatus.ignoringBatteryOptimizations
             ? "bg-[#eafaf3] text-[#008a52] dark:bg-[#00c076]/15 dark:text-[#00c076]"
             : "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
           : "bg-surface-subtle text-gray-500 dark:text-gray-400"
       }`}
     >
       {alertStatus?.running
-        ? alertStatus.ignoringBatteryOptimizations
+        ? isIos || alertStatus.ignoringBatteryOptimizations
           ? "运行中"
           : "待白名单"
         : "已停止"}
