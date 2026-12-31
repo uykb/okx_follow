@@ -45,6 +45,8 @@ export function AlertsConfigSheet({
     quiet_start_hour: 23,
     quiet_end_hour: 7,
     quiet_allow_critical: true,
+    bark_enabled: false,
+    bark_url: "",
   });
 
   const { data: myAlertPrefs, refetch: refetchMyAlertPrefs } = useQuery({
@@ -63,6 +65,8 @@ export function AlertsConfigSheet({
       quiet_start_hour: Number(myAlertPrefs.quiet_start_hour ?? 23),
       quiet_end_hour: Number(myAlertPrefs.quiet_end_hour ?? 7),
       quiet_allow_critical: myAlertPrefs.quiet_allow_critical !== false,
+      bark_enabled: Boolean(myAlertPrefs.bark_enabled),
+      bark_url: myAlertPrefs.bark_url ?? "",
     });
   }, [myAlertPrefs]);
 
@@ -365,6 +369,52 @@ export function AlertsConfigSheet({
               </div>
             )}
           </div>
+
+          {isOwner && (
+          <div className="rounded-xl bg-surface-subtle border border-surface-border p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-gray-900 dark:text-white">
+                Bark 推送 (iOS 锁屏/后台)
+              </span>
+              <MachinedToggle
+                size="sm"
+                checked={Boolean(alertPrefsForm.bark_enabled)}
+                onChange={() =>
+                  setAlertPrefsForm((p) => ({
+                    ...p,
+                    bark_enabled: !p.bark_enabled,
+                  }))
+                }
+                ariaLabel="切换 Bark 推送"
+              />
+            </div>
+
+            {alertPrefsForm.bark_enabled && (
+              <div className="space-y-2 pt-2 border-t border-surface-border">
+                <label className="space-y-1 block">
+                  <span className="text-[11px] text-gray-500 dark:text-gray-400 block">
+                    Bark 推送地址
+                  </span>
+                  <input
+                    type="url"
+                    value={alertPrefsForm.bark_url || ""}
+                    onChange={(e) =>
+                      setAlertPrefsForm((p) => ({
+                        ...p,
+                        bark_url: e.target.value,
+                      }))
+                    }
+                    placeholder="https://api.day.app/你的DeviceKey"
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-surface border border-surface-border font-mono text-xs"
+                  />
+                </label>
+                <div className="text-[11px] text-gray-500 dark:text-gray-400">
+                  需在 App Store 安装 Bark 并填入推送地址，保存后点击「测试提醒」即可验证。
+                </div>
+              </div>
+            )}
+          </div>
+          )}
         </div>
       </div>
     </BottomSheet>

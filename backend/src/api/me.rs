@@ -634,16 +634,26 @@ async fn get_my_alert_prefs(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
 ) -> Result<Json<ResponseEnvelope<AlertPreferences>>, AppError> {
-    Ok(Json(ResponseEnvelope::ok(
-        state.notifier.get_user_alert_prefs(&session.user_id).await,
-    )))
+    let mut prefs = state.notifier.get_user_alert_prefs(&session.user_id).await;
+    if !session.is_owner() {
+        prefs.bark_enabled = false;
+        prefs.bark_url.clear();
+    }
+    Ok(Json(ResponseEnvelope::ok(prefs)))
 }
 
 async fn update_my_alert_prefs(
     State(state): State<AppState>,
     Extension(session): Extension<AuthSession>,
-    Json(payload): Json<AlertPreferences>,
+    Json(mut payload): Json<AlertPreferences>,
 ) -> Result<Json<ResponseEnvelope<AlertPreferences>>, AppError> {
+    if !session.is_owner() {
+        if payload.bark_enabled || !payload.bark_url.trim().is_empty() {
+            return Err(AppError::forbidden("Bark 推送仅限管理员使用"));
+        }
+        payload.bark_enabled = false;
+        payload.bark_url.clear();
+    }
     let saved = state
         .notifier
         .set_user_alert_prefs(&session.user_id, payload, &session.username)

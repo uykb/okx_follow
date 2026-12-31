@@ -505,6 +505,8 @@ export interface AlertPreferences {
   quiet_start_hour: number;
   quiet_end_hour: number;
   quiet_allow_critical: boolean;
+  bark_enabled?: boolean;
+  bark_url?: string;
 }
 
 export interface PollingSettings {

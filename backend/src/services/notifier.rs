@@ -259,6 +259,8 @@ pub struct AlertPreferences {
     pub quiet_start_hour: u8,
     pub quiet_end_hour: u8,
     pub quiet_allow_critical: bool,
+    pub bark_enabled: bool,
+    pub bark_url: String,
 }
 
 impl Default for AlertPreferences {
@@ -270,6 +272,8 @@ impl Default for AlertPreferences {
             quiet_start_hour: 23,
             quiet_end_hour: 7,
             quiet_allow_critical: true,
+            bark_enabled: false,
+            bark_url: String::new(),
         }
     }
 }
@@ -292,6 +296,7 @@ impl AlertPreferences {
             }
         }
         let min_severity = self.min_severity.trim().to_ascii_lowercase();
+        let bark_url = self.bark_url.trim().trim_end_matches('/').to_string();
         Self {
             muted_categories: muted,
             min_severity,
@@ -299,6 +304,8 @@ impl AlertPreferences {
             quiet_start_hour: self.quiet_start_hour,
             quiet_end_hour: self.quiet_end_hour,
             quiet_allow_critical: self.quiet_allow_critical,
+            bark_enabled: self.bark_enabled,
+            bark_url,
         }
     }
 
@@ -312,6 +319,17 @@ impl AlertPreferences {
         }
         if self.quiet_end_hour > 23 {
             return Err("alerts.quiet_end_hour 必须在 0..=23 之间".to_string());
+        }
+        let bark_url = self.bark_url.trim();
+        if self.bark_enabled && bark_url.is_empty() {
+            return Err("开启 Bark 推送时必须填写 Bark 推送地址".to_string());
+        }
+        if !bark_url.is_empty() {
+            let parsed = reqwest::Url::parse(bark_url)
+                .map_err(|_| "Bark 推送地址格式无效，请填写完整 http(s):// 地址".to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err("Bark 推送地址必须为有效的 http:// 或 https:// URL".to_string());
+            }
         }
         Ok(())
     }
@@ -424,6 +442,7 @@ pub struct AppNotifier {
     user_alert_prefs: RwLock<HashMap<String, AlertPreferences>>,
     pool: Option<SqlitePool>,
     app_tx: broadcast::Sender<AppNotification>,
+    http_client: reqwest::Client,
 }
 
 impl Default for AppNotifier {
@@ -435,12 +454,16 @@ impl Default for AppNotifier {
 impl AppNotifier {
     pub fn new() -> Self {
         let (app_tx, _) = broadcast::channel(128);
+        let http_client = crate::net::build_ipv4_http_client(|b| {
+            b.timeout(std::time::Duration::from_secs(8))
+        });
         Self {
             alert_cooldowns: Mutex::new(HashMap::new()),
             alert_prefs: RwLock::new(AlertPreferences::default()),
             user_alert_prefs: RwLock::new(HashMap::new()),
             pool: None,
             app_tx,
+            http_client,
         }
     }
 
@@ -718,6 +741,42 @@ impl AppNotifier {
             created_at,
         };
         let _ = self.app_tx.send(alert.clone());
+        if user_id == OWNER_USER_ID {
+            let prefs = self.get_user_alert_prefs(user_id).await;
+            if prefs.bark_enabled && !prefs.bark_url.trim().is_empty() {
+            let client = self.http_client.clone();
+            let bark_url = prefs.bark_url.trim().trim_end_matches('/').to_string();
+            let title = alert.title.clone();
+            let body = alert.body.clone();
+            let level = if alert.severity.eq_ignore_ascii_case("critical")
+                || alert.severity.eq_ignore_ascii_case("warning")
+            {
+                "timeSensitive"
+            } else {
+                "active"
+            };
+            tokio::spawn(async move {
+                let payload = serde_json::json!({
+                    "title": title,
+                    "body": body,
+                    "group": "CoinSent",
+                    "level": level,
+                });
+                match client.post(&bark_url).json(&payload).send().await {
+                    Ok(resp) if !resp.status().is_success() => {
+                        tracing::warn!(
+                            status = %resp.status(),
+                            "Bark push returned non-success status"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to send Bark push notification");
+                    }
+                    _ => {}
+                }
+            });
+            }
+        }
         alert
     }
 

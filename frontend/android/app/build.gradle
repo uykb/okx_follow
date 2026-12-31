@@ -8,7 +8,7 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode((System.getenv("ANDROID_VERSION_CODE")?.trim() ?: "1").toInteger())
-        versionName(System.getenv("ANDROID_VERSION_NAME")?.trim() ?: "0.9.8")
+        versionName(System.getenv("ANDROID_VERSION_NAME")?.trim() ?: "0.9.9")
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -32,6 +32,7 @@ android {
             if (System.getenv("KEYSTORE_PATH")) {
                 signingConfig signingConfigs.release
             }
+            // Keep R8 disabled until ionic-team/capacitor#8589 keep rules are verified on a physical Android 15 device.
             minifyEnabled false
             shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
