@@ -524,27 +524,13 @@ public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
     private static let deviceKeyAccount = "device_p256_v1"
     private static let challengePrefix = "coinsent-auth-v1:"
     private static let biometricPrefKey = "coinsent_biometric_enabled"
-    private static let privacyPrefKey = "coinsent_privacy_screen_enabled"
     private static let alertsEnabledPrefKey = "coinsent_ios_alerts_enabled"
 
-    private var blurOverlay: UIVisualEffectView?
     private var pendingRoute: String?
 
     override public func load() {
         IosAlertManager.shared.activePlugin = self
         UNUserNotificationCenter.current().delegate = IosAlertManager.shared
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWillResignActive),
-            name: UIApplication.willResignActiveNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleDidBecomeActive),
-            name: UIApplication.didBecomeActiveNotification,
-            object: nil
-        )
     }
 
     func emitDeepLink(route: String) {
@@ -553,38 +539,6 @@ public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
 
     func emitAuthExpired() {
         notifyListeners("authExpired", data: [:])
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-    }
-
-    @objc private func handleWillResignActive() {
-        guard UserDefaults.standard.bool(forKey: Self.privacyPrefKey) else { return }
-        DispatchQueue.main.async { [weak self] in
-            self?.showPrivacyOverlay()
-        }
-    }
-
-    @objc private func handleDidBecomeActive() {
-        DispatchQueue.main.async { [weak self] in
-            self?.hidePrivacyOverlay()
-        }
-    }
-
-    private func showPrivacyOverlay() {
-        guard blurOverlay == nil,
-              let window = bridge?.viewController?.view.window else { return }
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterial))
-        blur.frame = window.bounds
-        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        window.addSubview(blur)
-        blurOverlay = blur
-    }
-
-    private func hidePrivacyOverlay() {
-        blurOverlay?.removeFromSuperview()
-        blurOverlay = nil
     }
 
     // MARK: - Keychain Helpers
@@ -765,9 +719,7 @@ public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func setPrivacyScreen(_ call: CAPPluginCall) {
-        let enabled = call.getBool("enabled") ?? false
-        UserDefaults.standard.set(enabled, forKey: Self.privacyPrefKey)
-        call.resolve(["enabled": enabled])
+        call.resolve(["enabled": false])
     }
 
     @objc func getSecurityPrefs(_ call: CAPPluginCall) {
@@ -775,11 +727,10 @@ public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
         var err: NSError?
         let available = ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err)
         let bioEnabled = UserDefaults.standard.bool(forKey: Self.biometricPrefKey)
-        let privacyEnabled = UserDefaults.standard.bool(forKey: Self.privacyPrefKey)
         call.resolve([
             "biometricAvailable": available,
             "biometricEnabled": bioEnabled,
-            "privacyScreenEnabled": privacyEnabled,
+            "privacyScreenEnabled": false,
         ])
     }
 

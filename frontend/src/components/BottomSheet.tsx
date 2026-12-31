@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { registerBackHandler } from "@/lib/backStack";
 
@@ -119,7 +120,7 @@ export function BottomSheet({
     setDragY(0);
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-[2px] sm:p-4"
       onClick={() => {
@@ -184,6 +185,7 @@ export function BottomSheet({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -630,26 +630,38 @@ export function SettingsPage() {
           badge={alertsBadge}
           onClick={() => setActiveSheet("alerts")}
         />
-        <SettingsSplitRow>
+        {isIos ? (
           <SettingsIconToggleItem
             icon={<Fingerprint className="w-4 h-4" />}
             title="生物识别应用锁"
-            subtitle={!native ? "仅 Android" : !securityPrefs.biometricAvailable ? "不可用" : undefined}
+            subtitle={!securityPrefs.biometricAvailable ? "不可用" : undefined}
             checked={securityPrefs.biometricEnabled}
-            disabled={!native || !securityPrefs.biometricAvailable}
+            disabled={!securityPrefs.biometricAvailable}
             onChange={() => void handleToggleBiometric()}
             ariaLabel="切换生物识别应用锁"
           />
-          <SettingsIconToggleItem
-            icon={<EyeOff className="w-4 h-4" />}
-            title="隐私防截屏保护"
-            subtitle={!native ? "仅 Android" : undefined}
-            checked={securityPrefs.privacyScreenEnabled}
-            disabled={!native}
-            onChange={() => void handleTogglePrivacy()}
-            ariaLabel="切换隐私防截屏保护"
-          />
-        </SettingsSplitRow>
+        ) : (
+          <SettingsSplitRow>
+            <SettingsIconToggleItem
+              icon={<Fingerprint className="w-4 h-4" />}
+              title="生物识别应用锁"
+              subtitle={!native ? "仅 Android" : !securityPrefs.biometricAvailable ? "不可用" : undefined}
+              checked={securityPrefs.biometricEnabled}
+              disabled={!native || !securityPrefs.biometricAvailable}
+              onChange={() => void handleToggleBiometric()}
+              ariaLabel="切换生物识别应用锁"
+            />
+            <SettingsIconToggleItem
+              icon={<EyeOff className="w-4 h-4" />}
+              title="隐私防截屏保护"
+              subtitle={!native ? "仅 Android" : undefined}
+              checked={securityPrefs.privacyScreenEnabled}
+              disabled={!native}
+              onChange={() => void handleTogglePrivacy()}
+              ariaLabel="切换隐私防截屏保护"
+            />
+          </SettingsSplitRow>
+        )}
         <SettingsRow
           icon={<Smartphone className="w-4 h-4" />}
           title="我的设备与登出"
