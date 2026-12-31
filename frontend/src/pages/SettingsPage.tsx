@@ -400,23 +400,33 @@ export function SettingsPage() {
     let info = appUpdateInfo;
     if (native && isIos) {
       if (!info?.ipa_url) {
+        setManualCheckingUpdate(true);
+        setUpdateStatusText("正在获取 iOS 安装包信息...");
         try {
           const fresh = await api.checkAppUpdate(true);
           queryClient.setQueryData(["appUpdate"], fresh);
           info = fresh;
         } catch {
-          // fallback to release page below
+          // handled below
+        } finally {
+          setManualCheckingUpdate(false);
         }
       }
-      if (info?.ipa_url) {
-        const opened = await openTrollStoreInstall(info.ipa_url);
-        if (opened) {
-          setUpdateStatusText("已呼起巨魔 (TrollStore) 安装更新包。");
-          emitIsland({ message: "已呼起巨魔安装更新", tone: "success" });
-          return;
-        }
+      if (!info?.ipa_url) {
+        const msg = "未获取到 iOS .ipa 更新包（CI 可能仍在构建中），请稍后再试";
+        setUpdateStatusText(msg);
+        emitIsland({ message: msg, tone: "error", durationMs: 3200 });
+        return;
       }
-      void openExternalUrl(info?.ipa_url || releaseUrl);
+      const opened = await openTrollStoreInstall(info.ipa_url);
+      if (opened) {
+        setUpdateStatusText("已呼起巨魔 (TrollStore) 安装更新包。");
+        emitIsland({ message: "已呼起巨魔安装更新", tone: "success" });
+      } else {
+        const msg = "无法呼起巨魔 (TrollStore)，请确认已安装巨魔并开启 URL Scheme";
+        setUpdateStatusText(msg);
+        emitIsland({ message: msg, tone: "error", durationMs: 3500 });
+      }
       return;
     }
     if (native) {

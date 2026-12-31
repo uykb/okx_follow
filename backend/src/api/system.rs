@@ -1666,6 +1666,40 @@ async fn resolve_release_via_github_web(
         }
     }
 
+    let ipa_name = format!("coinsent-v{candidate_ver}-trollstore.ipa");
+    let ipa_candidate_url = format!(
+        "https://github.com/{repo_slug}/releases/download/v{candidate_ver}/{ipa_name}"
+    );
+    let mut ipa_url: Option<String> = None;
+    let mut ipa_size_bytes: u64 = 0;
+    let mut ipa_sha256: Option<String> = None;
+    if is_allowed_github_download_url(&ipa_candidate_url) {
+        if let Ok(ipa_head) = client
+            .head(&ipa_candidate_url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if ipa_head.status().is_success() {
+                ipa_size_bytes = ipa_head.content_length().unwrap_or(0);
+                ipa_url = Some(ipa_candidate_url.clone());
+                let ipa_sha_url = format!("{ipa_candidate_url}.sha256");
+                if let Ok(r) = client
+                    .get(&ipa_sha_url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(txt) = r.text().await {
+                            ipa_sha256 = extract_sha256_hex(&txt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Some(json!({
         "source": "github_web_fallback",
         "tag_name": format!("v{candidate_ver}"),
@@ -1673,6 +1707,10 @@ async fn resolve_release_via_github_web(
         "asset_name": asset_name,
         "asset_size_bytes": asset_size_bytes,
         "apk_url": apk_url,
+        "ipa_name": if ipa_url.is_some() { json!(ipa_name) } else { Value::Null },
+        "ipa_size_bytes": ipa_size_bytes,
+        "ipa_url": ipa_url,
+        "ipa_sha256": ipa_sha256,
         "proxy_download_path": "/api/v1/system/app-update/download",
         "sha256": sha_val,
         "release_url": html_url,
@@ -1696,13 +1734,18 @@ async fn resolve_latest_app_update(state: &AppState, force: bool) -> Value {
                 .and_then(|v| v.as_str())
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
+            let has_ipa = cached
+                .get("ipa_url")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
             let cached_ver = cached
                 .get("version")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let not_stale_ver = compare_semver_simple(cached_ver, &configured.latest_app_version)
                 != std::cmp::Ordering::Less;
-            let ttl = if has_apk && not_stale_ver { 300 } else { 15 };
+            let ttl = if has_apk && has_ipa && not_stale_ver { 300 } else { 15 };
             if now_ts - guard.0 < ttl {
                 return cached.clone();
             }
