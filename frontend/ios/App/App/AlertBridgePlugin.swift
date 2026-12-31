@@ -767,7 +767,7 @@ public class AlertBridgePlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func getAppInfo(_ call: CAPPluginCall) {
         let info = Bundle.main.infoDictionary
-        let versionName = (info?["CFBundleShortVersionString"] as? String) ?? "0.9.9"
+        let versionName = (info?["CFBundleShortVersionString"] as? String) ?? "0.9.10"
         let buildStr = (info?["CFBundleVersion"] as? String) ?? "1"
         let versionCode = Int(buildStr) ?? 1
         let packageName = Bundle.main.bundleIdentifier ?? "com.uykb.okxsentinel"
